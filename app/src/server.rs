@@ -1,0 +1,476 @@
+//! Loopback-only HTTP layer: routing, request guards and the serve loop.
+//!
+//! The listening address is built by [`loopback_addr`] from a port alone, so
+//! no code path can bind a non-loopback interface. Requests are additionally
+//! checked against DNS-rebinding and cross-site posting: the `Host` (and
+//! `Origin`, when sent) must name this very server, and `POST` bodies must be
+//! `application/json`, which a foreign web page cannot send without a
+//! preflight that this server never approves.
+
+use std::io::{self, Read};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use serde_json::Value;
+use tiny_http::{Header, Method, Response};
+
+use crate::api::{ApiError, AppState, parse_hero, parse_objective};
+
+const INDEX_HTML: &str = include_str!("../assets/index.html");
+const APP_JS: &str = include_str!("../assets/app.js");
+const STYLE_CSS: &str = include_str!("../assets/style.css");
+
+/// Largest accepted request body.
+const MAX_BODY: u64 = 64 * 1024;
+
+/// The only address this server ever listens on: `127.0.0.1:port`.
+pub fn loopback_addr(port: u16) -> SocketAddr {
+    SocketAddr::from((Ipv4Addr::LOCALHOST, port))
+}
+
+/// A parsed request, independent of the socket library.
+#[derive(Debug, Clone, Default)]
+pub struct HttpRequest {
+    /// `GET`, `POST`, ...
+    pub method: String,
+    /// Path without the query string.
+    pub path: String,
+    /// Raw query string without the `?`.
+    pub query: String,
+    /// `Host` header.
+    pub host: Option<String>,
+    /// `Origin` header.
+    pub origin: Option<String>,
+    /// `Content-Type` header.
+    pub content_type: Option<String>,
+    /// Request body.
+    pub body: Vec<u8>,
+}
+
+/// A response ready to be written.
+#[derive(Debug, Clone)]
+pub struct HttpResponse {
+    /// HTTP status code.
+    pub status: u16,
+    /// `Content-Type` value.
+    pub content_type: &'static str,
+    /// Body bytes.
+    pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    fn json(status: u16, value: &Value) -> Self {
+        HttpResponse {
+            status,
+            content_type: "application/json; charset=utf-8",
+            body: serde_json::to_vec(value).expect("JSON value serialises"),
+        }
+    }
+
+    fn asset(content_type: &'static str, text: &'static str) -> Self {
+        HttpResponse {
+            status: 200,
+            content_type,
+            body: text.as_bytes().to_vec(),
+        }
+    }
+
+    fn error(e: &ApiError) -> Self {
+        Self::json(e.status, &e.to_json())
+    }
+}
+
+/// Decodes `%XX` escapes and `+` in a query component.
+pub fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < b.len() => {
+                let hex = std::str::from_utf8(&b[i + 1..i + 3])
+                    .ok()
+                    .and_then(|h| u8::from_str_radix(h, 16).ok());
+                match hex {
+                    Some(v) => {
+                        out.push(v);
+                        i += 2;
+                    }
+                    None => out.push(b'%'),
+                }
+            }
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn query_param(query: &str, key: &str) -> Option<String> {
+    query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        (percent_decode(k) == key).then(|| percent_decode(v))
+    })
+}
+
+/// Whether `host` (a `Host` header value) names this server.
+fn host_ok(host: &str, port: u16) -> bool {
+    host == format!("127.0.0.1:{port}") || host == format!("localhost:{port}")
+}
+
+/// Rejects requests that did not come from a page served by this server.
+fn guard(req: &HttpRequest, port: u16) -> Result<(), ApiError> {
+    let forbidden = |m: &str| ApiError::new(403, "forbidden", m);
+    if !req.host.as_deref().is_some_and(|h| host_ok(h, port)) {
+        return Err(forbidden("unexpected Host header"));
+    }
+    if let Some(origin) = &req.origin {
+        let ok = origin
+            .strip_prefix("http://")
+            .is_some_and(|h| host_ok(h, port));
+        if !ok {
+            return Err(forbidden("cross-origin requests are not allowed"));
+        }
+    }
+    if req.method == "POST" {
+        let json = req.content_type.as_deref().is_some_and(|c| {
+            c.trim()
+                .to_ascii_lowercase()
+                .starts_with("application/json")
+        });
+        if !json {
+            return Err(ApiError::new(
+                415,
+                "bad_request",
+                "POST bodies must be application/json",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_body(req: &HttpRequest) -> Result<Value, ApiError> {
+    serde_json::from_slice(&req.body)
+        .map_err(|e| ApiError::new(400, "bad_request", format!("invalid JSON body: {e}")))
+}
+
+fn profile_param(query: &str) -> Result<usize, ApiError> {
+    query_param(query, "profile")
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| ApiError::new(400, "bad_request", "`profile` must be a number"))
+}
+
+fn api(state: &mut AppState, req: &HttpRequest) -> Result<Value, ApiError> {
+    let bad = |m: &str| ApiError::new(400, "bad_request", m);
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/api/state") => Ok(state.state()),
+        ("POST", "/api/load") => {
+            let body = parse_body(req)?;
+            let path = body
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| bad("missing string field `path`"))?;
+            state.load(path)
+        }
+        ("GET", "/api/heroes") => {
+            let profile = query_param(&req.query, "profile")
+                .map(|_| profile_param(&req.query))
+                .transpose()?;
+            state.heroes(profile)
+        }
+        ("GET", "/api/builds") => {
+            let profile = profile_param(&req.query)?;
+            let hero = query_param(&req.query, "hero")
+                .and_then(|h| parse_hero(&h))
+                .ok_or_else(|| bad("`hero` must be a hero key or a number from 1 to 10"))?;
+            let objective = match query_param(&req.query, "objective") {
+                None => None,
+                Some(o) if o.is_empty() || o == "all" => None,
+                Some(o) => Some(parse_objective(&o).ok_or_else(|| {
+                    bad("`objective` must be damage, survivability, support or all")
+                })?),
+            };
+            state.builds(profile, hero, objective)
+        }
+        ("POST", "/api/apply") => {
+            let body = parse_body(req)?;
+            state.apply(&body)
+        }
+        (_, "/api/state" | "/api/load" | "/api/heroes" | "/api/builds" | "/api/apply") => {
+            Err(ApiError::new(
+                405,
+                "method_not_allowed",
+                "method not allowed for this endpoint",
+            ))
+        }
+        _ => Err(ApiError::new(404, "not_found", "unknown endpoint")),
+    }
+}
+
+/// Routes one request against `state`. `port` is the port this server listens
+/// on, used by the request guards.
+pub fn route(state: &mut AppState, req: &HttpRequest, port: u16) -> HttpResponse {
+    if let Err(e) = guard(req, port) {
+        return HttpResponse::error(&e);
+    }
+    if req.path.starts_with("/api/") {
+        return match api(state, req) {
+            Ok(v) => HttpResponse::json(200, &v),
+            Err(e) => HttpResponse::error(&e),
+        };
+    }
+    if req.method != "GET" {
+        return HttpResponse::error(&ApiError::new(405, "method_not_allowed", "GET only"));
+    }
+    match req.path.as_str() {
+        "/" | "/index.html" => HttpResponse::asset("text/html; charset=utf-8", INDEX_HTML),
+        "/app.js" => HttpResponse::asset("text/javascript; charset=utf-8", APP_JS),
+        "/style.css" => HttpResponse::asset("text/css; charset=utf-8", STYLE_CSS),
+        _ => HttpResponse::error(&ApiError::new(404, "not_found", "not found")),
+    }
+}
+
+fn header(request: &tiny_http::Request, name: &'static str) -> Option<String> {
+    request
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv(name))
+        .map(|h| h.value.as_str().to_owned())
+}
+
+/// A bound loopback listener.
+pub struct LocalServer {
+    inner: tiny_http::Server,
+    port: u16,
+}
+
+impl LocalServer {
+    /// Binds `127.0.0.1:port` (port 0 picks a free one). There is no way to
+    /// choose the interface.
+    pub fn bind(port: u16) -> io::Result<Self> {
+        let inner = tiny_http::Server::http(loopback_addr(port)).map_err(io::Error::other)?;
+        let port = inner.server_addr().to_ip().map_or(port, |addr| addr.port());
+        Ok(LocalServer { inner, port })
+    }
+
+    /// The address actually bound.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.inner
+            .server_addr()
+            .to_ip()
+            .unwrap_or_else(|| loopback_addr(self.port))
+    }
+
+    /// The port actually bound.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Serves requests one at a time until `stop` is set.
+    pub fn serve(&self, state: &mut AppState, stop: &AtomicBool) {
+        while !stop.load(Ordering::Relaxed) {
+            let request = match self.inner.recv_timeout(Duration::from_millis(100)) {
+                Ok(Some(r)) => r,
+                Ok(None) => continue,
+                Err(_) => break,
+            };
+            self.handle(state, request);
+        }
+    }
+
+    fn handle(&self, state: &mut AppState, mut request: tiny_http::Request) {
+        let (host, origin, content_type) = (
+            header(&request, "Host"),
+            header(&request, "Origin"),
+            header(&request, "Content-Type"),
+        );
+        let (path, query) = {
+            let url = request.url();
+            match url.split_once('?') {
+                Some((p, q)) => (p.to_owned(), q.to_owned()),
+                None => (url.to_owned(), String::new()),
+            }
+        };
+        let mut body = Vec::new();
+        if *request.method() == Method::Post {
+            let _ = request.as_reader().take(MAX_BODY).read_to_end(&mut body);
+        }
+        let req = HttpRequest {
+            method: request.method().as_str().to_owned(),
+            path,
+            query,
+            host,
+            origin,
+            content_type,
+            body,
+        };
+        let resp = route(state, &req, self.port);
+        let mut out = Response::from_data(resp.body).with_status_code(resp.status);
+        for (name, value) in [
+            ("Content-Type", resp.content_type),
+            ("Cache-Control", "no-store"),
+            ("X-Content-Type-Options", "nosniff"),
+            ("Referrer-Policy", "no-referrer"),
+            (
+                "Content-Security-Policy",
+                "default-src 'self'; frame-ancestors 'none'",
+            ),
+        ] {
+            if let Ok(h) = Header::from_bytes(name, value) {
+                out.add_header(h);
+            }
+        }
+        let _ = request.respond(out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::WeightsInfo;
+    use nr_core::locate::Located;
+    use nr_core::weights::WeightProfile;
+
+    fn state() -> AppState {
+        let (weights, _) = WeightProfile::builtin(None).unwrap();
+        AppState::new(
+            Located::default(),
+            Err("test".into()),
+            weights,
+            WeightsInfo::default(),
+            Box::new(|| false),
+        )
+    }
+
+    fn get(path: &str, query: &str) -> HttpRequest {
+        HttpRequest {
+            method: "GET".into(),
+            path: path.into(),
+            query: query.into(),
+            host: Some("127.0.0.1:7878".into()),
+            ..Default::default()
+        }
+    }
+
+    fn post(path: &str, body: &str) -> HttpRequest {
+        HttpRequest {
+            method: "POST".into(),
+            path: path.into(),
+            host: Some("localhost:7878".into()),
+            content_type: Some("application/json".into()),
+            body: body.as_bytes().to_vec(),
+            ..Default::default()
+        }
+    }
+
+    fn json(r: &HttpResponse) -> Value {
+        serde_json::from_slice(&r.body).unwrap()
+    }
+
+    #[test]
+    fn the_address_is_always_loopback() {
+        for port in [0, 80, 7878, 65535] {
+            let a = loopback_addr(port);
+            assert!(a.ip().is_loopback() && a.is_ipv4());
+            assert_eq!(a.port(), port);
+        }
+        let s = LocalServer::bind(0).unwrap();
+        assert!(s.local_addr().ip().is_loopback());
+        assert_ne!(s.port(), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn other_loopback_addresses_and_wildcards_do_not_connect() {
+        use std::net::TcpStream;
+        let s = LocalServer::bind(0).unwrap();
+        let t = Duration::from_millis(500);
+        assert!(TcpStream::connect_timeout(&s.local_addr(), t).is_ok());
+        // Bound to 127.0.0.1 only: not reachable through the rest of 127/8.
+        let other = SocketAddr::from(([127, 0, 0, 2], s.port()));
+        assert!(TcpStream::connect_timeout(&other, t).is_err());
+    }
+
+    #[test]
+    fn serves_the_page_and_assets() {
+        let mut st = state();
+        let r = route(&mut st, &get("/", ""), 7878);
+        assert_eq!(r.status, 200);
+        assert!(r.content_type.starts_with("text/html"));
+        assert!(String::from_utf8_lossy(&r.body).contains("<html"));
+        assert_eq!(route(&mut st, &get("/app.js", ""), 7878).status, 200);
+        assert_eq!(route(&mut st, &get("/style.css", ""), 7878).status, 200);
+        assert_eq!(route(&mut st, &get("/nope", ""), 7878).status, 404);
+    }
+
+    #[test]
+    fn guards_reject_foreign_hosts_origins_and_non_json_posts() {
+        let mut st = state();
+        let mut r = get("/api/state", "");
+        r.host = Some("evil.example:7878".into());
+        assert_eq!(route(&mut st, &r, 7878).status, 403);
+        r.host = Some("127.0.0.1:9999".into());
+        assert_eq!(route(&mut st, &r, 7878).status, 403);
+        r.host = None;
+        assert_eq!(route(&mut st, &r, 7878).status, 403);
+        let mut r = get("/api/state", "");
+        r.origin = Some("http://evil.example".into());
+        assert_eq!(route(&mut st, &r, 7878).status, 403);
+        r.origin = Some("http://127.0.0.1:7878".into());
+        assert_eq!(route(&mut st, &r, 7878).status, 200);
+        let mut r = post("/api/load", r#"{"path":"x"}"#);
+        r.content_type = Some("text/plain".into());
+        assert_eq!(route(&mut st, &r, 7878).status, 415);
+        r.content_type = None;
+        assert_eq!(route(&mut st, &r, 7878).status, 415);
+    }
+
+    #[test]
+    fn api_routing_and_errors() {
+        let mut st = state();
+        let r = route(&mut st, &get("/api/state", ""), 7878);
+        assert_eq!(r.status, 200);
+        assert_eq!(json(&r)["game_data"]["ready"], false);
+        let r = route(&mut st, &post("/api/load", "{"), 7878);
+        assert_eq!(
+            (r.status, json(&r)["error"]["code"].clone()),
+            (400, "bad_request".into())
+        );
+        let r = route(
+            &mut st,
+            &post("/api/load", r#"{"path":"/missing/NR0000.co2"}"#),
+            7878,
+        );
+        assert_eq!(
+            (r.status, json(&r)["error"]["code"].clone()),
+            (422, "unreadable".into())
+        );
+        let r = route(&mut st, &get("/api/builds", "profile=0&hero=nobody"), 7878);
+        assert_eq!(r.status, 400);
+        let r = route(&mut st, &get("/api/builds", "hero=3"), 7878);
+        assert_eq!(r.status, 400);
+        let r = route(
+            &mut st,
+            &get("/api/builds", "profile=0&hero=3&objective=tank"),
+            7878,
+        );
+        assert_eq!(r.status, 400);
+        let r = route(&mut st, &get("/api/builds", "profile=0&hero=3"), 7878);
+        assert_eq!(
+            (r.status, json(&r)["error"]["code"].clone()),
+            (409, "no_game_data".into())
+        );
+        assert_eq!(route(&mut st, &get("/api/load", ""), 7878).status, 405);
+        assert_eq!(route(&mut st, &get("/api/zzz", ""), 7878).status, 404);
+    }
+
+    #[test]
+    fn percent_decoding() {
+        assert_eq!(percent_decode("a%20b+c%2Fd"), "a b c/d");
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("%zz"), "%zz");
+        assert_eq!(query_param("a=1&b=%32", "b").as_deref(), Some("2"));
+    }
+}
