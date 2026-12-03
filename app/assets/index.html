@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nightreign Relic Optimizer</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <h1>Nightreign Relic Optimizer</h1>
+  <p class="tagline">Proposes relic builds from the relics you own. Local only: nothing leaves this computer.</p>
+</header>
+
+<div id="banners" aria-live="polite"></div>
+
+<main>
+  <section id="save-section">
+    <h2>1. Save file</h2>
+    <div class="row">
+      <label for="save-select">Found saves</label>
+      <select id="save-select"></select>
+    </div>
+    <div class="row">
+      <label for="save-path">Or a path</label>
+      <input id="save-path" type="text" spellcheck="false" placeholder="/path/to/NR0000.co2">
+    </div>
+    <div class="row">
+      <button id="load-btn" type="button">Load</button>
+      <button id="refresh-btn" type="button" disabled title="Read the file again, e.g. after playing">Refresh</button>
+      <span id="save-info" class="muted"></span>
+    </div>
+  </section>
+
+  <section id="profile-section" hidden>
+    <h2>2. Profile and hero</h2>
+    <div class="row">
+      <label for="profile-select">Profile</label>
+      <select id="profile-select"></select>
+    </div>
+    <div class="row">
+      <label for="hero-select">Hero</label>
+      <select id="hero-select"></select>
+      <span id="hero-info" class="muted"></span>
+    </div>
+  </section>
+
+  <section id="results-section" hidden>
+    <h2>3. Builds</h2>
+    <div id="tabs" role="tablist">
+      <button type="button" role="tab" data-objective="damage" aria-selected="true">Damage</button>
+      <button type="button" role="tab" data-objective="survivability" aria-selected="false">Survivability</button>
+      <button type="button" role="tab" data-objective="support" aria-selected="false">Support</button>
+    </div>
+    <div id="results"></div>
+  </section>
+</main>
+
+<dialog id="apply-dialog">
+  <form method="dialog" id="apply-form">
+    <h2>Add this build as a preset?</h2>
+    <p id="apply-summary"></p>
+    <ul class="warnings">
+      <li><strong>Close the game first.</strong> The save is rewritten and the game must not be running.</li>
+      <li>A backup of the save is made next to it before anything is written.</li>
+      <li>Only <code>.co2</code> (Seamless Co-op) saves are written. <code>.sl2</code> is never touched.</li>
+      <li>Use offline or Seamless Co-op only, never with Easy Anti-Cheat enabled. Editing saves can get an online account banned.</li>
+      <li>Existing vessel loadouts are left alone; a new preset is added.</li>
+    </ul>
+    <div class="row">
+      <label for="preset-name">Preset name</label>
+      <input id="preset-name" type="text" maxlength="18" required>
+    </div>
+    <p id="apply-error" class="error" hidden></p>
+    <div class="row buttons">
+      <button type="button" id="apply-cancel">Cancel</button>
+      <button type="submit" id="apply-confirm" class="danger">Add preset</button>
+    </div>
+  </form>
+</dialog>
+
+<footer>
+  <p>Not affiliated with FromSoftware or Bandai Namco. Keep your own backups.</p>
+</footer>
+<script src="/app.js"></script>
+</body>
+</html>

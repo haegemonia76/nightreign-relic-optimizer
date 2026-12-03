@@ -1,0 +1,22 @@
+[package]
+name = "nr-core"
+description = "Nightreign relic optimizer: save parser, game data, optimiser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+ecb = { version = "0.1", features = ["alloc"] }
+zstd = "0.13"
+oozextract = "0.5"
+num-bigint = "0.4"
+sha2 = "0.10"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+
+[dev-dependencies]
+tempfile = "3"
