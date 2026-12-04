@@ -1,0 +1,18 @@
+/* Relic locks: padlock on each relic card and the bar above the build tabs. */
+.pin-lock { width: 28px; height: 28px; padding: 0; flex: none; display: inline-flex; align-items: center; justify-content: center; background: transparent; color: var(--muted); border: 1px solid transparent; border-radius: 6px; cursor: pointer; }
+.pin-lock:hover:not([aria-pressed="true"]) { color: var(--text); border-color: var(--line); }
+.pin-lock[aria-pressed="true"] { color: var(--accent); border-color: var(--accent); background: var(--bg); }
+.pin-lock:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+.slot.pinned { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+
+.pin-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 0 0 12px; padding: 8px 12px; background: var(--deep-bg); border: 1px solid var(--deep-border); border-radius: 8px; }
+.pin-bar .pin-icon { display: inline-flex; color: var(--accent); }
+.pin-bar .pin-count { font-weight: 600; }
+.pin-bar .pin-note { font-size: 12px; }
+.pin-bar .pin-note:empty, .pin-bar .pin-msg:empty { display: none; }
+.pin-bar .pin-msg { color: var(--accent-hover); font-size: 12px; }
+.pin-bar .pin-btns { margin-left: auto; display: flex; flex-wrap: wrap; gap: 8px; }
+@media (max-width: 700px) {
+  .pin-lock { width: 36px; height: 36px; }
+  .pin-bar .pin-btns { margin-left: 0; width: 100%; }
+}

@@ -4,10 +4,38 @@
 // helpers. The choice lives in this page only (T.selected); it re-scores the
 // Damage part of the build mix and is enabled only while Damage is on.
 
+// The select lists one option per boss (a group); the phases of a boss are
+// switched only by the Phase toggle of the detail panel. The API value is
+// always the id of one entry (a phase for a two-phase boss).
+
 const T = {
   list: [],          // /api/targets .targets
   selected: "",      // target id, "" for none
 };
+
+// Entries of the group of `t`, by phase.
+function groupEntries(list, t) {
+  return list.filter((o) => o.group === t.group).sort((a, b) => (a.phase || 0) - (b.phase || 0));
+}
+
+// One entry per group, in list order: the one picked when the group is chosen
+// (its first phase).
+function groupOptions(list) {
+  const seen = new Set();
+  const out = [];
+  for (const t of list) {
+    if (seen.has(t.group)) continue;
+    seen.add(t.group);
+    out.push(groupEntries(list, t)[0]);
+  }
+  return out;
+}
+
+// Value of the select option that stands for target `id` ("" when unknown).
+function optionValueFor(list, id) {
+  const t = list.find((o) => o.id === id);
+  return t ? groupEntries(list, t)[0].id : "";
+}
 
 const TARGET_OFF_TITLE = "A target re-scores the Damage part of the build mix. Switch Damage on, above 0%, to pick one.";
 const MINUS = "\u2212";
@@ -18,7 +46,7 @@ const DAMAGE_LABELS = {
 const STATUS_LABELS = {
   poison: "Poison", rot: "Rot", bleed: "Bleed", frostbite: "Frostbite", sleep: "Sleep", madness: "Madness",
 };
-const mobileTargets = window.matchMedia("(max-width: 700px)");
+const mobileTargets = typeof window !== "undefined" ? window.matchMedia("(max-width: 700px)") : { matches: false };
 
 function targetActive() {
   return Mix.damageActive(S.mix);
@@ -48,11 +76,12 @@ function pct(v) {
   return `${v > 0 ? "+" : MINUS}${txt}%`;
 }
 
+// Option text of a group (a boss): its name, never one of its phases.
 function targetOptionText(t) {
   if (mobileTargets.matches) {
-    return `Target: ${targetName(t)}${t.weakness.length ? ` \u00b7 Weak to ${weakText(t)}` : ""}`;
+    return `Target: ${t.name}${t.weakness.length ? ` \u00b7 Weak to ${weakText(t)}` : ""}`;
   }
-  return `${targetName(t)} \u00b7 ${t.subtitle}`;
+  return `${t.name} \u00b7 ${t.subtitle}`;
 }
 
 function targetChip(build) {
@@ -81,7 +110,7 @@ function renderDetail(t) {
   }
   box.hidden = false;
   const parts = [];
-  const phases = T.list.filter((o) => o.group === t.group);
+  const phases = groupEntries(T.list, t);
   if (phases.length > 1) {
     const seg = el("div", { class: "seg phase-seg", role: "tablist", "aria-label": "Phase" }, phases.map((p) => {
       const b = el("button", { type: "button", role: "tab", "aria-selected": String(p.id === t.id), text: `Phase ${p.phase}` });
@@ -108,7 +137,7 @@ function renderOptions() {
   const none = mobileTargets.matches ? "Target: none (general purpose)" : "No specific target (general purpose)";
   sel.replaceChildren(
     el("option", { value: "", text: none }),
-    ...T.list.map((t) => el("option", { value: t.id, text: targetOptionText(t) })),
+    ...groupOptions(T.list).map((t) => el("option", { value: t.id, text: targetOptionText(t) })),
   );
 }
 
@@ -119,7 +148,7 @@ function syncTarget() {
   const t = on ? targetById(T.selected) : null;
   sel.disabled = !on;
   sel.title = targetActive() ? "" : TARGET_OFF_TITLE;
-  sel.value = t ? t.id : "";
+  sel.value = t ? optionValueFor(T.list, t.id) : "";
   const weak = document.getElementById("target-weak");
   if (t && t.weakness.length) {
     weak.hidden = false;
@@ -155,5 +184,9 @@ function wireTargets() {
   mobileTargets.addEventListener("change", () => { renderOptions(); syncTarget(); });
 }
 
-wireTargets();
-loadTargets();
+if (typeof module === "object" && module.exports) {
+  module.exports = { groupEntries, groupOptions, optionValueFor };
+} else {
+  wireTargets();
+  loadTargets();
+}

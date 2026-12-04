@@ -24,6 +24,7 @@ const DIALOG_JS: &str = include_str!("../assets/dialog.js");
 const APP_JS: &str = include_str!("../assets/app.js");
 const STYLE_CSS: &str = include_str!("../assets/style.css");
 const MIX_JS: &str = include_str!("../assets/mix.js");
+const APPLYPLAN_JS: &str = include_str!("../assets/applyplan.js");
 const MIXPANEL_JS: &str = include_str!("../assets/mixpanel.js");
 const MIX_CSS: &str = include_str!("../assets/mix.css");
 const WEIGHTS_JS: &str = include_str!("../assets/weights.js");
@@ -387,6 +388,7 @@ fn route_inner(state: &mut AppState, req: &HttpRequest, port: u16) -> HttpRespon
         "/app.js" => HttpResponse::asset("text/javascript; charset=utf-8", APP_JS),
         "/style.css" => HttpResponse::asset("text/css; charset=utf-8", STYLE_CSS),
         "/mix.js" => HttpResponse::asset("text/javascript; charset=utf-8", MIX_JS),
+        "/applyplan.js" => HttpResponse::asset("text/javascript; charset=utf-8", APPLYPLAN_JS),
         "/mixpanel.js" => HttpResponse::asset("text/javascript; charset=utf-8", MIXPANEL_JS),
         "/mix.css" => HttpResponse::asset("text/css; charset=utf-8", MIX_CSS),
         "/weights.js" => HttpResponse::asset("text/javascript; charset=utf-8", WEIGHTS_JS),

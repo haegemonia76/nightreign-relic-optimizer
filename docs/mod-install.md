@@ -88,7 +88,7 @@ The app translates the relic handles of your save into the game's by content, an
 
 ## Undo
 
-Press **Undo last in-game apply** (enabled after a real apply). The previous relics are restored ("Restored the previous relics in the game."). Undo refuses when the game changed that vessel since the apply ("the game changed this vessel since the apply"), so it never overwrites newer changes. A second real apply while an undo is pending is refused: undo first. The undo snapshot lives only in the running game; it is gone after a restart.
+Press **Undo last in-game apply** (enabled after a real apply). The previous relics are restored ("Restored the previous relics in the game."). Undo refuses when the game changed that vessel since the apply ("the game changed this vessel since the apply"), so it never overwrites newer changes. Undo asks for no confirmation. A second real apply while an undo is pending replaces it: the same apply dialog says so, and the earlier apply can then no longer be undone from here. The undo snapshot lives only in the running game; it is gone after a restart.
 
 ## Troubleshooting
 

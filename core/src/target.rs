@@ -7,14 +7,20 @@
 //! ids). [`TargetSet::scale`] returns a modified copy of a [`WeightProfile`];
 //! the optimiser is untouched and sees only another profile.
 //!
-//! Scaling, all first guesses (see the data file):
+//! Scaling, all first guesses (see the data file and ADR 0012):
 //!
-//! * a damage group multiplies the weight of every effect in its categories by
-//!   `1 + mean(modifier of its types) / 100` (`+35 %` -> `1.35`, `-50 %` ->
-//!   `0.5`, neutral -> `1`);
+//! * a damage group multiplies the weight of every effect in its categories and
+//!   its listed effect ids by `clamp((1 + mean(modifier of its types) / 100) ^
+//!   exponent, floor, cap)`. The base is the damage multiplier the boss applies
+//!   (`+35 %` -> `1.35`, `-50 %` -> `0.5`, neutral -> `1` exactly); the
+//!   `[scaling]` exponent (2) amplifies it, because a typed effect has to
+//!   outweigh the generic and physical effects that dominate the weights
+//!   (`+35 %` -> `1.82`, `-50 %` -> `0.25`), and floor / cap bound it;
 //! * a status multiplies the weight of its buildup effects by the factor of the
 //!   boss' resistance level (immune, high, medium, low);
-//! * only [`Objective::Damage`] is scaled.
+//! * only [`Objective::Damage`] is scaled: the chart has nothing on what the
+//!   boss deals, so Survivability and Support (and Exploration) stay general
+//!   purpose.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::LazyLock;
@@ -200,9 +206,19 @@ struct RawFactors {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RawScaling {
+    exponent: f64,
+    floor: f64,
+    cap: f64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawDamageGroup {
     types: Vec<DamageType>,
     categories: Vec<String>,
+    #[serde(default)]
+    effects: Vec<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -218,6 +234,7 @@ struct RawFile {
     source: String,
     status_levels: RawLevels,
     status_factors: RawFactors,
+    scaling: RawScaling,
     damage: BTreeMap<String, RawDamageGroup>,
     status: BTreeMap<Status, RawStatusGroup>,
     targets: Vec<Target>,
@@ -257,6 +274,9 @@ pub struct DamageGroup {
     pub types: Vec<DamageType>,
     /// Weight categories whose effects are scaled.
     pub categories: Vec<String>,
+    /// Further effect ids scaled with the group (typed effects that sit in a
+    /// generic category, such as "add fire to the weapon").
+    pub effects: Vec<u32>,
 }
 
 /// The targets and the rules that map them onto weights.
@@ -270,6 +290,12 @@ pub struct TargetSet {
     pub high_from: u32,
     /// Factor per level: immune, high, medium, low.
     pub status_factors: [f64; 4],
+    /// Exponent applied to the damage multiplier of a type group.
+    pub exponent: f64,
+    /// Lowest damage factor (a resisted type never drops below it).
+    pub floor: f64,
+    /// Highest damage factor.
+    pub cap: f64,
     /// Damage type groups, in file order of their names.
     pub damage_groups: Vec<DamageGroup>,
     /// Effect ids per status.
@@ -305,6 +331,20 @@ impl TargetSet {
                 "status_factors must be finite and >= 0".into(),
             ));
         }
+        let sc = &raw.scaling;
+        if !(sc.exponent.is_finite() && sc.exponent > 0.0) {
+            return Err(TargetError::Range("scaling: exponent must be > 0".into()));
+        }
+        if !(sc.floor.is_finite()
+            && sc.cap.is_finite()
+            && 0.0 <= sc.floor
+            && sc.floor <= 1.0
+            && 1.0 <= sc.cap)
+        {
+            return Err(TargetError::Range(
+                "scaling: need 0 <= floor <= 1 <= cap".into(),
+            ));
+        }
         let mut seen = std::collections::HashSet::new();
         for t in &raw.targets {
             if !seen.insert(t.id.as_str()) {
@@ -322,6 +362,9 @@ impl TargetSet {
             medium_from: raw.status_levels.medium,
             high_from: raw.status_levels.high,
             status_factors: factors,
+            exponent: raw.scaling.exponent,
+            floor: raw.scaling.floor,
+            cap: raw.scaling.cap,
             damage_groups: raw
                 .damage
                 .into_iter()
@@ -329,6 +372,7 @@ impl TargetSet {
                     name,
                     types: g.types,
                     categories: g.categories,
+                    effects: g.effects,
                 })
                 .collect(),
             status_effects: raw
@@ -370,11 +414,15 @@ impl TargetSet {
     }
 
     /// Weight factor of a damage group against `target`:
-    /// `1 + mean(modifier) / 100`, never below 0.
+    /// `clamp((1 + mean(modifier) / 100) ^ exponent, floor, cap)`. A neutral
+    /// group gives exactly 1.
     pub fn damage_factor(&self, group: &DamageGroup, target: &Target) -> f64 {
         let n = group.types.len().max(1) as f64;
         let mean = group.types.iter().map(|t| target.modifier(*t)).sum::<f64>() / n;
-        (1.0 + mean / 100.0).max(0.0)
+        (1.0 + mean / 100.0)
+            .max(0.0)
+            .powf(self.exponent)
+            .clamp(self.floor, self.cap)
     }
 
     /// Multiplier of every effect id the target changes, against `weights`
@@ -388,6 +436,9 @@ impl TargetSet {
                 for id in weights.effects_of_category(category) {
                     out.insert(id, factor);
                 }
+            }
+            for id in &group.effects {
+                out.insert(*id, factor);
             }
         }
         for (status, ids) in &self.status_effects {
@@ -456,12 +507,95 @@ mod tests {
         let h = Hero::Raider;
         let base = |id| w.weight(h, Objective::Damage, id);
         let now = |id| scaled.weight(h, Objective::Damage, id);
-        assert_eq!(now(holy), base(holy) * 1.35);
-        assert_eq!(now(fire), base(fire) * 0.5);
+        // Curve: clamp((1 + m / 100) ^ exponent, floor, cap).
+        let curve = |m: f64| (1.0 + m / 100.0).powf(s.exponent).clamp(s.floor, s.cap);
+        assert_eq!(now(holy), base(holy) * curve(35.0));
+        assert_eq!(now(fire), base(fire) * s.floor, "-50 % hits the floor");
         assert_eq!(now(magic), base(magic), "neutral stays bit for bit");
         // Pierce +10 only: physical is the mean of four types.
         let phys = id_of(&w, "physical_attack");
-        assert!((now(phys) - base(phys) * 1.025).abs() < 1e-12);
+        assert!((now(phys) - base(phys) * curve(2.5)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn the_curve_is_monotonic_bounded_and_neutral_at_zero() {
+        let s = set();
+        let group = |m: f64| {
+            let mut t = s.get("tricephalos").unwrap().clone();
+            t.damage = BTreeMap::from([(DamageType::Holy, m)]);
+            let g = s.damage_groups.iter().find(|g| g.name == "holy").unwrap();
+            s.damage_factor(g, &t)
+        };
+        assert_eq!(group(0.0).to_bits(), 1.0f64.to_bits());
+        let mut last = 0.0;
+        for m in (-100..=100).step_by(5) {
+            let f = group(f64::from(m));
+            assert!(f >= last, "monotonic at {m}");
+            assert!((s.floor..=s.cap).contains(&f), "bounded at {m}");
+            last = f;
+        }
+        assert_eq!(group(-100.0), s.floor);
+        assert_eq!(group(100.0), s.cap);
+        assert!(s.floor < 0.3 && s.cap > 2.0, "documented range");
+    }
+
+    /// A weak type weighs more and a resisted one less than without target,
+    /// for every hero, summed over the effects of the type's group (profile
+    /// data, not a save).
+    #[test]
+    fn weak_types_gain_weight_and_resisted_types_lose_it() {
+        let s = set();
+        let w = weights();
+        let total = |p: &WeightProfile, h: Hero, ids: &[u32]| -> f64 {
+            ids.iter()
+                .map(|id| p.weight(h, Objective::Damage, *id))
+                .sum()
+        };
+        let ids_of = |name: &str| -> Vec<u32> {
+            let g = s.damage_groups.iter().find(|g| g.name == name).unwrap();
+            let mut ids = g.effects.clone();
+            for c in &g.categories {
+                ids.extend(w.effects_of_category(c));
+            }
+            ids
+        };
+        // (target, weak group, resisted group)
+        for (id, weak, resisted) in [
+            ("tricephalos", "holy", "fire"),
+            ("augur", "lightning", "fire"),
+            ("sentient-pest", "fire", "magic"),
+            ("fissure-in-the-fog", "fire", "magic"),
+            ("gaping-jaw", "", "lightning"),
+        ] {
+            let scaled = s.scale(&w, s.get(id).unwrap());
+            for h in Hero::ALL {
+                if !weak.is_empty() {
+                    let ids = ids_of(weak);
+                    assert!(
+                        total(&scaled, h, &ids) > total(&w, h, &ids),
+                        "{id} {h:?} weak {weak}"
+                    );
+                }
+                let ids = ids_of(resisted);
+                assert!(
+                    total(&scaled, h, &ids) < total(&w, h, &ids),
+                    "{id} {h:?} resisted {resisted}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn typed_effects_outside_the_attack_categories_follow_their_element() {
+        let s = set();
+        let w = weights();
+        let scaled = s.scale(&w, s.get("tricephalos").unwrap());
+        let h = Hero::Raider;
+        let f = |id| scaled.weight(h, Objective::Damage, id) / w.weight(h, Objective::Damage, id);
+        // Add Holy / Fire to the weapon, starting armament, charge-attack follow-ups.
+        assert!(f(8111000) > 1.0 && f(7120300) > 1.0 && f(8610600) > 1.0);
+        assert!(f(8110700) < 1.0 && f(7120100) < 1.0 && f(8610400) < 1.0);
+        assert!((f(8110800) - 1.0).abs() < 1e-12, "magic is neutral");
     }
 
     #[test]
@@ -500,13 +634,21 @@ mod tests {
         let f = |sc: &WeightProfile, id| {
             sc.weight(h, Objective::Damage, id) / w.weight(h, Objective::Damage, id)
         };
-        assert!((f(&tri, poison) - 0.25).abs() < 1e-12);
-        assert!((f(&tri, bleed) - 0.6).abs() < 1e-12);
-        assert!((f(&tri, frost) - 0.25).abs() < 1e-12);
+        let [immune, high, medium, low] = s.status_factors;
+        assert_eq!(immune, 0.0);
+        assert!((f(&tri, poison) - high).abs() < 1e-12);
+        assert!((f(&tri, bleed) - medium).abs() < 1e-12);
+        assert!((f(&tri, frost) - high).abs() < 1e-12);
         assert_eq!(tri.weight(h, Objective::Damage, madness), 0.0);
+        // The attack bonus that needs a poisoned enemy is dead against a
+        // poison-resistant boss and at full value against a weak one.
+        let facing_poison = 7260000;
+        assert!((f(&tri, facing_poison) - high).abs() < 1e-12);
         let jaw = s.scale(&w, s.get("gaping-jaw").unwrap());
-        assert!((f(&jaw, poison) - 1.0).abs() < 1e-12, "154 is low");
-        assert!((f(&jaw, bleed) - 0.25).abs() < 1e-12, "541 is high");
+        assert!((f(&jaw, facing_poison) - low).abs() < 1e-12);
+        assert!((f(&jaw, poison) - low).abs() < 1e-12, "154 is low");
+        assert!((f(&jaw, bleed) - high).abs() < 1e-12, "541 is high");
+        assert!(immune < high && high < medium && medium < 1.0 && 1.0 < low);
         assert_eq!(s.level(0), StatusLevel::Immune);
         assert_eq!(s.level(154), StatusLevel::Low);
         assert_eq!(s.level(252), StatusLevel::Medium);
@@ -530,10 +672,12 @@ mod tests {
                 Objective::Survivability,
                 Objective::Support,
             ] {
+                // Status effects are left out: 154 is a low resistance, which
+                // the status factors reward.
                 for id in w
                     .effects_of_category("holy_attack")
                     .into_iter()
-                    .chain([8110000, 8690100])
+                    .chain([8111000, 7120300])
                 {
                     assert_eq!(
                         scaled.weight(h, o, id).to_bits(),
@@ -613,6 +757,9 @@ mod tests {
         assert!(
             bad(&BASE_TOML.replace("immune = 0.0", "immune = -1.0")).contains("status_factors")
         );
+        assert!(bad(&BASE_TOML.replace("exponent = 4.0", "exponent = 0.0")).contains("exponent"));
+        assert!(bad(&BASE_TOML.replace("floor = 0.2", "floor = 1.5")).contains("floor"));
+        assert!(bad(&BASE_TOML.replace("cap = 3.5", "cap = 0.5")).contains("cap"));
         assert!(bad(&BASE_TOML.replace("rot = 252, bleed = 252", "bleed = 252")).contains("Rot"));
     }
 }
