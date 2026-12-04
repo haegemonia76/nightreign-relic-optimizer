@@ -27,6 +27,12 @@ meaningful check, save in game (change area or return to the title), reload the 
 app, then probe again. A systematic difference in every row means the mod reads the wrong \
 memory.";
 
+/// Shown instead of a comparison while the game has no loaded character.
+pub const UNLOADED_MESSAGE: &str = "game data looks unloaded: load a character (Roundtable) \
+and probe again. Until a character is loaded the game holds defaults (no presets, empty \
+vessels, default current vessels), so comparing them with the save would only list \
+mismatches.";
+
 /// One compared value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Row {
@@ -51,6 +57,8 @@ pub enum Verdict {
     Differences,
     /// Nothing could be compared (the probe read no usable value).
     NoData,
+    /// The game holds no loaded character yet; nothing was compared.
+    Unloaded,
 }
 
 /// The comparison of one snapshot with one profile.
@@ -82,6 +90,13 @@ fn handles(h: &[u32; 6]) -> String {
         })
         .collect();
     format!("[{}]", parts.join(", "))
+}
+
+/// Sorted, comma separated ids.
+fn ids(it: impl Iterator<Item = u32>) -> String {
+    let mut v: Vec<u32> = it.collect();
+    v.sort_unstable();
+    v.iter().map(u32::to_string).collect::<Vec<_>>().join(",")
 }
 
 fn opt_idx(v: Option<u8>) -> String {
@@ -137,6 +152,17 @@ fn preset_rows(rows: &mut Vec<Row>, game: &ProbePreset, profile: &Profile) {
 
 /// Compares `snapshot` with `profile`. Pure.
 pub fn compare(snapshot: &ProbeSnapshot, profile: &Profile) -> Report {
+    if snapshot.character_loaded == Some(false) {
+        return Report {
+            verdict: Verdict::Unloaded,
+            compared: 0,
+            mismatches: 0,
+            unreadable: 0,
+            rows: Vec::new(),
+            explanation: UNLOADED_MESSAGE,
+        };
+    }
+    let loaded = snapshot.character_loaded == Some(true);
     let mut rows: Vec<Row> = Vec::new();
     let save_heroes: Vec<u8> = profile.heroes.iter().map(|h| h.hero_type).collect();
     let list = save_heroes
@@ -167,29 +193,44 @@ pub fn compare(snapshot: &ProbeSnapshot, profile: &Profile) -> Report {
             save.map(|s| opt_idx(s.cur_preset_idx)),
         ));
         rows.push(row(
-            format!("hero {n} own vessel count"),
-            Some(h.vessels.len().to_string()),
-            save.map(|s| s.hero_vessels.len().to_string()),
+            format!("hero {n} universal vessel ids"),
+            Some(ids(h.universal_vessels.iter().map(|v| v.vessel_id))),
+            save.map(|s| ids(s.universal_vessels.iter().map(|v| v.vessel_id))),
         ));
-        for v in &h.vessels {
-            let found =
-                save.and_then(|s| s.hero_vessels.iter().find(|x| x.vessel_id == v.vessel_id));
-            vessel_rows(&mut rows, &format!("hero {n}"), v, found);
+        if loaded {
+            for v in &h.universal_vessels {
+                let found = save.and_then(|s| {
+                    s.universal_vessels
+                        .iter()
+                        .find(|x| x.vessel_id == v.vessel_id)
+                });
+                vessel_rows(&mut rows, &format!("hero {n} universal"), v, found);
+            }
         }
     }
 
-    // Vessels shared by all heroes are copied into every hero block of the save.
-    // Only compared once the container was reached (the trees hang off it).
+    // Hero vessels (x000-x006 of every hero) live in one tree off the
+    // container; the save keeps them per hero block. Only compared once the
+    // container was reached.
     if snapshot.preset_count.is_some() {
-        let shared_save = profile.heroes.first().map(|h| &h.universal_vessels);
         rows.push(row(
-            "shared vessel count",
-            Some(snapshot.universal_vessels.len().to_string()),
-            shared_save.map(|v| v.len().to_string()),
+            "hero vessel ids",
+            Some(ids(snapshot.hero_vessels.iter().map(|v| v.vessel_id))),
+            Some(ids(profile
+                .heroes
+                .iter()
+                .flat_map(|h| &h.hero_vessels)
+                .map(|v| v.vessel_id))),
         ));
-        for v in &snapshot.universal_vessels {
-            let found = shared_save.and_then(|s| s.iter().find(|x| x.vessel_id == v.vessel_id));
-            vessel_rows(&mut rows, "shared", v, found);
+        if loaded {
+            for v in &snapshot.hero_vessels {
+                let found = profile
+                    .heroes
+                    .iter()
+                    .flat_map(|h| &h.hero_vessels)
+                    .find(|x| x.vessel_id == v.vessel_id);
+                vessel_rows(&mut rows, "hero", v, found);
+            }
         }
     }
 
@@ -368,7 +409,7 @@ mod tests {
 
     /// Hero 3 and 4; presets 0 (valid, hero 4), 1 (free), 2 (valid, hero 3).
     fn profile() -> Profile {
-        let shared = vec![vessel(9000, 50)];
+        let universal = vec![vessel(19000, 50)];
         Profile {
             player_name: "T".into(),
             murk: 0,
@@ -378,14 +419,14 @@ mod tests {
                     hero_type: 3,
                     cur_preset_idx: Some(2),
                     cur_vessel_id: 2000,
-                    universal_vessels: shared.clone(),
+                    universal_vessels: universal.clone(),
                     hero_vessels: vec![vessel(2000, 20)],
                 },
                 HeroLoadout {
                     hero_type: 4,
                     cur_preset_idx: None,
                     cur_vessel_id: 1000,
-                    universal_vessels: shared,
+                    universal_vessels: universal,
                     hero_vessels: vec![vessel(1000, 10), vessel(1001, 11)],
                 },
             ],
@@ -415,17 +456,18 @@ mod tests {
                     hero_type: 3,
                     cur_vessel_id: Some(2000),
                     cur_preset_idx: Some(2),
-                    vessels: vec![pv(2000, 20)],
+                    universal_vessels: vec![pv(19000, 50)],
                 },
                 ProbeHero {
                     hero_type: 4,
                     cur_vessel_id: Some(1000),
                     cur_preset_idx: None,
-                    vessels: vec![pv(1000, 10), pv(1001, 11)],
+                    universal_vessels: vec![pv(19000, 50)],
                 },
             ],
-            universal_vessels: vec![pv(9000, 50)],
+            hero_vessels: vec![pv(2000, 20), pv(1000, 10), pv(1001, 11)],
             preset_count: Some(3),
+            character_loaded: Some(true),
             presets: vec![
                 ProbePreset {
                     index: 0,
@@ -475,9 +517,9 @@ mod tests {
         s.hero_type = Some(7); // not in the save
         s.per_hero[0].cur_vessel_id = Some(2001);
         s.per_hero[1].cur_preset_idx = Some(0);
-        s.per_hero[1].vessels[1].relics[0] = 999;
-        s.per_hero[1].vessels.push(pv(1005, 1)); // not in the save
-        s.universal_vessels[0].relics[1] = 5;
+        s.hero_vessels[2].relics[0] = 999;
+        s.hero_vessels.push(pv(1005, 1)); // not in the save
+        s.per_hero[1].universal_vessels[0].relics[1] = 5;
         s.presets[0].name = "Other".into();
         s.presets[1].relics[2] = 1;
         s.presets.push(ProbePreset {
@@ -493,24 +535,55 @@ mod tests {
             "current hero is a hero of the save",
             "hero 3 current vessel",
             "hero 4 current preset index",
-            "hero 4 vessel 1001 relics",
-            "hero 4 vessel 1005 relics",
-            "shared vessel 9000 relics",
+            "hero vessel 1001 relics",
+            "hero vessel 1005 relics",
+            "hero vessel ids",
+            "hero 4 universal vessel 19000 relics",
             "preset 0 name",
             "preset 2 relics",
             "preset 1 name",
             "valid preset count",
-            "hero 4 own vessel count",
         ] {
             assert!(!find(&r, bad).matched, "{bad}");
         }
-        assert_eq!(find(&r, "hero 4 vessel 1005 relics").in_save, None);
+        assert_eq!(find(&r, "hero vessel 1005 relics").in_save, None);
         assert_eq!(find(&r, "preset 1 name").in_save, None);
         // Untouched rows still match.
         assert!(find(&r, "hero 3 current preset index").matched);
-        assert!(find(&r, "hero 4 vessel 1000 relics").matched);
+        assert!(find(&r, "hero vessel 1000 relics").matched);
         assert!(find(&r, "preset 0 vessel").matched);
         assert!(find(&r, "preset slot count").matched);
+        assert!(find(&r, "hero 3 universal vessel ids").matched);
+        assert!(find(&r, "hero 3 universal vessel 19000 relics").matched);
+    }
+
+    #[test]
+    fn unloaded_game_gives_one_message_instead_of_mismatches() {
+        let mut s = matching();
+        s.character_loaded = Some(false);
+        // Defaults everywhere: would be dozens of mismatches if compared.
+        s.presets.clear();
+        s.per_hero[0].cur_vessel_id = Some(3000);
+        let r = compare(&s, &profile());
+        assert_eq!(r.verdict, Verdict::Unloaded);
+        assert!(r.rows.is_empty());
+        assert!(r.explanation.contains("load a character (Roundtable)"));
+        assert_eq!(serde_json::to_value(&r).unwrap()["verdict"], "unloaded");
+    }
+
+    #[test]
+    fn relic_handle_rows_only_exist_for_a_loaded_character() {
+        let mut s = matching();
+        s.character_loaded = None; // structures read, loaded state unknown
+        let r = compare(&s, &profile());
+        assert!(
+            r.rows
+                .iter()
+                .all(|x| !x.field.ends_with("relics") || x.field.starts_with("preset"))
+        );
+        assert!(r.rows.iter().any(|x| x.field == "hero vessel ids"));
+        let r = compare(&matching(), &profile());
+        assert!(r.rows.iter().any(|x| x.field == "hero vessel 2000 relics"));
     }
 
     #[test]
@@ -546,7 +619,7 @@ mod tests {
     fn partially_readable_probe_compares_only_what_it_has() {
         let mut s = matching();
         s.per_hero.clear();
-        s.universal_vessels.clear();
+        s.hero_vessels.clear();
         s.preset_count = None;
         s.presets.clear();
         let r = compare(&s, &profile());

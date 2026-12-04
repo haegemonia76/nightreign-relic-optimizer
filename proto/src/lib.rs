@@ -58,8 +58,12 @@ pub enum ProtoError {
 /// Most presets a [`ProbeSnapshot`] carries (the game has 100 slots).
 pub const MAX_PROBE_PRESETS: usize = 100;
 
-/// Most vessels a [`ProbeSnapshot`] carries per hero (and for the shared list).
-pub const MAX_PROBE_VESSELS: usize = 24;
+/// Most hero vessels (ids x000-x006 of every hero) a [`ProbeSnapshot`] carries;
+/// a save holds 70.
+pub const MAX_PROBE_VESSELS: usize = 128;
+
+/// Most universal vessels (19xxx) a [`ProbeHero`] carries; a save holds 4.
+pub const MAX_PROBE_UNIVERSAL: usize = 16;
 
 /// A vessel loadout read from game memory: id plus six relic handles
 /// (three normal slots, then three deep slots; `0` is an empty slot).
@@ -97,9 +101,10 @@ pub struct ProbeHero {
     /// Index of the current preset, `None` when unset or unreadable.
     #[serde(default)]
     pub cur_preset_idx: Option<u8>,
-    /// The hero's own vessels (at most [`MAX_PROBE_VESSELS`]).
+    /// The universal vessels (19xxx) of this hero block (at most
+    /// [`MAX_PROBE_UNIVERSAL`]).
     #[serde(default)]
-    pub vessels: Vec<ProbeVessel>,
+    pub universal_vessels: Vec<ProbeVessel>,
 }
 
 /// Result of one read-only probe of the game's relic/preset memory (ADR 0007,
@@ -117,15 +122,24 @@ pub struct ProbeSnapshot {
     /// Hero records, in tree order.
     #[serde(default)]
     pub per_hero: Vec<ProbeHero>,
-    /// Vessels shared by all heroes (at most [`MAX_PROBE_VESSELS`]).
+    /// Hero vessels of all heroes (ids x000-x006), from the container's vessel
+    /// tree (at most [`MAX_PROBE_VESSELS`]).
     #[serde(default)]
-    pub universal_vessels: Vec<ProbeVessel>,
+    pub hero_vessels: Vec<ProbeVessel>,
     /// Number of preset slots the container reports, `None` when unreadable.
     #[serde(default)]
     pub preset_count: Option<u32>,
     /// The valid presets (at most [`MAX_PROBE_PRESETS`]).
     #[serde(default)]
     pub presets: Vec<ProbePreset>,
+    /// Whether the game holds a loaded character: `Some(true)` when any
+    /// preset is valid, any relic handle is non-zero, any hero's current
+    /// vessel differs from the fresh-game default (`hero * 1000`) or any hero
+    /// has a current preset; `Some(false)` when memory was read but none of
+    /// that holds (title screen, nothing loaded yet); `None` when the
+    /// structures were not reachable.
+    #[serde(default)]
+    pub character_loaded: Option<bool>,
     /// Validation failures and other remarks (for example "pointer at X is
     /// not readable").
     #[serde(default)]
@@ -416,12 +430,12 @@ mod tests {
                 hero_type: 3,
                 cur_vessel_id: Some(1000),
                 cur_preset_idx: Some(2),
-                vessels: vec![ProbeVessel {
+                universal_vessels: vec![ProbeVessel {
                     vessel_id: 1000,
                     relics: [1, 2, 3, 0, 0, 0],
                 }],
             }],
-            universal_vessels: vec![ProbeVessel {
+            hero_vessels: vec![ProbeVessel {
                 vessel_id: 9000,
                 relics: [0; 6],
             }],
@@ -433,6 +447,7 @@ mod tests {
                 vessel_id: 1000,
                 relics: [1, 2, 3, 0, 0, 0],
             }],
+            character_loaded: Some(true),
             notes: vec!["pointer at 0x10 not readable".into()],
         }
     }
@@ -490,12 +505,18 @@ mod tests {
                 hero_type: h,
                 cur_vessel_id: Some(u32::MAX),
                 cur_preset_idx: Some(99),
-                vessels: (0..MAX_PROBE_VESSELS as u32)
+                universal_vessels: (0..MAX_PROBE_UNIVERSAL as u32)
                     .map(|v| ProbeVessel {
                         vessel_id: v,
                         relics: [u32::MAX; 6],
                     })
                     .collect(),
+            })
+            .collect();
+        s.hero_vessels = (0..MAX_PROBE_VESSELS as u32)
+            .map(|v| ProbeVessel {
+                vessel_id: u32::MAX - v,
+                relics: [u32::MAX; 6],
             })
             .collect();
         assert!(

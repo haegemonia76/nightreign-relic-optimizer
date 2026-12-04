@@ -22,19 +22,21 @@
 //!   (valid byte `+0`, hero `+1`, name `+4` as 18 UTF-16 units, vessel `+0x2C`,
 //!   six handles `+0x30`), the same layout as the save.
 //! * Two MSVC `std::map` red-black trees hang off `C`. The head pointers are
-//!   `[C+0x08]` (vessels shared by all heroes, keyed by vessel id) and
+//!   `[C+0x08]` (the hero vessels of all heroes, ids x000-x006, keyed by vessel
+//!   id) and
 //!   `[C+0x20]` (hero records, keyed by hero type). A node has `left +0`,
 //!   `parent +8`, `right +0x10`, `isnil` byte `+0x19`; the head node is the
 //!   sentinel (`isnil == 1`) and its `+8` field is the root. A hero node holds
 //!   the key at `+0x20`, the current preset index (`i8`, `-1` unset) at
-//!   `+0x29`, the current vessel id at `+0x2C` and its own vessel tree head at
-//!   `+0x38`. A vessel node holds the key at `+0x1C` and a 28-byte record
+//!   `+0x29`, the current vessel id at `+0x2C` and the head of its universal vessel
+//!   tree (19xxx) at `+0x38`. A vessel node holds the key at `+0x1C` and a 28-byte record
 //!   (vessel id, six handles) at `+0x20`.
 //!
 //! The vessel tree locations were read from code that is obfuscated with
-//! Arxan junk (`0x1e0400`), so they carry an INFERRED status until the
-//! maintainer's run; every offset is therefore validated at run time and a
-//! failed validation becomes a note in the snapshot instead of a read.
+//! Arxan junk (`0x1e0400`) and confirmed by the maintainer's first run (the
+//! first guess had the two trees the wrong way round). Every offset is
+//! validated at run time and a failed validation becomes a note in the
+//! snapshot instead of a read.
 //!
 //! # Safety model
 //!
@@ -51,8 +53,8 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use nr_proto::{
-    MAX_PROBE_PRESETS, MAX_PROBE_VESSELS, ModMessage, ProbeHero, ProbePreset, ProbeSnapshot,
-    ProbeVessel,
+    MAX_PROBE_PRESETS, MAX_PROBE_UNIVERSAL, MAX_PROBE_VESSELS, ModMessage, ProbeHero, ProbePreset,
+    ProbeSnapshot, ProbeVessel,
 };
 
 use crate::signatures::{Image, SIGNATURES, Signature, find_unique};
@@ -63,8 +65,8 @@ const GDM_PLAYER_DATA: u64 = 0x8;
 const PGD_HERO: u64 = 0xC7;
 /// Offset of the preset container pointer in `PlayerGameData`.
 const PGD_PRESETS: u64 = 0x6F8;
-/// Offset of the shared vessel tree head pointer in the container.
-const CONT_UNIVERSAL: u64 = 0x08;
+/// Offset of the hero vessel tree head pointer in the container.
+const CONT_HERO_VESSELS: u64 = 0x08;
 /// Offset of the hero tree head pointer in the container.
 const CONT_HERO_TREE: u64 = 0x20;
 /// Offset of the first preset entry (before 8-byte alignment).
@@ -198,7 +200,7 @@ pub struct HeroNode {
     pub cur_preset_idx: Option<u8>,
     /// Current vessel id.
     pub cur_vessel_id: u32,
-    /// Head pointer of the hero's own vessel tree (not validated).
+    /// Head pointer of the hero's universal vessel tree (not validated).
     pub vessel_head: u64,
 }
 
@@ -426,10 +428,10 @@ fn probe_into<R: MemoryReader>(w: &mut Walker<'_, R>, slot: u64, snap: &mut Prob
     };
     read_presets(w, container, snap);
 
-    if let Some(head) = w.pointer(container + CONT_UNIVERSAL, "shared vessel tree head") {
-        let mut v = w.vessels(head, "shared vessels");
+    if let Some(head) = w.pointer(container + CONT_HERO_VESSELS, "hero vessel tree head") {
+        let mut v = w.vessels(head, "hero vessels");
         v.truncate(MAX_PROBE_VESSELS);
-        snap.universal_vessels = v;
+        snap.hero_vessels = v;
     }
     if let Some(head) = w.pointer(container + CONT_HERO_TREE, "hero tree head") {
         for node in w.tree(head, HERO_NODE_LEN, MAX_HEROES, "hero tree") {
@@ -443,8 +445,8 @@ fn probe_into<R: MemoryReader>(w: &mut Walker<'_, R>, slot: u64, snap: &mut Prob
                 ));
                 continue;
             }
-            let what = format!("hero {} vessels", h.hero_type);
-            let mut vessels = if plausible_pointer(h.vessel_head) {
+            let what = format!("hero {} universal vessels", h.hero_type);
+            let mut universal = if plausible_pointer(h.vessel_head) {
                 w.vessels(h.vessel_head, &what)
             } else {
                 w.notes.add(format!(
@@ -453,15 +455,42 @@ fn probe_into<R: MemoryReader>(w: &mut Walker<'_, R>, slot: u64, snap: &mut Prob
                 ));
                 Vec::new()
             };
-            vessels.truncate(MAX_PROBE_VESSELS);
+            universal.truncate(MAX_PROBE_UNIVERSAL);
             snap.per_hero.push(ProbeHero {
                 hero_type: h.hero_type,
                 cur_vessel_id: Some(h.cur_vessel_id),
                 cur_preset_idx: h.cur_preset_idx,
-                vessels,
+                universal_vessels: universal,
             });
         }
     }
+    snap.character_loaded = character_loaded(snap);
+}
+
+/// Whether the snapshot shows a loaded character. Evidence of loaded data:
+/// a valid preset, a non-zero relic handle anywhere (preset or vessel), a
+/// hero whose current vessel differs from the fresh-game default
+/// (`hero_type * 1000`, the first vessel of that hero) or a hero with a
+/// current preset index. A game that has not loaded a character (title screen)
+/// holds the defaults and none of these, so their absence reads as "not
+/// loaded". A loaded character with nothing equipped, no preset and default
+/// vessels is indistinguishable from that and also reads `Some(false)`.
+/// `None` when the structures were not reachable (no hero tree or no preset
+/// count), because nothing can be said then.
+pub fn character_loaded(s: &ProbeSnapshot) -> Option<bool> {
+    if !s.game_data_man_ok || s.preset_count.is_none() || s.per_hero.is_empty() {
+        return None;
+    }
+    let handle = |v: &ProbeVessel| v.relics.iter().any(|&h| h != 0);
+    let loaded = !s.presets.is_empty()
+        || s.hero_vessels.iter().any(handle)
+        || s.per_hero.iter().any(|h| {
+            h.universal_vessels.iter().any(handle)
+                || h.cur_preset_idx.is_some()
+                || h.cur_vessel_id
+                    .is_some_and(|v| v != u32::from(h.hero_type) * 1000)
+        });
+    Some(loaded)
 }
 
 fn read_presets<R: MemoryReader>(w: &mut Walker<'_, R>, container: u64, snap: &mut ProbeSnapshot) {
@@ -573,14 +602,14 @@ pub fn fit_for_wire(mut snapshot: ProbeSnapshot) -> ProbeSnapshot {
     if fits(&snapshot) {
         return snapshot;
     }
-    for (vessels, presets) in [(12, 100), (4, 50), (0, 20), (0, 0)] {
+    for (vessels, universal, presets) in [(64, 8, 100), (24, 4, 50), (0, 0, 20), (0, 0, 0)] {
         for h in &mut snapshot.per_hero {
-            h.vessels.truncate(vessels);
+            h.universal_vessels.truncate(universal);
         }
-        snapshot.universal_vessels.truncate(vessels);
+        snapshot.hero_vessels.truncate(vessels);
         snapshot.presets.truncate(presets);
         snapshot.notes.push(format!(
-            "snapshot trimmed to {vessels} vessels, {presets} presets to fit one message"
+            "snapshot trimmed to {vessels} hero vessels, {universal} universal, {presets} presets to fit one message"
         ));
         if fits(&snapshot) {
             break;
@@ -598,7 +627,10 @@ pub const MIN_INTERVAL: Duration = Duration::from_secs(1);
 /// First retry delay while the data is not readable yet.
 const RETRY_BASE: Duration = Duration::from_secs(1);
 /// Retry delay cap.
-const RETRY_MAX: Duration = Duration::from_secs(15);
+const RETRY_MAX: Duration = Duration::from_secs(5);
+/// Delay between automatic probes once everything is readable: the probe keeps
+/// watching so a character loaded later (or a changed loadout) is picked up.
+const WATCH_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Whether a snapshot holds everything a probe is expected to find.
 pub fn is_complete(s: &ProbeSnapshot) -> bool {
@@ -608,19 +640,30 @@ pub fn is_complete(s: &ProbeSnapshot) -> bool {
         && !s.per_hero.is_empty()
 }
 
-/// A short fingerprint of the state of a snapshot, used to log and send an
-/// automatic probe only when something changed.
+/// A short summary of the state of a snapshot; a change is logged.
 pub fn state_key(s: &ProbeSnapshot) -> String {
     format!(
-        "{}|{:?}|{:?}|{}|{}|{}|{}",
+        "{}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}",
         s.game_data_man_ok,
         s.hero_type,
         s.preset_count,
         s.presets.len(),
         s.per_hero.len(),
-        s.universal_vessels.len(),
+        s.hero_vessels.len(),
+        s.character_loaded
+            .map_or("?", |l| if l { "loaded" } else { "unloaded" }),
+        s.per_hero
+            .iter()
+            .map(|h| h.cur_vessel_id)
+            .collect::<Vec<_>>(),
         s.notes.join(";")
     )
+}
+
+/// The complete content of a snapshot as a string; a change is sent to the app
+/// (a loaded character changes handles, names and vessels, not only counts).
+pub fn content_key(s: &ProbeSnapshot) -> String {
+    serde_json::to_string(s).unwrap_or_default()
 }
 
 /// What to do with a finished probe.
@@ -663,7 +706,8 @@ impl Scheduler {
             return false;
         }
         if !self.connected {
-            // Fresh connection: probe once, then retry until complete.
+            // Fresh connection: probe now, then keep probing (backoff while
+            // unreadable, a steady interval afterwards).
             self.connected = true;
             self.auto_pending = true;
             self.next_auto = Some(now);
@@ -690,9 +734,10 @@ impl Scheduler {
     /// Reports the probe started by the last `tick`.
     pub fn finished(&mut self, now: Instant, snapshot: &ProbeSnapshot) -> Outcome {
         let key = state_key(snapshot);
-        let complete = is_complete(snapshot);
-        if complete {
-            self.auto_pending = false;
+        let content = content_key(snapshot);
+        if is_complete(snapshot) {
+            self.auto_pending = true;
+            self.next_auto = Some(now + WATCH_INTERVAL);
             self.retry_step = 0;
         } else {
             let factor = 1u32 << self.retry_step.min(8);
@@ -704,10 +749,10 @@ impl Scheduler {
         if log {
             self.last_logged = Some(key.clone());
         }
-        let changed = self.last_sent.as_deref() != Some(key.as_str());
+        let changed = self.last_sent.as_deref() != Some(content.as_str());
         let send = self.running_for_request || changed;
         if send {
-            self.last_sent = Some(key);
+            self.last_sent = Some(content);
         }
         Outcome { send, log }
     }
@@ -777,13 +822,14 @@ impl<R: MemoryReader, T: Transport> Driver<R, T> {
         let outcome = self.scheduler.finished(now, &snapshot);
         if outcome.log {
             (self.log)(&format!(
-                "probe: game_data_man_ok={} hero={:?} presets={:?}/{} heroes={} shared_vessels={} notes={:?}",
+                "probe: game_data_man_ok={} hero={:?} presets={:?}/{} heroes={} hero_vessels={} loaded={:?} notes={:?}",
                 snapshot.game_data_man_ok,
                 snapshot.hero_type,
                 snapshot.preset_count,
                 snapshot.presets.len(),
                 snapshot.per_hero.len(),
-                snapshot.universal_vessels.len(),
+                snapshot.hero_vessels.len(),
+                snapshot.character_loaded,
                 snapshot.notes,
             ));
         }
@@ -1147,10 +1193,17 @@ mod tests {
         assert_eq!(s.per_hero[0].cur_preset_idx, Some(7));
         assert_eq!(s.per_hero[1].cur_vessel_id, Some(1000));
         assert_eq!(s.per_hero[2].cur_preset_idx, None);
-        let ids: Vec<_> = s.per_hero[1].vessels.iter().map(|v| v.vessel_id).collect();
+        let ids: Vec<_> = s.per_hero[1]
+            .universal_vessels
+            .iter()
+            .map(|v| v.vessel_id)
+            .collect();
         assert_eq!(ids, [1000, 1001, 1002]);
-        assert_eq!(s.per_hero[1].vessels[0].relics, [11, 12, 13, 0, 0, 0]);
-        let shared: Vec<_> = s.universal_vessels.iter().map(|v| v.vessel_id).collect();
+        assert_eq!(
+            s.per_hero[1].universal_vessels[0].relics,
+            [11, 12, 13, 0, 0, 0]
+        );
+        let shared: Vec<_> = s.hero_vessels.iter().map(|v| v.vessel_id).collect();
         assert_eq!(shared, [9000, 9001]);
         assert!(s.notes.is_empty(), "{:?}", s.notes);
         assert!(is_complete(&s));
@@ -1299,7 +1352,7 @@ mod tests {
     fn cyclic_right_chain_terminates_with_cap() {
         let (mut m, slot, container) = world();
         let mut b = [0u8; 8];
-        m.read(container + CONT_UNIVERSAL, &mut b);
+        m.read(container + CONT_HERO_VESSELS, &mut b);
         let head = u64::from_le_bytes(b);
         m.read(head + HEAD_ROOT, &mut b);
         let root = u64::from_le_bytes(b);
@@ -1323,7 +1376,7 @@ mod tests {
         let s = probe(&m, slot);
         let types: Vec<_> = s.per_hero.iter().map(|h| h.hero_type).collect();
         assert_eq!(types, [2, 5]);
-        assert!(s.per_hero.iter().all(|h| h.vessels.is_empty()));
+        assert!(s.per_hero.iter().all(|h| h.universal_vessels.is_empty()));
         assert!(s.notes.iter().any(|n| n.contains("key 0")));
         assert!(s.notes.iter().any(|n| n.contains("not a tree head")));
         assert!(s.notes.iter().any(|n| n.contains("implausible")));
@@ -1333,7 +1386,7 @@ mod tests {
     fn child_pointer_into_unmapped_memory_keeps_readable_part() {
         let (mut m, slot, container) = world();
         let mut b = [0u8; 8];
-        m.read(container + CONT_UNIVERSAL, &mut b);
+        m.read(container + CONT_HERO_VESSELS, &mut b);
         let head = u64::from_le_bytes(b);
         m.read(head + HEAD_ROOT, &mut b);
         let root = u64::from_le_bytes(b);
@@ -1344,16 +1397,16 @@ mod tests {
                 .iter()
                 .any(|n| n.contains("0x6000000") && n.contains("not readable"))
         );
-        assert!(!s.universal_vessels.is_empty());
+        assert!(!s.hero_vessels.is_empty());
     }
 
     #[test]
     fn empty_tree_is_valid() {
         let (mut m, slot, container) = world();
         let empty = m.tree(vec![]);
-        m.put_u64(container + CONT_UNIVERSAL, empty);
+        m.put_u64(container + CONT_HERO_VESSELS, empty);
         let s = probe(&m, slot);
-        assert!(s.universal_vessels.is_empty());
+        assert!(s.hero_vessels.is_empty());
         assert!(s.notes.is_empty(), "{:?}", s.notes);
     }
 
@@ -1364,10 +1417,10 @@ mod tests {
             .map(|i| vessel_node(i, [0; 6]))
             .collect();
         let big = m.tree(nodes);
-        m.put_u64(container + CONT_UNIVERSAL, big);
+        m.put_u64(container + CONT_HERO_VESSELS, big);
         let s = probe(&m, slot);
         assert!(s.notes.iter().any(|n| n.contains("cut off")));
-        assert_eq!(s.universal_vessels.len(), MAX_PROBE_VESSELS);
+        assert_eq!(s.hero_vessels.len(), MAX_PROBE_VESSELS);
     }
 
     #[test]
@@ -1485,7 +1538,7 @@ mod tests {
                     hero_type: 1,
                     cur_vessel_id: Some(1),
                     cur_preset_idx: None,
-                    vessels: vec![],
+                    universal_vessels: vec![],
                 }],
                 preset_count: Some(100),
                 ..ProbeSnapshot::default()
@@ -1541,10 +1594,135 @@ mod tests {
                 logs += o.log as u32;
             }
         }
-        // 1, 2, 4, 8, then capped at 15 s, stops after the first complete one.
-        assert_eq!(runs, [0, 1, 3, 7, 15, 30]);
+        // Backoff 1, 2, 4, then capped at 5 s; once complete it keeps
+        // watching every 5 s.
+        assert_eq!(runs, [0, 1, 3, 7, 12, 17, 22, 27, 32, 37]);
         assert_eq!(sends, 2, "one incomplete state, one complete state");
         assert_eq!(logs, 2);
+    }
+
+    #[test]
+    fn scheduler_sends_when_the_content_changes_not_only_the_counts() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut s = Scheduler::new();
+        let mut unloaded = snap(true);
+        unloaded.character_loaded = Some(false);
+        let mut loaded = snap(true);
+        loaded.character_loaded = Some(true);
+        let mut renamed = loaded.clone();
+        renamed.presets = vec![ProbePreset {
+            index: 0,
+            hero_id: 1,
+            name: "a".into(),
+            vessel_id: 1,
+            relics: [0; 6],
+        }];
+        let mut other = renamed.clone();
+        other.presets[0].relics[0] = 7; // same counts, different handle
+        let mut seen = Vec::new();
+        for (sec, snapshot) in [
+            (0, &unloaded),
+            (5, &unloaded),
+            (10, &loaded),
+            (15, &loaded),
+            (20, &renamed),
+            (25, &other),
+            (30, &other),
+        ] {
+            assert!(s.tick(at(sec), true, false), "watching at {sec}");
+            let o = s.finished(at(sec), snapshot);
+            seen.push((sec, o.send, o.log));
+        }
+        assert_eq!(
+            seen,
+            [
+                (0, true, true),
+                (5, false, false),
+                (10, true, true),
+                (15, false, false),
+                (20, true, true),
+                (25, true, false),
+                (30, false, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn character_loaded_heuristic() {
+        let base = |hero, cur, idx| ProbeSnapshot {
+            game_data_man_ok: true,
+            hero_type: Some(1),
+            preset_count: Some(100),
+            per_hero: vec![ProbeHero {
+                hero_type: hero,
+                cur_vessel_id: Some(cur),
+                cur_preset_idx: idx,
+                universal_vessels: vec![],
+            }],
+            ..ProbeSnapshot::default()
+        };
+        // Fresh defaults: unloaded.
+        assert_eq!(character_loaded(&base(3, 3000, None)), Some(false));
+        // Each kind of evidence on its own.
+        assert_eq!(character_loaded(&base(3, 3001, None)), Some(true));
+        assert_eq!(character_loaded(&base(3, 3000, Some(0))), Some(true));
+        let mut s = base(3, 3000, None);
+        s.hero_vessels = vec![ProbeVessel {
+            vessel_id: 3000,
+            relics: [0, 0, 5, 0, 0, 0],
+        }];
+        assert_eq!(character_loaded(&s), Some(true));
+        let mut s = base(3, 3000, None);
+        s.per_hero[0].universal_vessels = vec![ProbeVessel {
+            vessel_id: 19000,
+            relics: [1, 0, 0, 0, 0, 0],
+        }];
+        assert_eq!(character_loaded(&s), Some(true));
+        let mut s = base(3, 3000, None);
+        s.presets = vec![ProbePreset {
+            index: 0,
+            hero_id: 3,
+            name: String::new(),
+            vessel_id: 3000,
+            relics: [0; 6],
+        }];
+        assert_eq!(character_loaded(&s), Some(true));
+        // All-zero vessels are not evidence.
+        let mut s = base(3, 3000, None);
+        s.hero_vessels = vec![ProbeVessel {
+            vessel_id: 3000,
+            relics: [0; 6],
+        }];
+        assert_eq!(character_loaded(&s), Some(false));
+        // Unreachable structures: no claim.
+        assert_eq!(character_loaded(&ProbeSnapshot::default()), None);
+        let mut s = base(3, 3001, None);
+        s.preset_count = None;
+        assert_eq!(character_loaded(&s), None);
+    }
+
+    #[test]
+    fn probe_reports_loaded_state() {
+        let (mut m, slot, container) = world();
+        let s = probe(&m, slot);
+        assert_eq!(s.character_loaded, Some(true));
+        // Fresh game: no valid preset, default vessels, no handles.
+        m.write(container + 0x30, &[0u8; 80]);
+        m.write(container + 0x30 + 7 * 80, &[0u8; 80]);
+        let mut b = [0u8; 8];
+        m.read(container + 0x20, &mut b);
+        let head = u64::from_le_bytes(b);
+        m.read(head + HEAD_ROOT, &mut b);
+        // Rebuild trees with defaults only.
+        let hv = m.tree(vec![vessel_node(1000, [0; 6])]);
+        let v4 = m.tree(vec![vessel_node(19000, [0; 6])]);
+        let heroes = m.tree(vec![hero_node(4, -1, 4000, v4)]);
+        m.put_u64(container + CONT_HERO_VESSELS, hv);
+        m.put_u64(container + 0x20, heroes);
+        let s = probe(&m, slot);
+        assert_eq!(s.presets.len(), 0);
+        assert_eq!(s.character_loaded, Some(false));
     }
 
     struct FakeTransport {
@@ -1650,12 +1828,18 @@ mod tests {
                 hero_type: h,
                 cur_vessel_id: Some(u32::MAX),
                 cur_preset_idx: Some(99),
-                vessels: (0..MAX_PROBE_VESSELS as u32)
+                universal_vessels: (0..MAX_PROBE_UNIVERSAL as u32)
                     .map(|v| ProbeVessel {
                         vessel_id: u32::MAX - v,
                         relics: [u32::MAX; 6],
                     })
                     .collect(),
+            })
+            .collect();
+        big.hero_vessels = (0..MAX_PROBE_VESSELS as u32)
+            .map(|v| ProbeVessel {
+                vessel_id: u32::MAX - v,
+                relics: [u32::MAX; 6],
             })
             .collect();
         assert!(
