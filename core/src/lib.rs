@@ -2,6 +2,7 @@
 
 pub mod gamedata;
 pub mod locate;
+pub mod mix;
 pub mod optimise;
 pub mod save;
 pub mod stacking;

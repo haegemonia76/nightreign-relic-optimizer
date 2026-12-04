@@ -9,16 +9,15 @@ const S = {
   notice: null,     // one-off success message
   profile: null,    // selected profile index
   hero: null,       // selected hero key
-  objective: "damage",
+  mix: Mix.defaultMix(), // build mix (mix.js), moved by the gauges of mixpanel.js
+  buildAbort: null, // AbortController of the in-flight /api/builds request
   vessel: "best",   // selected vessel id (string) or "best" for the best of all vessels
   vesselScope: null, // "profile/hero" the selection belongs to
   heroes: [],
   buildToken: 0,
-  pending: null,    // build waiting for confirmation
   heroSource: "manual", // "game" while the hero was taken from the mod, else "manual"
   gameHeroPending: false, // take the game hero when the hero list is next built (first connect)
   dryTouched: false,      // the user toggled Dry run: their choice wins over the default
-  ackDone: null,          // resolver of the open confirmation dialog
   wasConnected: false,    // mod connection seen by the last state poll
   tab: "optimize",  // "optimize" | "loadouts"
   data: null,       // last /api/builds response
@@ -45,10 +44,11 @@ function el(tag, props = {}, children = []) {
   return node;
 }
 
-async function api(path, body) {
+async function api(path, body, signal) {
   const opts = body === undefined
     ? {}
     : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
+  if (signal) opts.signal = signal;
   let resp;
   try {
     resp = await fetch(path, opts);
@@ -259,9 +259,12 @@ async function showBuilds() {
     return;
   }
   box.replaceChildren(el("p", { class: "muted", text: "Optimising..." }));
+  // A newer request supersedes the one in flight.
+  if (S.buildAbort) S.buildAbort.abort();
+  const abort = (S.buildAbort = new AbortController());
   let data;
   try {
-    data = await api(`/api/builds?profile=${S.profile}&hero=${S.hero}&objective=${S.objective}&vessel=${S.vessel}${targetQuery()}`);
+    data = await api(`/api/builds?profile=${S.profile}&hero=${S.hero}&mix=${encodeURIComponent(Mix.toQuery(S.mix))}&vessel=${S.vessel}${targetQuery()}`, undefined, abort.signal);
   } catch (e) {
     if (token !== S.buildToken) return;
     if (S.vessel !== "best") {
@@ -294,25 +297,24 @@ function renderBuilds() {
   box.replaceChildren();
   clearBuildChrome();
   S.current = null;
-  const result = data.results[0];
   if (!data.hero_in_profile) {
     box.append(banner("warn", `${data.hero.name} has no loadout in this profile, so no vessels are known for it.`));
   }
   if (data.ownership_note) box.append(banner("warn", data.ownership_note));
-  if (result.builds.length === 0) {
+  if (data.builds.length === 0) {
     box.append(el("p", {
       text: data.vessel
-        ? "No builds: none of your relics can be placed in this vessel for this objective."
-        : "No builds: no usable vessel and relic combination was found for this hero and objective.",
+        ? "No builds: none of your relics can be placed in this vessel for this build mix."
+        : "No builds: no usable vessel and relic combination was found for this hero and build mix.",
     }));
     updateGameButtons();
     return;
   }
-  if (data.vessel && result.builds.some((b) => b.slots.some((s) => s.empty))) {
+  if (data.vessel && data.builds.some((b) => b.slots.some((s) => s.empty))) {
     box.append(banner("warn", "This vessel has fewer matching relics than slots, so the builds below leave some slots empty."));
   }
   const tabs = $("build-tabs");
-  result.builds.forEach((b, i) => {
+  data.builds.forEach((b, i) => {
     const t = el("button", { type: "button", role: "tab", "aria-selected": String(i === S.buildIdx) }, [
       el("span", { text: `Build #${b.rank}` }),
       el("b", { text: fmt(b.score) }),
@@ -320,7 +322,7 @@ function renderBuilds() {
     t.onclick = () => { S.buildIdx = i; renderBuilds(); };
     tabs.append(t);
   });
-  const build = result.builds[S.buildIdx];
+  const build = data.builds[S.buildIdx];
   S.current = { build, hero: data.hero };
   box.append(card(build));
   $("legend").replaceChildren(legend(data.colour_legend || []));
@@ -381,16 +383,26 @@ function card(b) {
     el("span", { class: "vessel", text: b.vessel_label }),
     chips,
     targetChip(b),
+    objectiveScores(b),
     el("span", { class: "score" }, [el("span", { text: "Score" }), el("b", { text: fmt(b.score) })]),
   ]);
   const slots = el("div", { class: "slots" }, b.slots.map(slotView));
   return el("div", { class: "build" }, [head, slots, $("actions")]);
 }
 
+// Small chips "Damage 8.2 · Surv 5.1": the build's score under each active
+// objective alone (only when the mix has several).
+function objectiveScores(b) {
+  const entries = Object.entries(b.objective_scores || {});
+  if (entries.length < 2) return null;
+  return el("span", { class: "obj-scores", title: "Score of this build under each objective alone" },
+    entries.map(([o, v]) => el("span", { class: `obj-chip o-${o}`, text: `${Mix.SHORT[o]} ${fmt(v)}` })));
+}
+
 function slotView(s) {
   const kind = s.deep ? "Deep" : "Normal";
   if (s.empty) {
-    return el("div", { class: "slot empty" }, [el("div", { class: "slot-head", text: `${kind} slot: empty` })]);
+    return el("div", { class: `slot empty${s.deep ? " deep" : ""}` }, [el("div", { class: "slot-head", text: `${kind} slot: empty` })]);
   }
   const dot = el("span", { class: `dot c-${s.colour ? s.colour.name : "unknown"}${s.deep ? " deep" : ""}` });
   const head = el("div", { class: "slot-head" }, [
@@ -414,7 +426,7 @@ function slotView(s) {
   const also = (s.also_on || []).length
     ? el("div", { class: "also-on", text: `Also equipped on: ${s.also_on.map((h) => h.name).join(", ")}` })
     : null;
-  return el("div", { class: "slot" }, [head, list, also]);
+  return el("div", { class: s.deep ? "slot deep" : "slot" }, [head, list, also]);
 }
 
 async function openApply(build, hero) {
@@ -424,61 +436,75 @@ async function openApply(build, hero) {
     window.scrollTo(0, 0);
     return;
   }
-  S.pending = { build, hero };
-  const obj = S.objective.slice(0, 3);
+  const single = S.mix.values.filter((v, i) => S.mix.on[i] && v > 0).length === 1;
+  const obj = single ? Mix.dominant(S.mix).slice(0, 3) : "mix";
   const online = !!S.loaded.needs_risk_acceptance;
-  const prefix = online ? "risk" : "apply";
-  $(`${prefix}-name`).value = `NR ${hero.name} ${obj}${build.rank}`.slice(0, 18);
-  $(`${prefix}-summary`).textContent =
-    `${hero.name}, ${build.vessel_label}, score ${fmt(build.score)}, in profile ${S.profile + 1} of ${S.loaded.path}`;
-  $(`${prefix}-error`).hidden = true;
-  if (online) {
-    $("risk-accept").checked = false;
-    $("risk-confirm").disabled = true;
-  }
-  $(`${prefix}-dialog`).showModal();
-}
-
-// Sends the pending build; `risk` is true only from the .sl2 risk dialog,
-// where the user ticked the acceptance for this very action.
-async function submitApply(prefix, risk) {
-  const { build, hero } = S.pending;
-  const btn = $(`${prefix}-confirm`);
-  btn.disabled = true;
-  try {
-    const body = {
-      path: S.loaded.path,
-      profile: S.profile,
-      hero: hero.key,
-      vessel_id: build.vessel_id,
-      relics: build.handles,
-      name: $(`${prefix}-name`).value,
-    };
-    if (risk) body.accept_ban_risk = true;
-    const r = await api("/api/apply", body);
-    $(`${prefix}-dialog`).close();
-    S.loaded = r.loaded;
-    S.notice = `Preset added${risk ? " to the .sl2" : ""}. Backup written to ${r.backup}`;
-    try { S.state = await api("/api/state"); } catch (e) { /* ignore */ }
-    renderBanners();
-    renderLoaded({ profile: S.profile, hero: S.hero });
-    window.scrollTo(0, 0);
-  } catch (e) {
-    $(`${prefix}-error`).textContent = risk ? `The .sl2 was not edited: ${e.message}` : e.message;
-    $(`${prefix}-error`).hidden = false;
-  } finally {
-    btn.disabled = risk ? !$("risk-accept").checked : false;
-  }
-}
-
-function confirmApply(ev) {
-  ev.preventDefault();
-  submitApply("apply", false);
-}
-
-function confirmRisk(ev) {
-  ev.preventDefault();
-  if ($("risk-accept").checked) submitApply("risk", true);
+  let nameInput;
+  let accept;
+  const summary = el("p", { text: `${hero.name}, ${build.vessel_label}, score ${fmt(build.score)}, in profile ${S.profile + 1} of ${S.loaded.path}` });
+  const nameField = () => {
+    nameInput = el("input", { type: "text", id: "preset-name", maxlength: "18", required: "" });
+    nameInput.value = `NR ${hero.name} ${obj}${build.rank}`.slice(0, 18);
+    return el("div", { class: "field" }, [el("label", { for: "preset-name", text: "Preset name" }), nameInput]);
+  };
+  const body = online
+    ? () => [
+      summary,
+      el("p", {}, ["This changes ", el("code", { text: "NR0000.sl2" }), ", the save used by the online game, which is protected by Easy Anti-Cheat. FromSoftware / Bandai Namco may treat a modified save as cheating and can suspend or ban your account. The safer way is to edit the ", el("code", { text: ".co2" }), " and play offline with me3."]),
+      el("p", { text: "This tool is not affiliated with FromSoftware or Bandai Namco. It is provided \u201cas is\u201d, without warranty. By continuing you accept the risk of a ban or of a lost save, and you agree that the author and contributors are not responsible or liable for any ban, suspension, loss or damage. A backup of the file is written next to it first. Close the game first." }),
+      nameField(),
+      el("label", { class: "check" }, [
+        (accept = el("input", { type: "checkbox" })),
+        el("span", { class: "box", "aria-hidden": "true" }),
+        el("span", { text: "I understand and accept the risk of a ban, and that the author is not responsible" }),
+      ]),
+    ]
+    : () => [
+      summary,
+      el("ul", { class: "warnings" }, [
+        el("li", {}, [el("strong", { text: "Close the game first." }), " The save is rewritten and the game must not be running."]),
+        el("li", { text: "A backup of the save is made next to it before anything is written." }),
+        el("li", {}, ["This edits the ", el("code", { text: ".co2" }), " (Seamless Co-op). The ", el("code", { text: ".sl2" }), " is only edited after an explicit risk acceptance."]),
+        el("li", { text: "Use offline or Seamless Co-op only, never with Easy Anti-Cheat enabled. Editing saves can get an online account banned." }),
+        el("li", { text: "Existing vessel loadouts are left alone; a new preset is added." }),
+      ]),
+      nameField(),
+    ];
+  const r = await Dialog.custom({
+    title: online ? "Edit the online save (.sl2)?" : "Add this build as a preset?",
+    role: online ? "alertdialog" : "dialog",
+    danger: true,
+    dismissable: false,
+    confirmText: online ? "Edit the .sl2" : "Add preset",
+    initialFocus: online ? "cancel" : "first",
+    body,
+    canConfirm: online ? () => accept.checked : undefined,
+    // The .sl2 request carries accept_ban_risk only because the user ticked
+    // the acceptance for this very action.
+    onConfirm: async () => {
+      const req = {
+        path: S.loaded.path,
+        profile: S.profile,
+        hero: hero.key,
+        vessel_id: build.vessel_id,
+        relics: build.handles,
+        name: nameInput.value,
+      };
+      if (online) req.accept_ban_risk = true;
+      try {
+        return await api("/api/apply", req);
+      } catch (e) {
+        throw new Error(online ? `The .sl2 was not edited: ${e.message}` : e.message);
+      }
+    },
+  });
+  if (!r.confirmed) return;
+  S.loaded = r.value.loaded;
+  S.notice = `Preset added${online ? " to the .sl2" : ""}. Backup written to ${r.value.backup}`;
+  try { S.state = await api("/api/state"); } catch (e) { /* ignore */ }
+  renderBanners();
+  renderLoaded({ profile: S.profile, hero: S.hero });
+  window.scrollTo(0, 0);
 }
 
 // The mod as the game reported it, from the last /api/state poll.
@@ -586,41 +612,29 @@ function syncDryDefault() {
   $("dry-run-bar").checked = want;
 }
 
-// Opens the one-time confirmation dialog; resolves true once the
+// Opens the one-time permission dialog; resolves true once the
 // acknowledgement was stored, false when cancelled.
-function askAck() {
-  const dlg = $("ack-dialog");
-  $("ack-error").hidden = true;
-  return new Promise((resolve) => {
-    S.ackDone = resolve;
-    dlg.showModal();
-    $("ack-accept").focus();
+async function askAck() {
+  const r = await Dialog.custom({
+    title: "Allow the mod to edit the running game?",
+    role: "alertdialog",
+    danger: true,
+    dismissable: false,
+    confirmText: "I understand, allow",
+    initialFocus: "confirm",
+    body: ["Apply in game writes the chosen relics into the memory of the running game (seven small checked writes, with undo). It is limited to the one game build the mod knows, is refused otherwise, and never touches your save file directly. Nothing is written for a dry run. You only confirm once; you can revoke this at any time."],
+    onConfirm: async () => {
+      try {
+        await api("/api/mod/ack", { accept: true });
+      } catch (e) {
+        throw new Error(e.code === "no_config_dir"
+          ? "The app has no configuration folder, so the permission cannot be stored. Nothing was allowed."
+          : `${e.message} Nothing was allowed.`);
+      }
+      await refreshState(true);
+    },
   });
-}
-
-function closeAck(result) {
-  const done = S.ackDone;
-  S.ackDone = null;
-  if ($("ack-dialog").open) $("ack-dialog").close();
-  if (done) done(result);
-}
-
-async function acceptAck(ev) {
-  ev.preventDefault();
-  const btn = $("ack-accept");
-  btn.disabled = true;
-  try {
-    await api("/api/mod/ack", { accept: true });
-    await refreshState(true);
-    closeAck(true);
-  } catch (e) {
-    $("ack-error").textContent = e.code === "no_config_dir"
-      ? "The app has no configuration folder, so the permission cannot be stored. Nothing was allowed."
-      : `${e.message} Nothing was allowed.`;
-    $("ack-error").hidden = false;
-  } finally {
-    btn.disabled = false;
-  }
+  return r.confirmed;
 }
 
 async function revokeAck() {
@@ -689,12 +703,17 @@ function changesSentence(r, label) {
 
 async function applyInGame(build, hero, btn, out) {
   const dry = dryRun();
-  if (!dry && !window.confirm(
-    `Apply ${hero.name}, ${build.vessel_label} in the running game?\n\n` +
-    "This REPLACES the relics currently in that vessel in the game's memory and makes it the hero's current vessel. " +
-    "You must be in the Hold with the Relic Rites screen closed. " +
-    "The game keeps the change and writes it at its next save; the save file is not modified by this tool. " +
-    "You can undo it in this session.")) {
+  if (!dry && !(await Dialog.confirm({
+    title: `Apply ${hero.name}, ${build.vessel_label} in the running game?`,
+    body: [
+      "This REPLACES the relics currently in that vessel in the game's memory and makes it the hero's current vessel. " +
+      "You must be in the Hold with the Relic Rites screen closed. " +
+      "The game keeps the change and writes it at its next save; the save file is not modified by this tool. " +
+      "You can undo it in this session.",
+    ],
+    confirmText: "Apply in game",
+    danger: true,
+  }))) {
     return;
   }
   btn.disabled = true;
@@ -718,10 +737,16 @@ async function applyInGame(build, hero, btn, out) {
     // The mod keeps one undo snapshot. A second real apply needs the first one
     // to be undone or replaced; offer to replace it.
     if (!r.ok && !dry && /can still be undone/.test(r.error || "")) {
-      if (window.confirm(
-        "An earlier in-game apply can still be undone.\n\n" +
-        "Applying this build replaces it: the earlier apply stays in the game but can no longer be undone from here. " +
-        "To keep the ability to undo it, cancel and press 'Undo last in-game apply' first.\n\nApply this build anyway?")) {
+      if (await Dialog.confirm({
+        title: "An earlier in-game apply can still be undone",
+        body: [
+          "Applying this build replaces it: the earlier apply stays in the game but can no longer be undone from here. " +
+          "To keep the ability to undo it, cancel and press 'Undo last in-game apply' first.",
+          "Apply this build anyway?",
+        ],
+        confirmText: "Apply anyway",
+        danger: true,
+      })) {
         r = await send(true);
       }
     }
@@ -750,7 +775,11 @@ async function applyInGame(build, hero, btn, out) {
 
 async function undoInGame() {
   const out = $("undo-result");
-  if (!window.confirm("Restore what the last in-game apply changed? (Only works while the game has not changed that vessel since.)")) return;
+  if (!(await Dialog.confirm({
+    title: "Restore the last in-game apply?",
+    body: "Restore what the last in-game apply changed? (Only works while the game has not changed that vessel since.)",
+    confirmText: "Restore",
+  }))) return;
   $("undo-btn").disabled = true;
   $("undo-btn-bar").disabled = true;
   out.className = "game-result";
@@ -823,9 +852,6 @@ function wire() {
   $("undo-btn-bar").onclick = undoInGame;
   $("revoke-btn").onclick = revokeAck;
   $("apply-btn").onclick = requestApply;
-  $("ack-cancel").onclick = () => closeAck(false);
-  $("ack-dialog").addEventListener("cancel", (ev) => { ev.preventDefault(); closeAck(false); });
-  $("ack-form").onsubmit = acceptAck;
   $("preset-btn").onclick = () => {
     if (S.current) openApply(S.current.build, S.current.hero);
   };
@@ -833,20 +859,6 @@ function wire() {
   const syncSetup = () => { $("setup").open = !setup.matches; };
   syncSetup();
   setup.addEventListener("change", syncSetup);
-  for (const tab of document.querySelectorAll("#tabs button")) {
-    tab.onclick = () => {
-      S.objective = tab.dataset.objective;
-      for (const t of document.querySelectorAll("#tabs button")) {
-        t.setAttribute("aria-selected", String(t === tab));
-      }
-      showBuilds();
-    };
-  }
-  $("apply-cancel").onclick = () => $("apply-dialog").close();
-  $("apply-form").onsubmit = confirmApply;
-  $("risk-cancel").onclick = () => $("risk-dialog").close();
-  $("risk-accept").onchange = () => { $("risk-confirm").disabled = !$("risk-accept").checked; };
-  $("risk-form").onsubmit = confirmRisk;
   $("save-path").addEventListener("input", updateSaveNote);
 }
 

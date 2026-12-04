@@ -12,6 +12,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::Deserialize;
 
+use crate::mix::{CARRIER, Mix};
+
 /// Base profile shipped with the application.
 pub const BASE_TOML: &str = include_str!("../data/weights/base.toml");
 
@@ -322,6 +324,40 @@ impl WeightProfile {
             .collect();
         ids.sort_unstable();
         ids
+    }
+}
+
+impl WeightProfile {
+    /// A profile for `hero` whose weights, under [`CARRIER`], are the linear
+    /// combination of the active objectives' weights by their shares. Every
+    /// factor already attached to `self` (a Nightlord target, see
+    /// `target::TargetSet::scale`) is applied before mixing. Only `hero`'s
+    /// weights are filled in; a mix of one objective at share 1 gives exactly
+    /// that objective's weights.
+    pub fn mixed(&self, hero: Hero, mix: &Mix) -> WeightProfile {
+        let active = mix.active();
+        let mut ids: HashSet<u32> = self.category_of.keys().copied().collect();
+        for table in self.default.values() {
+            ids.extend(table.effects.keys());
+        }
+        for ((h, _), table) in &self.heroes {
+            if *h == hero {
+                ids.extend(table.effects.keys());
+            }
+        }
+        let mut table = Table::default();
+        for id in ids {
+            let mut combined = 0.0;
+            for &(objective, share) in &active {
+                combined += share * self.weight(hero, objective, id);
+            }
+            if combined != 0.0 {
+                table.effects.insert(id, combined);
+            }
+        }
+        let mut out = WeightProfile::default();
+        out.heroes.insert((hero, CARRIER), table);
+        out
     }
 }
 

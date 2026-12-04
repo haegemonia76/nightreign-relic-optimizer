@@ -7,6 +7,7 @@
 <link rel="stylesheet" href="/style.css">
 <link rel="stylesheet" href="/weights.css">
 <link rel="stylesheet" href="/targets.css">
+<link rel="stylesheet" href="/mix.css">
 </head>
 <body>
 <header class="top">
@@ -92,11 +93,13 @@
 
   <section id="results-section" class="card main-card" hidden>
     <h2><span class="badge">3</span>Builds</h2>
-    <div id="tabs" class="seg" role="tablist" aria-label="Objective">
-      <button type="button" role="tab" data-objective="damage" aria-selected="true">Damage</button>
-      <button type="button" role="tab" data-objective="survivability" aria-selected="false">Survivability</button>
-      <button type="button" role="tab" data-objective="support" aria-selected="false">Support</button>
-      <button type="button" role="tab" data-objective="exploration" aria-selected="false">Exploration</button>
+    <div id="mix-panel" class="mix-panel" role="group" aria-labelledby="mix-title">
+      <div class="mix-head">
+        <h3 id="mix-title">Build mix</h3>
+        <div id="mix-presets" class="mix-presets"></div>
+        <span id="mix-sum" class="mix-sum muted"></span>
+      </div>
+      <div id="mix-rows" class="mix-rows"></div>
     </div>
     <div id="target-block" class="target-block">
       <div class="target-panel">
@@ -160,66 +163,16 @@
   </section>
 </main>
 
-<dialog id="apply-dialog">
-  <form method="dialog" id="apply-form">
-    <h2>Add this build as a preset?</h2>
-    <p id="apply-summary"></p>
-    <ul class="warnings">
-      <li><strong>Close the game first.</strong> The save is rewritten and the game must not be running.</li>
-      <li>A backup of the save is made next to it before anything is written.</li>
-      <li>This edits the <code>.co2</code> (Seamless Co-op). The <code>.sl2</code> is only edited after an explicit risk acceptance.</li>
-      <li>Use offline or Seamless Co-op only, never with Easy Anti-Cheat enabled. Editing saves can get an online account banned.</li>
-      <li>Existing vessel loadouts are left alone; a new preset is added.</li>
-    </ul>
-    <div class="field">
-      <label for="preset-name">Preset name</label>
-      <input id="preset-name" type="text" maxlength="18" required>
-    </div>
-    <p id="apply-error" class="error" hidden></p>
-    <div class="btns buttons">
-      <button type="button" id="apply-cancel">Cancel</button>
-      <button type="submit" id="apply-confirm" class="danger">Add preset</button>
-    </div>
-  </form>
-</dialog>
-
-<dialog id="risk-dialog" aria-labelledby="risk-title">
-  <form method="dialog" id="risk-form">
-    <h2 id="risk-title">Edit the online save (.sl2)?</h2>
-    <p id="risk-summary"></p>
-    <p>This changes <code>NR0000.sl2</code>, the save used by the online game, which is protected by Easy Anti-Cheat. FromSoftware / Bandai Namco may treat a modified save as cheating and can suspend or ban your account. The safer way is to edit the <code>.co2</code> and play offline with me3.</p>
-    <p>This tool is not affiliated with FromSoftware or Bandai Namco. It is provided &ldquo;as is&rdquo;, without warranty. By continuing you accept the risk of a ban or of a lost save, and you agree that the author and contributors are not responsible or liable for any ban, suspension, loss or damage. A backup of the file is written next to it first. Close the game first.</p>
-    <div class="field">
-      <label for="risk-name">Preset name</label>
-      <input id="risk-name" type="text" maxlength="18" required>
-    </div>
-    <label class="check"><input type="checkbox" id="risk-accept"><span class="box" aria-hidden="true"></span><span>I understand and accept the risk of a ban, and that the author is not responsible</span></label>
-    <p id="risk-error" class="error" hidden></p>
-    <div class="btns buttons">
-      <button type="button" id="risk-cancel" autofocus>Cancel</button>
-      <button type="submit" id="risk-confirm" class="danger" disabled>Edit the .sl2</button>
-    </div>
-  </form>
-</dialog>
-
-<dialog id="ack-dialog" aria-labelledby="ack-title">
-  <form method="dialog" id="ack-form">
-    <h2 id="ack-title">Allow the mod to edit the running game?</h2>
-    <p>Apply in game writes the chosen relics into the memory of the running game (seven small checked writes, with undo). It is limited to the one game build the mod knows, is refused otherwise, and never touches your save file directly. Nothing is written for a dry run. You only confirm once; you can revoke this at any time.</p>
-    <p id="ack-error" class="error" hidden></p>
-    <div class="btns buttons">
-      <button type="button" id="ack-cancel">Cancel</button>
-      <button type="submit" id="ack-accept" class="danger">I understand, allow</button>
-    </div>
-  </form>
-</dialog>
 
 <footer class="wrap">
   <p>Not affiliated with FromSoftware or Bandai Namco. Keep your own backups.</p>
 </footer>
+<script src="/dialog.js"></script>
+<script src="/mix.js"></script>
 <script src="/app.js"></script>
 <script src="/weights.js"></script>
 <script src="/targets.js"></script>
+<script src="/mixpanel.js"></script>
 <script src="/loadouts.js"></script>
 </body>
 </html>

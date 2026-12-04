@@ -4,8 +4,13 @@
 // globals (S, el, api, fmt, showBuilds). All text from the game is inserted
 // with textContent only.
 
-const W = { token: 0, showAll: false };
+const W = { token: 0, showAll: false, objective: null }; // objective: picked by the user, else the largest share of the mix
 const WEIGHT_ROWS_SHOWN = 20;
+
+// The objective whose weights are shown and edited.
+function weightsObjective() {
+  return W.objective || Mix.dominant(S.mix);
+}
 
 function weightsPanel() {
   return document.getElementById("weights-panel");
@@ -21,7 +26,7 @@ async function refreshWeights() {
   const token = ++W.token;
   let data;
   try {
-    data = await api(`/api/weights/contributions?profile=${S.profile}&hero=${S.hero}&objective=${S.objective}`);
+    data = await api(`/api/weights/contributions?profile=${S.profile}&hero=${S.hero}&objective=${weightsObjective()}&mix=${encodeURIComponent(Mix.toQuery(S.mix))}`);
   } catch (e) {
     if (token === W.token && panel.open) weightsMessage("error", e.message);
     return;
@@ -36,15 +41,30 @@ async function refreshWeights() {
 
 async function sendWeight(row, weight) {
   await api("/api/weights/override", {
-    hero: S.hero, objective: S.objective, kind: row.kind, key: row.key, weight,
+    hero: S.hero, objective: weightsObjective(), kind: row.kind, key: row.key, weight,
   });
+}
+
+// Four compact buttons: which objective's weights are shown and edited.
+function objectiveSelector() {
+  const current = weightsObjective();
+  const bar = el("div", { class: "seg w-objectives", role: "group", "aria-label": "Objective whose weights are edited" },
+    Mix.OBJECTIVES.map((o, i) => {
+      const b = el("button", {
+        type: "button", "aria-pressed": String(o === current), "aria-selected": String(o === current),
+        text: Mix.SHORT[o], title: `${Mix.LABELS[o]} weights${S.mix.on[i] ? ` (${S.mix.values[i]}% of the mix)` : " (off in the mix)"}`,
+      });
+      b.onclick = () => { W.objective = o; W.showAll = false; refreshWeights(); };
+      return b;
+    }));
+  return bar;
 }
 
 function renderWeights(data) {
   const body = document.getElementById("weights-body");
-  body.replaceChildren();
+  body.replaceChildren(objectiveSelector());
   const where = data.weights.path
-    ? `Saved to ${data.weights.path}. Changes apply to ${S.hero} and ${S.objective} only.`
+    ? `Saved to ${data.weights.path}. Changes apply to ${S.hero} and ${weightsObjective()} only.`
     : "No config directory was found, so weights cannot be saved. Start the app with --weights FILE.";
   body.append(el("p", { class: "muted w-intro", text: where }));
   if (data.weights.error) body.append(el("p", { class: "error", text: data.weights.error }));

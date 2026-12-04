@@ -24,3 +24,5 @@
   #weights-panel .gear { display: none; }
   #weights-panel .side-title { color: var(--accent); }
 }
+.w-objectives { display: flex; width: 100%; margin: 0 0 10px; }
+.w-objectives button { flex: 1; padding: 4px 4px; font-size: 12px; }

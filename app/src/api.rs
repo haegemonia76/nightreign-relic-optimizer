@@ -14,7 +14,8 @@ use nr_core::gamedata::regulation::Regulation;
 use nr_core::gamedata::speffect::EffectValues;
 use nr_core::gamedata::texts::Texts;
 use nr_core::locate::{GameInstall, LocateError, Located, SaveCandidate, SaveKind};
-use nr_core::optimise::{Build, OBJECTIVES, Optimiser};
+use nr_core::mix::{CARRIER, Mix, objective_from_key, objective_key as core_objective_key};
+use nr_core::optimise::{Build, Optimiser, TOP_N};
 use nr_core::save::apply::{ApplyError, BuildRequest, GameProbe, WritePolicy, apply_to_file_with};
 use nr_core::save::container::Container;
 use nr_core::save::profile::{Ownership, Profile, ProfileError, RELIC_SLOTS, VesselUnlock};
@@ -111,10 +112,23 @@ pub struct LoadedProfile {
     pub profile: Profile,
 }
 
-/// (profile, hero, objective, vessel, target); a `None` vessel is the best of
-/// all usable vessels, a `None` target the general-purpose weights. Only
-/// Damage builds carry a target.
-type CacheKey = (usize, Hero, Objective, Option<u32>, Option<String>);
+/// (profile, hero, normalised mix, vessel, target, count); a `None` vessel is
+/// the best of all usable vessels, a `None` target the general-purpose
+/// weights. Only a mix with a Damage share carries a target.
+pub(crate) type CacheKey = (usize, Hero, [u64; 4], Option<u32>, Option<String>, usize);
+
+/// Builds of one cache entry with their score under each active objective.
+#[derive(Debug)]
+pub(crate) struct CachedBuilds {
+    pub(crate) builds: Vec<Build>,
+    /// Per build, `(objective, score)` for the mix's active objectives.
+    pub(crate) objective_scores: Vec<Vec<(Objective, f64)>>,
+}
+
+/// Default number of builds of `/api/builds`.
+pub const DEFAULT_COUNT: usize = TOP_N;
+/// Largest `count` of `/api/builds`.
+pub const MAX_COUNT: usize = 10;
 
 /// A save parsed from disk. Replaced wholesale on every `/api/load`, which
 /// invalidates the optimiser cache.
@@ -130,7 +144,7 @@ pub struct LoadedSave {
     pub profiles: Vec<LoadedProfile>,
     /// Entries that were neither empty nor parseable.
     pub errors: Vec<String>,
-    pub(crate) cache: HashMap<CacheKey, Vec<Build>>,
+    pub(crate) cache: HashMap<CacheKey, CachedBuilds>,
 }
 
 impl LoadedSave {
@@ -279,7 +293,7 @@ pub fn hero_key(hero: Hero) -> String {
 
 /// Lower-case key of an objective (`"damage"`).
 pub fn objective_key(objective: Objective) -> String {
-    format!("{objective:?}").to_ascii_lowercase()
+    core_objective_key(objective).to_owned()
 }
 
 /// Parses a hero given as key (`"ironeye"`) or `hero_type` number (`"3"`).
@@ -291,10 +305,19 @@ pub fn parse_hero(s: &str) -> Option<Hero> {
     Hero::ALL.into_iter().find(|&h| hero_key(h) == s)
 }
 
+/// The normalised mix as percentages per active objective, in display order
+/// (`{"damage": 40.0, ...}`; they sum to 100 up to rounding).
+pub fn mix_json(mix: &Mix) -> Value {
+    mix.active()
+        .into_iter()
+        .map(|(o, share)| (objective_key(o), json!(share * 100.0)))
+        .collect::<serde_json::Map<_, _>>()
+        .into()
+}
+
 /// Parses an objective key.
 pub fn parse_objective(s: &str) -> Option<Objective> {
-    let s = s.to_ascii_lowercase();
-    OBJECTIVES.into_iter().find(|&o| objective_key(o) == s)
+    objective_from_key(s)
 }
 
 fn unix_secs(t: Option<SystemTime>) -> Option<u64> {
@@ -608,31 +631,34 @@ impl AppState {
         Ok(json!({"heroes": heroes}))
     }
 
-    /// `GET /api/builds`: top builds of `hero` in `profile` for one objective
-    /// or, when `objective` is `None`, for all four, over all usable vessels.
-    /// Results are cached until the next `/api/load`.
-    pub fn builds(
-        &mut self,
-        profile: usize,
-        hero: Hero,
-        objective: Option<Objective>,
-    ) -> Result<Value, ApiError> {
-        self.builds_for(profile, hero, objective, None, None)
+    /// `GET /api/builds`: the top [`DEFAULT_COUNT`] builds of `hero` in
+    /// `profile` for a build `mix`, over all usable vessels. Results are
+    /// cached until the next `/api/load`.
+    pub fn builds(&mut self, profile: usize, hero: Hero, mix: &Mix) -> Result<Value, ApiError> {
+        self.builds_for(profile, hero, mix, None, None, DEFAULT_COUNT)
     }
 
     /// [`AppState::builds`] restricted to one vessel (`vessel`, an owned
     /// vessel of the hero as listed in the response's `vessels`), or over all
-    /// usable vessels when `None`, and re-scored against a Nightlord `target`
-    /// (an id of [`TargetSet`]) for the Damage objective; the other objectives
-    /// ignore it. Cached per (profile, hero, objective, vessel, target).
+    /// usable vessels when `None`, returning `count` builds (1..=[`MAX_COUNT`])
+    /// and re-scored against a Nightlord `target` (an id of [`TargetSet`]) for
+    /// the Damage component of the mix; without a Damage share the target is
+    /// ignored and reported as `null`. Cached per (profile, hero, mix, vessel,
+    /// target, count).
     pub fn builds_for(
         &mut self,
         profile: usize,
         hero: Hero,
-        objective: Option<Objective>,
+        mix: &Mix,
         vessel: Option<u32>,
         target: Option<&str>,
+        count: usize,
     ) -> Result<Value, ApiError> {
+        if !(1..=MAX_COUNT).contains(&count) {
+            return Err(ApiError::bad(format!(
+                "`count` must be a number from 1 to {MAX_COUNT}"
+            )));
+        }
         let targets = TargetSet::builtin();
         let target = target
             .map(|id| {
@@ -642,7 +668,8 @@ impl AppState {
                     ))
                 })
             })
-            .transpose()?;
+            .transpose()?
+            .filter(|_| mix.share(Objective::Damage) > 0.0);
         let scaled = target.map(|t| targets.scale(&self.weights, t));
         let data = self.data.as_ref().map_err(|why| {
             ApiError::new(
@@ -680,45 +707,66 @@ impl AppState {
                 Some(entry.clone())
             }
         };
-        let objectives: Vec<Objective> = objective.map_or_else(|| OBJECTIVES.to_vec(), |o| vec![o]);
         let states = vessel_states(&lp.profile, data);
         let elsewhere = equipped_elsewhere(&lp.profile, hero);
-        let mut results = Vec::new();
-        for o in objectives {
-            let target = target.filter(|_| o == Objective::Damage);
-            let key = (profile, hero, o, vessel, target.map(|t| t.id.clone()));
-            let cached = cache.contains_key(&key);
-            let started = Instant::now();
-            if !cached {
-                let weights = match (&scaled, target) {
-                    (Some(scaled), Some(_)) => scaled,
-                    _ => &self.weights,
-                };
-                let optimiser = make_optimiser(&lp.profile, data, weights, &self.stacking);
-                let builds = match vessel {
-                    None => optimiser.optimise(hero, o),
-                    Some(id) => optimiser.optimise_vessel(hero, o, id),
-                };
-                cache.insert(key.clone(), builds);
+        let key = (
+            profile,
+            hero,
+            mix.key(),
+            vessel,
+            target.map(|t| t.id.clone()),
+            count,
+        );
+        let cached = cache.contains_key(&key);
+        let started = Instant::now();
+        if !cached {
+            // The target is already in `weights` (damage factors), so the
+            // mix and the per-objective scores both see it.
+            let weights = scaled.as_ref().unwrap_or(&self.weights);
+            let mixed = weights.mixed(hero, mix);
+            let optimiser =
+                make_optimiser(&lp.profile, data, &mixed, &self.stacking).with_limit(count);
+            let builds = match vessel {
+                None => optimiser.optimise(hero, CARRIER),
+                Some(id) => optimiser.optimise_vessel(hero, CARRIER, id),
+            };
+            let separate = make_optimiser(&lp.profile, data, weights, &self.stacking);
+            let active = mix.active();
+            let mut objective_scores = vec![Vec::new(); builds.len()];
+            for &(o, _) in &active {
+                for (list, score) in objective_scores
+                    .iter_mut()
+                    .zip(separate.score_builds(hero, o, &builds))
+                {
+                    list.push((o, score.unwrap_or(f64::NAN)));
+                }
             }
-            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-            let builds: Vec<Value> = cache[&key]
-                .iter()
-                .enumerate()
-                .map(|(i, b)| {
-                    let mut json = build_json(i + 1, b, data, &lp.profile, &states, &elsewhere);
-                    json["target"] = json!(target.map(|t| t.id.as_str()));
-                    json
-                })
-                .collect();
-            results.push(json!({
-                "objective": objective_key(o),
-                "target": target.map(|t| t.id.as_str()),
-                "cached": cached,
-                "elapsed_ms": elapsed_ms,
-                "builds": builds,
-            }));
+            cache.insert(
+                key.clone(),
+                CachedBuilds {
+                    builds,
+                    objective_scores,
+                },
+            );
         }
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let entry = &cache[&key];
+        let builds: Vec<Value> = entry
+            .builds
+            .iter()
+            .zip(&entry.objective_scores)
+            .enumerate()
+            .map(|(i, (b, scores))| {
+                let mut json = build_json(i + 1, b, data, &lp.profile, &states, &elsewhere);
+                json["target"] = json!(target.map(|t| t.id.as_str()));
+                json["objective_scores"] = scores
+                    .iter()
+                    .map(|&(o, s)| (objective_key(o), json!(s)))
+                    .collect::<serde_json::Map<_, _>>()
+                    .into();
+                json
+            })
+            .collect();
         Ok(json!({
             "profile": profile,
             "hero": {"id": hero.hero_type(), "key": hero_key(hero), "name": format!("{hero:?}")},
@@ -727,7 +775,12 @@ impl AppState {
             "vessel": selected,
             "colour_legend": colour_legend(&data.texts),
             "ownership_note": ownership_note,
-            "results": results,
+            "mix": mix_json(mix),
+            "target": target.map(|t| t.id.as_str()),
+            "count": count,
+            "cached": cached,
+            "elapsed_ms": elapsed_ms,
+            "builds": builds,
         }))
     }
 
@@ -1141,6 +1194,10 @@ mod tests {
         assert!(st.loaded.is_none());
     }
 
+    fn dmg() -> Mix {
+        Mix::single(Objective::Damage)
+    }
+
     #[test]
     fn failed_reload_drops_the_previous_save() {
         let mut st = state_with(empty_data(), false);
@@ -1148,7 +1205,7 @@ mod tests {
         assert!(st.load("/definitely/missing/NR0000.co2").is_err());
         assert!(st.loaded.is_none());
         assert_eq!(
-            st.builds(2, Hero::Ironeye, None).unwrap_err().code,
+            st.builds(2, Hero::Ironeye, &dmg()).unwrap_err().code,
             "not_loaded"
         );
     }
@@ -1172,37 +1229,39 @@ mod tests {
     fn builds_are_cached_per_key_until_reload() {
         let mut st = state_with(empty_data(), false);
         st.loaded = Some(loaded(SaveKind::Co2));
-        let first = st
-            .builds(2, Hero::Ironeye, Some(Objective::Damage))
-            .unwrap();
-        assert_eq!(first["results"][0]["cached"], false);
-        assert_eq!(first["results"][0]["builds"], json!([]));
+        let first = st.builds(2, Hero::Ironeye, &dmg()).unwrap();
+        assert_eq!(first["cached"], false);
+        assert_eq!(first["builds"], json!([]));
+        assert_eq!(first["count"], 5);
+        assert_eq!(first["mix"], json!({"damage": 100.0}));
         assert_eq!(first["hero_in_profile"], true);
-        let again = st.builds(2, Hero::Ironeye, None).unwrap();
-        let cached: Vec<_> = again["results"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|r| {
-                (
-                    r["objective"].as_str().unwrap().to_owned(),
-                    r["cached"].as_bool().unwrap(),
-                )
-            })
-            .collect();
+        let again = st.builds(2, Hero::Ironeye, &dmg()).unwrap();
+        assert_eq!(again["cached"], true);
+        // Another mix, another count and another hero are other keys; the
+        // same mix written on another scale is the same key.
+        let two = Mix::parse("damage:2,survivability:3").unwrap();
+        assert_eq!(st.builds(2, Hero::Ironeye, &two).unwrap()["cached"], false);
+        let same = Mix::parse("damage:40,survivability:60").unwrap();
+        assert_eq!(st.builds(2, Hero::Ironeye, &same).unwrap()["cached"], true);
+        let three = st
+            .builds_for(2, Hero::Ironeye, &dmg(), None, None, 3)
+            .unwrap();
         assert_eq!(
-            cached,
-            [
-                ("damage".into(), true),
-                ("survivability".into(), false),
-                ("support".into(), false),
-                ("exploration".into(), false)
-            ]
+            (three["count"].as_u64(), three["cached"].as_bool()),
+            (Some(3), Some(false))
         );
+        assert_eq!(st.loaded.as_ref().unwrap().cache.len(), 3);
+        st.builds(2, Hero::Wylder, &dmg()).unwrap();
         assert_eq!(st.loaded.as_ref().unwrap().cache.len(), 4);
-        // A different hero is a different key.
-        st.builds(2, Hero::Wylder, Some(Objective::Damage)).unwrap();
-        assert_eq!(st.loaded.as_ref().unwrap().cache.len(), 5);
+        let bad = st
+            .builds_for(2, Hero::Ironeye, &dmg(), None, None, 0)
+            .unwrap_err();
+        assert_eq!(bad.status, 400);
+        let bad = st
+            .builds_for(2, Hero::Ironeye, &dmg(), None, None, 11)
+            .unwrap_err();
+        assert_eq!(bad.status, 400);
+        assert_eq!(st.loaded.as_ref().unwrap().cache.len(), 4);
         // Reloading replaces the whole loaded save, cache included.
         let _ = st.load("/missing/NR0000.co2");
         st.loaded = Some(loaded(SaveKind::Co2));
@@ -1214,13 +1273,13 @@ mod tests {
         let mut st = state_with(Err("no install".into()), false);
         st.loaded = Some(loaded(SaveKind::Co2));
         assert_eq!(
-            st.builds(2, Hero::Wylder, None).unwrap_err().code,
+            st.builds(2, Hero::Wylder, &dmg()).unwrap_err().code,
             "no_game_data"
         );
         let mut st = state_with(empty_data(), false);
         st.loaded = Some(loaded(SaveKind::Co2));
         assert_eq!(
-            st.builds(5, Hero::Wylder, None).unwrap_err().code,
+            st.builds(5, Hero::Wylder, &dmg()).unwrap_err().code,
             "no_such_profile"
         );
     }
@@ -1327,7 +1386,7 @@ mod tests {
     fn vessel_picker_lists_vessels_and_builds_for_a_universal_one() {
         let mut st = picker_state();
         let v = st
-            .builds_for(2, Hero::Ironeye, Some(Objective::Damage), Some(19000), None)
+            .builds_for(2, Hero::Ironeye, &dmg(), Some(19000), None, 5)
             .unwrap();
         let listed: Vec<_> = v["vessels"]
             .as_array()
@@ -1353,13 +1412,11 @@ mod tests {
         assert_eq!(v["vessels"][0]["label"], "Vessel #19000");
         assert_eq!(v["vessels"][0]["slot_colours"]["deep"][2]["name"], "any");
         assert_eq!(v["vessel"]["vessel_id"], 19000);
-        let builds = v["results"][0]["builds"].as_array().unwrap();
+        let builds = v["builds"].as_array().unwrap();
         assert!(!builds.is_empty());
         assert!(builds.iter().all(|b| b["vessel_id"] == 19000));
         // Without a vessel the response has none selected.
-        let all = st
-            .builds(2, Hero::Ironeye, Some(Objective::Damage))
-            .unwrap();
+        let all = st.builds(2, Hero::Ironeye, &dmg()).unwrap();
         assert_eq!(all["vessel"], Value::Null);
     }
 
@@ -1368,13 +1425,13 @@ mod tests {
         let mut st = picker_state();
         for id in [7, 3001] {
             let e = st
-                .builds_for(2, Hero::Ironeye, Some(Objective::Damage), Some(id), None)
+                .builds_for(2, Hero::Ironeye, &dmg(), Some(id), None, 5)
                 .unwrap_err();
             assert_eq!((e.status, e.code), (400, "bad_request"), "vessel {id}");
         }
         // 3000 belongs to Ironeye only.
         let e = st
-            .builds_for(2, Hero::Wylder, Some(Objective::Damage), Some(3000), None)
+            .builds_for(2, Hero::Wylder, &dmg(), Some(3000), None, 5)
             .unwrap_err();
         assert_eq!(e.status, 400);
         assert!(st.loaded.as_ref().unwrap().cache.is_empty());
@@ -1383,22 +1440,22 @@ mod tests {
     #[test]
     fn builds_are_cached_per_vessel() {
         let mut st = picker_state();
-        let d = Some(Objective::Damage);
-        let cached = |v: &Value| v["results"][0]["cached"].as_bool().unwrap();
+        let d = &dmg();
+        let cached = |v: &Value| v["cached"].as_bool().unwrap();
         assert!(!cached(
-            &st.builds_for(2, Hero::Ironeye, d, None, None).unwrap()
+            &st.builds_for(2, Hero::Ironeye, d, None, None, 5).unwrap()
         ));
         assert!(!cached(
-            &st.builds_for(2, Hero::Ironeye, d, Some(19000), None)
+            &st.builds_for(2, Hero::Ironeye, d, Some(19000), None, 5)
                 .unwrap()
         ));
         assert!(!cached(
-            &st.builds_for(2, Hero::Ironeye, d, Some(3000), None)
+            &st.builds_for(2, Hero::Ironeye, d, Some(3000), None, 5)
                 .unwrap()
         ));
         assert_eq!(st.loaded.as_ref().unwrap().cache.len(), 3);
         assert!(cached(
-            &st.builds_for(2, Hero::Ironeye, d, Some(19000), None)
+            &st.builds_for(2, Hero::Ironeye, d, Some(19000), None, 5)
                 .unwrap()
         ));
         assert_eq!(st.loaded.as_ref().unwrap().cache.len(), 3);
@@ -1419,70 +1476,76 @@ mod tests {
     }
 
     fn top_score(v: &Value) -> f64 {
-        v["results"][0]["builds"][0]["score"].as_f64().unwrap()
+        v["builds"][0]["score"].as_f64().unwrap()
     }
 
     #[test]
     fn target_rescales_damage_builds_and_is_cached_apart() {
         let mut st = holy_state();
-        let d = Some(Objective::Damage);
-        let none = st.builds_for(2, Hero::Ironeye, d, None, None).unwrap();
+        let d = &dmg();
+        let none = st.builds_for(2, Hero::Ironeye, d, None, None, 5).unwrap();
         let tri = st
-            .builds_for(2, Hero::Ironeye, d, None, Some("tricephalos"))
+            .builds_for(2, Hero::Ironeye, d, None, Some("tricephalos"), 5)
             .unwrap();
         let jaw = st
-            .builds_for(2, Hero::Ironeye, d, None, Some("gaping-jaw"))
+            .builds_for(2, Hero::Ironeye, d, None, Some("gaping-jaw"), 5)
             .unwrap();
         // Holy +35 % against Tricephalos, neutral against Gaping Jaw.
         assert!((top_score(&tri) / top_score(&none) - 1.35).abs() < 1e-9);
         assert_eq!(top_score(&jaw).to_bits(), top_score(&none).to_bits());
-        assert_eq!(none["results"][0]["target"], Value::Null);
-        assert_eq!(tri["results"][0]["target"], "tricephalos");
-        assert_eq!(tri["results"][0]["builds"][0]["target"], "tricephalos");
-        assert_eq!(none["results"][0]["builds"][0]["target"], Value::Null);
+        assert_eq!(none["target"], Value::Null);
+        assert_eq!(tri["target"], "tricephalos");
+        assert_eq!(tri["builds"][0]["target"], "tricephalos");
+        assert_eq!(none["builds"][0]["target"], Value::Null);
         assert_eq!(st.loaded.as_ref().unwrap().cache.len(), 3);
         let again = st
-            .builds_for(2, Hero::Ironeye, d, None, Some("tricephalos"))
+            .builds_for(2, Hero::Ironeye, d, None, Some("tricephalos"), 5)
             .unwrap();
-        assert_eq!(again["results"][0]["cached"], true);
+        assert_eq!(again["cached"], true);
         assert_eq!(st.loaded.as_ref().unwrap().cache.len(), 3);
     }
 
     #[test]
-    fn target_only_affects_the_damage_objective() {
+    fn target_only_scales_the_damage_component_of_the_mix() {
         let mut st = holy_state();
-        let surv = Some(Objective::Survivability);
-        let plain = st.builds_for(2, Hero::Ironeye, surv, None, None).unwrap();
+        // Effect 1 weighs 5 for both Damage and Survivability.
+        let surv = Mix::single(Objective::Survivability);
+        let plain = st
+            .builds_for(2, Hero::Ironeye, &surv, None, None, 5)
+            .unwrap();
         let with = st
-            .builds_for(2, Hero::Ironeye, surv, None, Some("tricephalos"))
+            .builds_for(2, Hero::Ironeye, &surv, None, Some("tricephalos"), 5)
             .unwrap();
         assert_eq!(top_score(&with).to_bits(), top_score(&plain).to_bits());
-        assert_eq!(with["results"][0]["target"], Value::Null);
-        assert_eq!(
-            with["results"][0]["cached"], true,
-            "shares the untargeted entry"
-        );
-        // All objectives: only Damage is tuned.
-        let all = st
-            .builds_for(2, Hero::Ironeye, None, None, Some("tricephalos"))
+        assert_eq!(with["target"], Value::Null);
+        assert_eq!(with["cached"], true, "shares the untargeted entry");
+        // A 50/50 mix: only half of the score follows the +35 % of the target.
+        let half = Mix::parse("damage:50,survivability:50").unwrap();
+        let none = st
+            .builds_for(2, Hero::Ironeye, &half, None, None, 5)
             .unwrap();
-        let targets: Vec<_> = all["results"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|r| r["target"].clone())
-            .collect();
-        assert_eq!(
-            targets,
-            [json!("tricephalos"), Value::Null, Value::Null, Value::Null]
+        let tri = st
+            .builds_for(2, Hero::Ironeye, &half, None, Some("tricephalos"), 5)
+            .unwrap();
+        assert!((top_score(&tri) / top_score(&none) - 1.175).abs() < 1e-9);
+        assert_eq!(tri["target"], "tricephalos");
+        // Separate scores: Damage is tuned, Survivability is not.
+        let scores = &tri["builds"][0]["objective_scores"];
+        let plain_scores = &none["builds"][0]["objective_scores"];
+        assert!(
+            (scores["damage"].as_f64().unwrap() / plain_scores["damage"].as_f64().unwrap() - 1.35)
+                .abs()
+                < 1e-9
         );
+        assert_eq!(scores["survivability"], plain_scores["survivability"]);
+        assert_eq!(scores.as_object().unwrap().len(), 2);
     }
 
     #[test]
     fn unknown_target_is_a_bad_request() {
         let mut st = holy_state();
         let e = st
-            .builds_for(2, Hero::Ironeye, None, None, Some("nobody"))
+            .builds_for(2, Hero::Ironeye, &dmg(), None, Some("nobody"), 5)
             .unwrap_err();
         assert_eq!((e.status, e.code), (400, "bad_request"));
         assert!(st.loaded.as_ref().unwrap().cache.is_empty());

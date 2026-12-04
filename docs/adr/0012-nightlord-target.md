@@ -1,6 +1,6 @@
 # Nightlord target: re-score Damage builds against a boss
 
-Status: accepted (issue #41). The scaling factors are a first guess, like the base weights. No game text here: boss names are UI strings of the maintainer's design, everything else is ids and numbers.
+Status: accepted (issue #41). With ADR 0017 the target scales the Damage component of the build mix; points 5 and 6 below read "mix with a Damage share" instead of "Damage objective" / "Damage tab", and `objective=all` no longer exists. The scaling factors are a first guess, like the base weights. No game text here: boss names are UI strings of the maintainer's design, everything else is ids and numbers.
 
 ## Decision
 

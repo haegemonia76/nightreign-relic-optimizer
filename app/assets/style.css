@@ -6,6 +6,7 @@
   --curse: #e5564f; --ok: #5fd08a; --ok-bg: #16281e;
   --red: #e5564f; --blue: #4c8df0; --yellow: #e8c547; --green: #4cb86e; --any: #d8dbe0;
   --warn-bg: #1a1508; --warn-line: #6b5420;
+  --deep-bg: #171d31; --deep-border: #283250; /* deep relics: night blue */
 }
 [hidden] { display: none !important; }
 * { box-sizing: border-box; }
@@ -117,6 +118,8 @@ select:disabled { opacity: .7; cursor: not-allowed; }
 .slots { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
 .slot { border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; background: var(--panel); min-height: 150px; }
 .slot.empty { opacity: .55; }
+.slot.deep { background: var(--deep-bg); border-color: var(--deep-border); }
+.slot.deep .slot-head { border-bottom-color: var(--deep-border); }
 .slot-head { display: flex; gap: 8px; align-items: center; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
 .slot-head .name { font-weight: 600; font-size: 13px; }
 .slot-head .score { margin-left: auto; color: var(--accent); font-weight: 600; font-size: 13px; }
@@ -143,8 +146,6 @@ select:disabled { opacity: .7; cursor: not-allowed; }
 .game-result.error { color: var(--curse); }
 .undo-row .game-result { margin: 0; }
 .undo-row { flex-wrap: wrap; }
-#ack-dialog { max-width: min(520px, calc(100vw - 32px)); }
-#ack-dialog .buttons { display: flex; gap: 8px; justify-content: flex-end; }
 .plan ul { margin: 4px 0 0 18px; padding: 0; font-size: 13px; color: var(--text); }
 .plan li { margin: 2px 0; }
 .legend { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; font-size: 12px; margin: 14px 0 0; }
@@ -152,6 +153,13 @@ select:disabled { opacity: .7; cursor: not-allowed; }
 .has-tip { cursor: help; }
 .path-note { font-size: 13px; margin: 0 0 8px; }
 dialog { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 10px; max-width: 560px; }
+dialog.dlg { padding: 0; width: min(560px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); overflow: auto; overscroll-behavior: contain; }
+.dlg-form { padding: 16px 18px; }
+.dlg-form > :first-child { margin-top: 0; }
+.dlg-form > .buttons { margin-bottom: 0; }
+.dlg-form .check { margin: 12px 0; }
+.dlg-form .buttons { justify-content: flex-end; }
+html.dlg-open { overflow: hidden; }
 dialog::backdrop { background: #000a; }
 .warnings { padding-left: 20px; }
 .buttons { justify-content: flex-end; }
@@ -175,6 +183,7 @@ code { background: var(--bg); padding: 1px 4px; border-radius: 3px; font-size: .
 .lo-card-head h3 { margin: 0; font-size: 15px; font-weight: 600; }
 .lo-slots { list-style: none; margin: 0; padding: 12px; background: var(--bg); border-radius: 8px; display: flex; flex-direction: column; gap: 8px; }
 .lo-slots li { display: flex; align-items: center; gap: 10px; }
+.lo-slots li.deep { background: var(--deep-bg); border: 1px solid var(--deep-border); border-radius: 6px; padding: 5px 8px; }
 .lo-slots li.empty { color: var(--dim); font-style: italic; }
 .lo-slots li.empty .dot { opacity: .35; }
 .lo-slots li.missing { color: var(--muted); font-style: italic; }
@@ -211,15 +220,12 @@ code { background: var(--bg); padding: 1px 4px; border-radius: 3px; font-size: .
   .setup .badge::after { content: " \00b7"; margin-left: 4px; }
   .main-card { padding: 0; background: transparent; border: 0; }
   .main-card > h2 { display: none; }
-  #tabs { display: flex; margin-bottom: 12px; }
-  #tabs button { flex: 1; padding: 6px 2px; }
   .target-block { margin: 0 0 12px; }
   .target-row select { flex: 1 1 200px; }
   .target-row label { display: none; }
   .dry-panel .dry-row, .dry-panel .undo-row { display: none; }
   .dry-panel { background: transparent; padding: 0; }
-  .build-tabs { flex-wrap: nowrap; }
-  .build-tabs button { flex: 1; padding: 7px 4px; font-size: 13px; white-space: nowrap; }
+  .build-tabs button { flex: 1 1 28%; padding: 7px 4px; font-size: 13px; white-space: nowrap; }
   .build-tabs button b { margin-left: 4px; }
   .build { padding: 14px; }
   .build-head { align-items: flex-start; }
@@ -246,7 +252,3 @@ code { background: var(--bg); padding: 1px 4px; border-radius: 3px; font-size: .
   .lo-head .seg button { flex: 1; }
   .lo-grid { grid-template-columns: minmax(0, 1fr); }
 }
-#risk-dialog { max-width: min(560px, calc(100vw - 32px)); }
-#risk-dialog .buttons { display: flex; gap: 8px; justify-content: flex-end; }
-#risk-dialog .check { margin: 12px 0; }
-#risk-dialog button:disabled { opacity: .5; cursor: not-allowed; }

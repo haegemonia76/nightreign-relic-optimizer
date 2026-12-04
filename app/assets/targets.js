@@ -2,14 +2,14 @@
 
 // Nightlord target select (issue #41). Loaded after app.js and reuses its
 // helpers. The choice lives in this page only (T.selected); it re-scores the
-// Damage builds and is ignored by the other objectives.
+// Damage part of the build mix and is enabled only while Damage is on.
 
 const T = {
   list: [],          // /api/targets .targets
   selected: "",      // target id, "" for none
 };
 
-const TARGET_OFF_TITLE = "Targets re-score Damage builds only. Switch to the Damage tab to pick one.";
+const TARGET_OFF_TITLE = "A target re-scores the Damage part of the build mix. Switch Damage on, above 0%, to pick one.";
 const MINUS = "\u2212";
 const DAMAGE_LABELS = {
   standard: "Standard", slash: "Slash", strike: "Strike", pierce: "Pierce",
@@ -21,7 +21,7 @@ const STATUS_LABELS = {
 const mobileTargets = window.matchMedia("(max-width: 700px)");
 
 function targetActive() {
-  return S.objective === "damage";
+  return Mix.damageActive(S.mix);
 }
 
 // Query suffix of /api/builds.
@@ -152,10 +152,6 @@ async function loadTargets() {
 
 function wireTargets() {
   document.getElementById("target-select").onchange = (ev) => chooseTarget(ev.target.value);
-  // Runs after app.js' own handler, which has already set S.objective.
-  for (const tab of document.querySelectorAll("#tabs button")) {
-    tab.addEventListener("click", syncTarget);
-  }
   mobileTargets.addEventListener("change", () => { renderOptions(); syncTarget(); });
 }
 

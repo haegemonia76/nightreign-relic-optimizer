@@ -111,7 +111,7 @@ function slotMarker(s) {
 
 function slotList(slots) {
   return el("ul", { class: "lo-slots" }, slots.map((s) => {
-    const cls = s.empty ? "empty" : s.missing ? "missing" : "";
+    const cls = [s.empty ? "empty" : s.missing ? "missing" : "", s.deep ? "deep" : ""].join(" ").trim();
     const text = s.empty ? "Empty slot" : s.missing ? "Relic no longer in the save" : s.name;
     return el("li", { class: cls }, [slotMarker(s), el("span", { text })]);
   }));

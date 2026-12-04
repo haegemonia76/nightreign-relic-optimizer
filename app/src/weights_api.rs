@@ -6,6 +6,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 
+use nr_core::mix::Mix;
 use nr_core::optimise::Build;
 use nr_core::weights::{
     BASE_TOML, Hero, Objective, Origin, UserOverrides, WeightKind, WeightProfile, WeightsError,
@@ -13,7 +14,8 @@ use nr_core::weights::{
 use serde_json::{Value, json};
 
 use crate::api::{
-    ApiError, AppState, GameData, hero_key, objective_key, parse_hero, parse_objective,
+    ApiError, AppState, DEFAULT_COUNT, GameData, hero_key, mix_json, objective_key, parse_hero,
+    parse_objective,
 };
 
 /// Largest accepted weight magnitude.
@@ -192,16 +194,19 @@ impl AppState {
     }
 
     /// `GET /api/weights/contributions`: the categories and category-less
-    /// effects behind the currently shown builds of `hero` for `objective`
-    /// (computed when not cached), with effective and base weight, whether the
-    /// user file overrides them, and their total counted score.
+    /// effects behind the currently shown builds of `hero` for the build
+    /// `mix` (computed when not cached), with the effective and base weight
+    /// of the chosen `objective` (the objective whose weights are edited),
+    /// whether the user file overrides them, and their total counted score in
+    /// the mix.
     pub fn weight_contributions(
         &mut self,
         profile: usize,
         hero: Hero,
         objective: Objective,
+        mix: &Mix,
     ) -> Result<Value, ApiError> {
-        self.builds(profile, hero, Some(objective))?;
+        self.builds(profile, hero, mix)?;
         let overrides = self.read_overrides().or_else(|e| {
             // Without a usable file there is simply nothing overridden yet.
             if e.code == "no_weights_path" {
@@ -215,7 +220,8 @@ impl AppState {
         let data = self.data.as_ref().expect("builds() succeeded");
         let name = |id: u32| effect_label(data, id);
         let builds = &self.loaded.as_ref().expect("builds() succeeded").cache
-            [&(profile, hero, objective, None, None)];
+            [&(profile, hero, mix.key(), None, None, DEFAULT_COUNT)]
+            .builds;
         let rows = contribution_rows(
             builds,
             &self.weights,
@@ -229,6 +235,7 @@ impl AppState {
             "profile": profile,
             "hero": hero_key(hero),
             "objective": objective_key(objective),
+            "mix": mix_json(mix),
             "builds": builds.len(),
             "editable": self.weights_info.path.is_some(),
             "weights": self.weights_json(),
@@ -412,9 +419,20 @@ mod tests {
         let before = st.weights.weight(Hero::Wylder, Objective::Damage, id);
         let mut loaded =
             LoadedSave::new(PathBuf::from("x.co2"), SaveKind::Co2, None, vec![], vec![]);
-        loaded
-            .cache
-            .insert((0, Hero::Wylder, Objective::Damage, None, None), vec![]);
+        loaded.cache.insert(
+            (
+                0,
+                Hero::Wylder,
+                nr_core::mix::Mix::single(Objective::Damage).key(),
+                None,
+                None,
+                5,
+            ),
+            crate::api::CachedBuilds {
+                builds: vec![],
+                objective_scores: vec![],
+            },
+        );
         st.loaded = Some(loaded);
 
         let out = st

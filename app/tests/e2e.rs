@@ -134,10 +134,11 @@ fn state_load_builds_and_apply_on_a_temp_copy() {
         let (status, b1) = http(port, "GET", &q, None, None);
         assert_eq!(status, 200, "{b1}");
         eprintln!("builds (cold): {:?}", t.elapsed());
-        let r = &b1["results"][0];
+        let r = &b1;
         assert_eq!(r["cached"], false);
+        assert_eq!(r["mix"]["damage"], 100.0);
         let builds = r["builds"].as_array().unwrap();
-        assert!(!builds.is_empty() && builds.len() <= 3);
+        assert!(!builds.is_empty() && builds.len() <= 5);
         let relic = builds[0]["slots"]
             .as_array()
             .unwrap()
@@ -162,18 +163,33 @@ fn state_load_builds_and_apply_on_a_temp_copy() {
         let t = Instant::now();
         let (_, b2) = http(port, "GET", &q, None, None);
         eprintln!("builds (cached): {:?}", t.elapsed());
-        assert_eq!(b2["results"][0]["cached"], true);
-        assert_eq!(b2["results"][0]["builds"], r["builds"]);
+        assert_eq!(b2["cached"], true);
+        assert_eq!(b2["builds"], r["builds"]);
 
-        let (status, all) = http(
-            port,
-            "GET",
-            &format!("/api/builds?profile={index}&hero={hero}"),
-            None,
-            None,
+        // A mix: separate scores per active objective, `count` honoured.
+        let mq = format!(
+            "/api/builds?profile={index}&hero={hero}\
+             &mix=damage%3A40%2Csurvivability%3A20%2Csupport%3A20%2Cexploration%3A20&count=2"
         );
-        assert_eq!(status, 200);
-        assert_eq!(all["results"].as_array().unwrap().len(), 4);
+        let (status, mixed) = http(port, "GET", &mq, None, None);
+        assert_eq!(status, 200, "{mixed}");
+        assert!(mixed["builds"].as_array().unwrap().len() <= 2);
+        let scores = mixed["builds"][0]["objective_scores"].as_object().unwrap();
+        assert_eq!(scores.len(), 4);
+        // Invalid requests are 400: no objective, `all`, empty/zero/over-range mixes, bad count.
+        for bad in [
+            format!("/api/builds?profile={index}&hero={hero}"),
+            format!("/api/builds?profile={index}&hero={hero}&objective=all"),
+            format!("/api/builds?profile={index}&hero={hero}&mix=damage%3A0"),
+            format!("/api/builds?profile={index}&hero={hero}&mix=damage%3A101"),
+            format!("/api/builds?profile={index}&hero={hero}&mix=tank%3A10"),
+            format!("/api/builds?profile={index}&hero={hero}&mix=damage%3A10&objective=damage"),
+            format!("/api/builds?profile={index}&hero={hero}&objective=damage&count=0"),
+            format!("/api/builds?profile={index}&hero={hero}&objective=damage&count=11"),
+        ] {
+            let (status, e) = http(port, "GET", &bad, None, None);
+            assert_eq!(status, 400, "{bad}: {e}");
+        }
 
         // Apply on the .co2 copy.
         let top = &builds[0];
@@ -205,7 +221,7 @@ fn state_load_builds_and_apply_on_a_temp_copy() {
             assert_eq!(handles, want);
             // The server re-read the file: the cache was dropped.
             let (_, again) = http(port, "GET", &q, None, None);
-            assert_eq!(again["results"][0]["cached"], false);
+            assert_eq!(again["cached"], false);
         } else {
             assert_eq!(status, 409, "{done}");
         }
@@ -217,7 +233,7 @@ fn state_load_builds_and_apply_on_a_temp_copy() {
         assert_eq!(l["needs_risk_acceptance"], true);
         let (status, b) = http(port, "GET", &q, None, None);
         assert_eq!(status, 200);
-        assert!(!b["results"][0]["builds"].as_array().unwrap().is_empty());
+        assert!(!b["builds"].as_array().unwrap().is_empty());
         let apply_sl2 = json!({
             "path": sl2, "profile": index, "hero": hero,
             "vessel_id": top["vessel_id"], "relics": top["handles"], "name": "NR e2e sl2",

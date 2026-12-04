@@ -165,7 +165,7 @@
 //!
 //! # Diversity of the returned builds (issue #13)
 //!
-//! The plain top 3 under the ranking above tends to be three near-copies (one
+//! The plain top 5 under the ranking above tends to be near-copies (one
 //! relic swapped). [`Optimiser`] therefore selects builds **greedily** under a
 //! diversity rule with limit `m` ([`Optimiser::with_max_shared`], default
 //! [`DEFAULT_MAX_SHARED`] = 4):
@@ -228,8 +228,8 @@ use crate::save::profile::{Profile, RELIC_SLOTS};
 use crate::stacking::{StackMode, StackTable};
 use crate::weights::{Hero, Objective, WeightProfile};
 
-/// Number of builds returned per objective.
-pub const TOP_N: usize = 3;
+/// Default number of builds returned.
+pub const TOP_N: usize = 5;
 
 /// Default limit of relics a returned build may share with a better returned
 /// build of the same vessel; see the module docs.
@@ -241,13 +241,7 @@ pub const DEFAULT_CURSE_WEIGHT: f64 = -1.0;
 /// Slot colour that accepts a relic of any colour.
 pub const ANY_COLOUR: i8 = 4;
 
-/// The four objectives, in display order.
-pub const OBJECTIVES: [Objective; 4] = [
-    Objective::Damage,
-    Objective::Survivability,
-    Objective::Support,
-    Objective::Exploration,
-];
+pub use crate::mix::OBJECTIVES;
 
 const NONE: u32 = u32::MAX;
 
@@ -1192,6 +1186,13 @@ pub fn best_builds(candidates: &[Candidate], vessels: &[VesselSlots], limit: usi
     best_builds_diverse(candidates, vessels, limit, RELIC_SLOTS)
 }
 
+/// Score of a fixed set of relics under the stacking rules: what a build made
+/// of exactly these relics counts. Arrangement does not matter.
+pub fn score_relics(relics: &[&Candidate]) -> f64 {
+    let mut stack = Stack::default();
+    relics.iter().map(|r| stack.add(&r.effects)).sum()
+}
+
 /// Greedy diverse selection: build 1 is the optimum, build `k` the best build
 /// that differs from builds `1..k` and, against each of them, either uses
 /// another vessel or shares at most `max_shared` relics (multiset
@@ -1242,6 +1243,7 @@ pub struct Optimiser<'a> {
     owned_vessels: Option<HashSet<u32>>,
     max_shared: usize,
     allow_inert: bool,
+    limit: usize,
 }
 
 impl<'a> Optimiser<'a> {
@@ -1262,6 +1264,7 @@ impl<'a> Optimiser<'a> {
             owned_vessels: None,
             max_shared: DEFAULT_MAX_SHARED,
             allow_inert: true,
+            limit: TOP_N,
         }
     }
 
@@ -1308,11 +1311,31 @@ impl<'a> Optimiser<'a> {
         self
     }
 
+    /// Sets how many builds [`Optimiser::optimise`] and
+    /// [`Optimiser::optimise_vessel`] return (default [`TOP_N`]).
+    pub fn with_limit(mut self, limit: usize) -> Self {
+        self.limit = limit;
+        self
+    }
+
     /// Relics that may be used by `hero`, scored for `objective`.
     pub fn candidates(&self, hero: Hero, objective: Objective) -> Vec<Candidate> {
+        self.candidates_of(hero, objective, None)
+    }
+
+    /// [`Optimiser::candidates`], optionally only the relics whose handle is in `only`.
+    fn candidates_of(
+        &self,
+        hero: Hero,
+        objective: Objective,
+        only: Option<&HashSet<u32>>,
+    ) -> Vec<Candidate> {
         let hero_type = hero.hero_type();
         let mut out = Vec::new();
         'relics: for relic in &self.profile.relics {
+            if only.is_some_and(|o| !o.contains(&relic.ga_handle)) {
+                continue;
+            }
             let Some(param) = self.regulation.relic(relic.real_item_id as i32) else {
                 continue;
             };
@@ -1393,18 +1416,50 @@ impl<'a> Optimiser<'a> {
         out
     }
 
-    /// Top [`TOP_N`] builds for one objective over all usable vessels, selected
-    /// under the diversity rule.
+    /// Score of each build's relics under `objective`, with the stacking rules
+    /// and without moving anything (a build keeps every relic it has). `None`
+    /// for a build with a relic that is not a candidate of `hero`.
+    pub fn score_builds(
+        &self,
+        hero: Hero,
+        objective: Objective,
+        builds: &[Build],
+    ) -> Vec<Option<f64>> {
+        let wanted: HashSet<u32> = builds
+            .iter()
+            .flat_map(|b| b.slots.iter().flatten().map(|r| r.ga_handle))
+            .collect();
+        let by_handle: HashMap<u32, Candidate> = self
+            .candidates_of(hero, objective, Some(&wanted))
+            .into_iter()
+            .map(|c| (c.ga_handle, c))
+            .collect();
+        builds
+            .iter()
+            .map(|b| {
+                let relics = b
+                    .slots
+                    .iter()
+                    .flatten()
+                    .map(|r| by_handle.get(&r.ga_handle))
+                    .collect::<Option<Vec<_>>>()?;
+                Some(score_relics(&relics))
+            })
+            .collect()
+    }
+
+    /// Top builds (default [`TOP_N`]) for one objective over all usable
+    /// vessels, selected under the diversity rule.
     pub fn optimise(&self, hero: Hero, objective: Objective) -> Vec<Build> {
         best_builds_diverse(
             &self.candidates(hero, objective),
             &self.vessels(hero),
-            TOP_N,
+            self.limit,
             self.max_shared,
         )
     }
 
-    /// Top [`TOP_N`] builds of a single vessel (empty if the hero cannot use it).
+    /// Top builds of a single vessel (empty if the hero cannot use it).
     pub fn optimise_vessel(&self, hero: Hero, objective: Objective, vessel_id: u32) -> Vec<Build> {
         let vessels: Vec<VesselSlots> = self
             .vessels(hero)
@@ -1414,7 +1469,7 @@ impl<'a> Optimiser<'a> {
         best_builds_diverse(
             &self.candidates(hero, objective),
             &vessels,
-            TOP_N,
+            self.limit,
             self.max_shared,
         )
     }
@@ -1929,6 +1984,29 @@ mod tests {
         normal: [0, 1, 4],
         deep: [0, 0, 4],
     };
+
+    #[test]
+    fn score_relics_equals_the_build_score_and_ignores_arrangement() {
+        let cands = vec![
+            relic(1, 0, false, &[1, 5]),
+            relic(2, 0, false, &[6, 2]),
+            relic(3, 0, true, &[7, 3]),
+            relic(4, 0, true, &[7, 4]),
+        ];
+        let vessel = VesselSlots {
+            vessel_id: 1,
+            normal: [4; 3],
+            deep: [4; 3],
+        };
+        let build = &best_builds(&cands, &[vessel], 1)[0];
+        let all: Vec<&Candidate> = cands.iter().collect();
+        assert_eq!(score_relics(&all), build.score);
+        let rev: Vec<&Candidate> = cands.iter().rev().collect();
+        assert_eq!(score_relics(&rev), build.score);
+        // Exclusive 5/6 count once (4), Single 7 once (2), plus 3 + 2 + 1.
+        assert_eq!(build.score, 3.0 + 4.0 + 2.0 + 1.0 + 2.0);
+        assert_eq!(score_relics(&[]), 0.0);
+    }
 
     #[test]
     fn no_vessel_or_no_candidates_gives_nothing() {
@@ -2575,6 +2653,80 @@ mod tests {
                         .all(|p| p.effects.iter().all(|e| !e.inert))
                 );
             }
+        }
+    }
+
+    /// A mix of one objective at 100 scores bit for bit like that objective
+    /// (all heroes), and two different mixes of one hero give their top-5
+    /// (ids and scores printed with `--nocapture`).
+    #[test]
+    fn real_data_mix_scoring() {
+        use crate::mix::{CARRIER, Mix};
+        let Some((reg, profile, _)) = real_inputs() else {
+            eprintln!("NR_SAVE / NR_GAME_DIR not set, skipping");
+            return;
+        };
+        let weights = WeightProfile::builtin(None).unwrap().0;
+        for hero in Hero::ALL {
+            for objective in OBJECTIVES {
+                let direct = Optimiser::new(&profile, &reg, &weights).optimise(hero, objective);
+                let mixed = weights.mixed(hero, &Mix::single(objective));
+                let via_mix = Optimiser::new(&profile, &reg, &mixed).optimise(hero, CARRIER);
+                assert_eq!(direct.len(), via_mix.len(), "{hero:?} {objective:?}");
+                for (a, b) in direct.iter().zip(&via_mix) {
+                    assert_eq!(
+                        a.score.to_bits(),
+                        b.score.to_bits(),
+                        "{hero:?} {objective:?}"
+                    );
+                    assert_eq!(a.handles(), b.handles(), "{hero:?} {objective:?}");
+                    assert_eq!(a.vessel_id, b.vessel_id);
+                }
+                // The separate score of the best build equals its own score.
+                let own =
+                    Optimiser::new(&profile, &reg, &weights).score_builds(hero, objective, &direct);
+                for (b, s) in direct.iter().zip(own) {
+                    let s = s.expect("candidates of the hero");
+                    assert!(
+                        (s - b.score).abs() < 1e-6,
+                        "{hero:?} {objective:?}: {s} vs {}",
+                        b.score
+                    );
+                }
+            }
+        }
+        let hero = Hero::ALL
+            .into_iter()
+            .find(|h| profile.hero(h.hero_type()).is_some())
+            .unwrap_or(Hero::Wylder);
+        for text in [
+            "damage:40,survivability:20,support:20,exploration:20",
+            "survivability:70,exploration:30",
+        ] {
+            let mix = Mix::parse(text).unwrap();
+            let opt = Optimiser::new(&profile, &reg, &weights);
+            let mixed = weights.mixed(hero, &mix);
+            let builds = Optimiser::new(&profile, &reg, &mixed).optimise(hero, CARRIER);
+            eprintln!("{hero:?} mix {text}:");
+            for (i, b) in builds.iter().enumerate() {
+                let parts: Vec<String> = mix
+                    .active()
+                    .iter()
+                    .map(|&(o, _)| {
+                        let s = opt.score_builds(hero, o, std::slice::from_ref(b))[0].unwrap();
+                        format!("{o:?} {s:.2}")
+                    })
+                    .collect();
+                eprintln!(
+                    "  #{} vessel {} score {:.2} handles {:?} [{}]",
+                    i + 1,
+                    b.vessel_id,
+                    b.score,
+                    b.handles(),
+                    parts.join(" | ")
+                );
+            }
+            assert!(builds.len() <= TOP_N);
         }
     }
 

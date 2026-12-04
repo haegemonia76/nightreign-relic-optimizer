@@ -47,13 +47,16 @@ fn an_override_changes_the_shown_builds_and_survives_a_restart() {
     )
     .unwrap();
     let objective = nr_core::weights::Objective::Damage;
+    let mix = nr_core::mix::Mix::single(objective);
     let score = |st: &mut nr_app::api::AppState| {
-        st.builds(profile, hero, Some(objective)).unwrap()["results"][0]["builds"][0]["score"]
+        st.builds(profile, hero, &mix).unwrap()["builds"][0]["score"]
             .as_f64()
             .unwrap_or(0.0)
     };
     let before = score(&mut st);
-    let rows = st.weight_contributions(profile, hero, objective).unwrap();
+    let rows = st
+        .weight_contributions(profile, hero, objective, &mix)
+        .unwrap();
     let top = rows["rows"][0].clone();
     assert!(top["contribution"].as_f64().unwrap() != 0.0 || before == 0.0);
 
@@ -64,7 +67,9 @@ fn an_override_changes_the_shown_builds_and_survives_a_restart() {
     .unwrap();
     let after = score(&mut st);
     assert_ne!(before, after, "the build score must follow the weight");
-    let rows = st.weight_contributions(profile, hero, objective).unwrap();
+    let rows = st
+        .weight_contributions(profile, hero, objective, &mix)
+        .unwrap();
     let row = rows["rows"]
         .as_array()
         .unwrap()

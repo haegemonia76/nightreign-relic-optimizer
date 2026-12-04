@@ -15,12 +15,17 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use tiny_http::{Header, Method, Response};
 
-use crate::api::{ApiError, AppState, parse_hero, parse_objective};
+use crate::api::{ApiError, AppState, DEFAULT_COUNT, MAX_COUNT, parse_hero, parse_objective};
 use crate::applog::{self, Level};
+use nr_core::mix::Mix;
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
+const DIALOG_JS: &str = include_str!("../assets/dialog.js");
 const APP_JS: &str = include_str!("../assets/app.js");
 const STYLE_CSS: &str = include_str!("../assets/style.css");
+const MIX_JS: &str = include_str!("../assets/mix.js");
+const MIXPANEL_JS: &str = include_str!("../assets/mixpanel.js");
+const MIX_CSS: &str = include_str!("../assets/mix.css");
 const WEIGHTS_JS: &str = include_str!("../assets/weights.js");
 const LOADOUTS_JS: &str = include_str!("../assets/loadouts.js");
 const WEIGHTS_CSS: &str = include_str!("../assets/weights.css");
@@ -114,6 +119,27 @@ pub fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// The build mix of a request: `mix=damage:40,support:60` (percentages, any
+/// scale) or the shorthand `objective=<name>` for that objective alone.
+fn mix_param(query: &str) -> Result<Mix, ApiError> {
+    match (
+        query_param(query, "mix").filter(|m| !m.is_empty()),
+        query_param(query, "objective").filter(|o| !o.is_empty()),
+    ) {
+        (Some(_), Some(_)) => Err(ApiError::bad("give `mix` or `objective`, not both")),
+        (Some(mix), None) => Mix::parse(&mix).map_err(|e| ApiError::bad(format!("`mix`: {e}"))),
+        (None, Some(o)) => parse_objective(&o).map(Mix::single).ok_or_else(|| {
+            ApiError::bad(
+                "`objective` must be damage, survivability, support or exploration; \
+                 use `mix` for several",
+            )
+        }),
+        (None, None) => Err(ApiError::bad(
+            "`mix` is required, e.g. mix=damage:40,survivability:20,support:20,exploration:20",
+        )),
+    }
+}
+
 fn query_param(query: &str, key: &str) -> Option<String> {
     query.split('&').find_map(|pair| {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
@@ -192,14 +218,7 @@ fn api(state: &mut AppState, req: &HttpRequest) -> Result<Value, ApiError> {
             let hero = query_param(&req.query, "hero")
                 .and_then(|h| parse_hero(&h))
                 .ok_or_else(|| bad("`hero` must be a hero key or a number from 1 to 10"))?;
-            let objective = match query_param(&req.query, "objective") {
-                None => None,
-                Some(o) if o.is_empty() || o == "all" => None,
-                Some(o) => Some(parse_objective(&o).ok_or_else(|| {
-                    bad("`objective` must be damage, survivability, support, \
-                         exploration or all")
-                })?),
-            };
+            let mix = mix_param(&req.query)?;
             let vessel = match query_param(&req.query, "vessel") {
                 None => None,
                 Some(v) if v.is_empty() || v == "best" => None,
@@ -212,7 +231,13 @@ fn api(state: &mut AppState, req: &HttpRequest) -> Result<Value, ApiError> {
                 Some(t) if !t.is_empty() && t != "none" => Some(t),
                 _ => None,
             };
-            state.builds_for(profile, hero, objective, vessel, target.as_deref())
+            let count = match query_param(&req.query, "count") {
+                None => DEFAULT_COUNT,
+                Some(c) => c.parse::<usize>().map_err(|_| {
+                    ApiError::bad(format!("`count` must be a number from 1 to {MAX_COUNT}"))
+                })?,
+            };
+            state.builds_for(profile, hero, &mix, vessel, target.as_deref(), count)
         }
         ("GET", "/api/targets") => Ok(crate::targets_api::targets_json()),
         ("GET", "/api/loadouts") => {
@@ -252,7 +277,13 @@ fn api(state: &mut AppState, req: &HttpRequest) -> Result<Value, ApiError> {
                 .ok_or_else(|| {
                     bad("`objective` must be damage, survivability, support or exploration")
                 })?;
-            state.weight_contributions(profile, hero, objective)
+            // `objective` picks the weights shown; `mix` (default: that
+            // objective alone) picks the builds they are read from.
+            let mix = match query_param(&req.query, "mix").filter(|m| !m.is_empty()) {
+                Some(m) => Mix::parse(&m).map_err(|e| bad(&format!("`mix`: {e}")))?,
+                None => Mix::single(objective),
+            };
+            state.weight_contributions(profile, hero, objective, &mix)
         }
         ("POST", "/api/weights/override") => {
             let body = parse_body(req)?;
@@ -350,8 +381,12 @@ fn route_inner(state: &mut AppState, req: &HttpRequest, port: u16) -> HttpRespon
     }
     match req.path.as_str() {
         "/" | "/index.html" => HttpResponse::asset("text/html; charset=utf-8", INDEX_HTML),
+        "/dialog.js" => HttpResponse::asset("text/javascript; charset=utf-8", DIALOG_JS),
         "/app.js" => HttpResponse::asset("text/javascript; charset=utf-8", APP_JS),
         "/style.css" => HttpResponse::asset("text/css; charset=utf-8", STYLE_CSS),
+        "/mix.js" => HttpResponse::asset("text/javascript; charset=utf-8", MIX_JS),
+        "/mixpanel.js" => HttpResponse::asset("text/javascript; charset=utf-8", MIXPANEL_JS),
+        "/mix.css" => HttpResponse::asset("text/css; charset=utf-8", MIX_CSS),
         "/weights.js" => HttpResponse::asset("text/javascript; charset=utf-8", WEIGHTS_JS),
         "/loadouts.js" => HttpResponse::asset("text/javascript; charset=utf-8", LOADOUTS_JS),
         "/weights.css" => HttpResponse::asset("text/css; charset=utf-8", WEIGHTS_CSS),
@@ -529,6 +564,7 @@ mod tests {
         assert_eq!(r.status, 200);
         assert!(r.content_type.starts_with("text/html"));
         assert!(String::from_utf8_lossy(&r.body).contains("<html"));
+        assert_eq!(route(&mut st, &get("/dialog.js", ""), 7878).status, 200);
         assert_eq!(route(&mut st, &get("/app.js", ""), 7878).status, 200);
         assert_eq!(route(&mut st, &get("/style.css", ""), 7878).status, 200);
         assert_eq!(route(&mut st, &get("/weights.js", ""), 7878).status, 200);
@@ -603,24 +639,52 @@ mod tests {
         assert_eq!(r.status, 400);
         let r = route(
             &mut st,
-            &get("/api/builds", "profile=0&hero=3&vessel=urn"),
+            &get(
+                "/api/builds",
+                "profile=0&hero=3&objective=damage&vessel=urn",
+            ),
             7878,
         );
         assert_eq!(r.status, 400);
         let r = route(
             &mut st,
-            &get("/api/builds", "profile=0&hero=3&target=nobody"),
+            &get(
+                "/api/builds",
+                "profile=0&hero=3&objective=damage&target=nobody",
+            ),
             7878,
         );
         assert_eq!(
             (r.status, json(&r)["error"]["code"].clone()),
             (400, "bad_request".into())
         );
-        let r = route(&mut st, &get("/api/builds", "profile=0&hero=3"), 7878);
-        assert_eq!(
-            (r.status, json(&r)["error"]["code"].clone()),
-            (409, "no_game_data".into())
-        );
+        // The mix (or its single-objective shorthand) is required and checked.
+        for q in [
+            "profile=0&hero=3",
+            "profile=0&hero=3&objective=all",
+            "profile=0&hero=3&mix=damage:0",
+            "profile=0&hero=3&mix=damage:150",
+            "profile=0&hero=3&mix=damage:50,damage:50",
+            "profile=0&hero=3&mix=nope:50",
+            "profile=0&hero=3&mix=damage:50&objective=damage",
+            "profile=0&hero=3&objective=damage&count=0",
+            "profile=0&hero=3&objective=damage&count=11",
+            "profile=0&hero=3&objective=damage&count=x",
+        ] {
+            let r = route(&mut st, &get("/api/builds", q), 7878);
+            assert_eq!(r.status, 400, "{q}");
+        }
+        for q in [
+            "profile=0&hero=3&objective=damage",
+            "profile=0&hero=3&mix=damage%3A40%2Csupport%3A60&count=10",
+        ] {
+            let r = route(&mut st, &get("/api/builds", q), 7878);
+            assert_eq!(
+                (r.status, json(&r)["error"]["code"].clone()),
+                (409, "no_game_data".into()),
+                "{q}"
+            );
+        }
         let r = route(&mut st, &get("/api/targets", ""), 7878);
         assert_eq!(r.status, 200);
         assert_eq!(json(&r)["targets"][0]["id"], "tricephalos");
