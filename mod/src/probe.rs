@@ -1,0 +1,1677 @@
+//! Read-only probe of the game's relic/preset memory (ADR 0007, slice 5).
+//!
+//! The probe resolves the `GameDataMan` global, walks the structures the
+//! game's own preset code uses and reports what it found as a
+//! [`ProbeSnapshot`]. It never writes game memory, never hooks and never calls
+//! game functions.
+//!
+//! # Memory layout (build 1.03.3.0, derived from the disassembly)
+//!
+//! * `GameDataMan` is a global pointer. `[GameDataMan+8]` is `PlayerGameData`
+//!   (the preset-equip function at RVA `0xb4c488` loads it as `rsi` and reads
+//!   `movzx ebx, byte [rsi+0xC7]`, the current hero, and
+//!   `mov rdi, [rsi+0x6F8]`, the preset container).
+//! * The hero getter found by pattern (`[rcx+0x5A0]`, then byte `+0xC7`) sits
+//!   in vtable slot 47 of `CS::PlayerIns`, `CS::ReplayGhostIns` and
+//!   `CS::CSJamaisVuReplayPlayerIns`: its `rcx` is the player entity, whose
+//!   `+0x5A0` is the same `PlayerGameData`. The probe therefore reads
+//!   `PlayerGameData+0xC7`; the entity route is not used (it would need
+//!   `WorldChrMan`).
+//! * Preset container `C = [PlayerGameData+0x6F8]`: `i32` slot count at
+//!   `C+0x1F78`, then 80-byte preset entries starting at `align8(C+0x30)`
+//!   (valid byte `+0`, hero `+1`, name `+4` as 18 UTF-16 units, vessel `+0x2C`,
+//!   six handles `+0x30`), the same layout as the save.
+//! * Two MSVC `std::map` red-black trees hang off `C`. The head pointers are
+//!   `[C+0x08]` (vessels shared by all heroes, keyed by vessel id) and
+//!   `[C+0x20]` (hero records, keyed by hero type). A node has `left +0`,
+//!   `parent +8`, `right +0x10`, `isnil` byte `+0x19`; the head node is the
+//!   sentinel (`isnil == 1`) and its `+8` field is the root. A hero node holds
+//!   the key at `+0x20`, the current preset index (`i8`, `-1` unset) at
+//!   `+0x29`, the current vessel id at `+0x2C` and its own vessel tree head at
+//!   `+0x38`. A vessel node holds the key at `+0x1C` and a 28-byte record
+//!   (vessel id, six handles) at `+0x20`.
+//!
+//! The vessel tree locations were read from code that is obfuscated with
+//! Arxan junk (`0x1e0400`), so they carry an INFERRED status until the
+//! maintainer's run; every offset is therefore validated at run time and a
+//! failed validation becomes a note in the snapshot instead of a read.
+//!
+//! # Safety model
+//!
+//! Structured exceptions cannot be caught in Rust, so no game pointer is
+//! dereferenced directly. All reads go through [`MemoryReader`]; the real
+//! implementation ([`ProcessReader`], Windows only) checks every page with
+//! `VirtualQuery` (committed, readable, not a guard page) and copies with
+//! `ReadProcessMemory`, which reports a failure instead of faulting. Pointers
+//! read from the game are checked for null, alignment and range before they are
+//! used, trees are walked with a node cap and a visited set (loops end the
+//! walk), and every failure is a note, never a panic.
+
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+use nr_proto::{
+    MAX_PROBE_PRESETS, MAX_PROBE_VESSELS, ModMessage, ProbeHero, ProbePreset, ProbeSnapshot,
+    ProbeVessel,
+};
+
+use crate::signatures::{Image, SIGNATURES, Signature, find_unique};
+
+/// Offset of `PlayerGameData` in `GameDataMan`.
+const GDM_PLAYER_DATA: u64 = 0x8;
+/// Offset of the current hero byte in `PlayerGameData`.
+const PGD_HERO: u64 = 0xC7;
+/// Offset of the preset container pointer in `PlayerGameData`.
+const PGD_PRESETS: u64 = 0x6F8;
+/// Offset of the shared vessel tree head pointer in the container.
+const CONT_UNIVERSAL: u64 = 0x08;
+/// Offset of the hero tree head pointer in the container.
+const CONT_HERO_TREE: u64 = 0x20;
+/// Offset of the first preset entry (before 8-byte alignment).
+const CONT_PRESETS: u64 = 0x30;
+/// Offset of the `i32` preset slot count in the container.
+const CONT_PRESET_COUNT: u64 = 0x1F78;
+/// Size of one preset entry.
+pub const PRESET_SIZE: usize = 80;
+/// Preset name length in UTF-16 units.
+const PRESET_NAME_UNITS: usize = 18;
+/// Size of a vessel record (id plus six handles).
+pub const VESSEL_SIZE: usize = 28;
+
+/// Tree node field offsets (MSVC `std::map` node).
+const NODE_LEFT: usize = 0;
+const NODE_RIGHT: usize = 0x10;
+const NODE_ISNIL: usize = 0x19;
+/// Offset of the root pointer in the head node.
+const HEAD_ROOT: u64 = 8;
+/// Hero node fields.
+const HERO_KEY: usize = 0x20;
+const HERO_PRESET_IDX: usize = 0x29;
+const HERO_VESSEL: usize = 0x2C;
+const HERO_VESSEL_HEAD: usize = 0x38;
+/// Bytes read of a hero node.
+const HERO_NODE_LEN: usize = 0x40;
+/// Vessel node fields.
+const VESSEL_KEY: usize = 0x1C;
+const VESSEL_REC: usize = 0x20;
+/// Bytes read of a vessel node.
+const VESSEL_NODE_LEN: usize = VESSEL_REC + VESSEL_SIZE;
+
+/// Largest number of heroes read from the hero tree.
+const MAX_HEROES: usize = 32;
+/// Nodes visited per vessel tree before the walk is cut off.
+const MAX_VESSEL_NODES: usize = 512;
+/// Most notes kept in a snapshot.
+const MAX_NOTES: usize = 40;
+/// Lowest address accepted as a pointer (the first 64 KiB are never mapped).
+const MIN_PTR: u64 = 0x1_0000;
+/// One past the highest user-mode address on x86-64 Windows.
+const MAX_PTR: u64 = 0x8000_0000_0000;
+
+/// Safe, all-or-nothing access to the game's address space.
+pub trait MemoryReader {
+    /// Fills `buf` from `addr`. Returns `false` (leaving `buf` unspecified)
+    /// unless every byte lies in committed, readable memory.
+    fn read(&self, addr: u64, buf: &mut [u8]) -> bool;
+}
+
+/// Whether `value` can be the address of an 8-byte aligned game object.
+pub fn plausible_pointer(value: u64) -> bool {
+    (MIN_PTR..MAX_PTR).contains(&value) && value.is_multiple_of(8)
+}
+
+// ---------------------------------------------------------------------------
+// Pure parsing of byte buffers
+// ---------------------------------------------------------------------------
+
+fn u32_at(b: &[u8], off: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(b.get(off..off + 4)?.try_into().ok()?))
+}
+
+fn u64_at(b: &[u8], off: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(b.get(off..off + 8)?.try_into().ok()?))
+}
+
+fn handles_at(b: &[u8], off: usize) -> Option<[u32; 6]> {
+    let mut out = [0u32; 6];
+    for (i, h) in out.iter_mut().enumerate() {
+        *h = u32_at(b, off + i * 4)?;
+    }
+    Some(out)
+}
+
+/// Parses one 80-byte preset entry. `None` for a free slot (valid byte not
+/// `1`) or a short buffer.
+pub fn parse_preset(index: u32, bytes: &[u8]) -> Option<ProbePreset> {
+    let entry = bytes.get(..PRESET_SIZE)?;
+    if entry[0] != 1 {
+        return None;
+    }
+    let units: Vec<u16> = entry[4..4 + PRESET_NAME_UNITS * 2]
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .take_while(|&u| u != 0)
+        .collect();
+    Some(ProbePreset {
+        index,
+        hero_id: entry[1],
+        name: String::from_utf16_lossy(&units),
+        vessel_id: u32_at(entry, 0x2C)?,
+        relics: handles_at(entry, 0x30)?,
+    })
+}
+
+/// Parses a 28-byte vessel record (id, six handles).
+pub fn parse_vessel_record(bytes: &[u8]) -> Option<ProbeVessel> {
+    Some(ProbeVessel {
+        vessel_id: u32_at(bytes, 0)?,
+        relics: handles_at(bytes, 4)?,
+    })
+}
+
+/// Child links and sentinel flag of a tree node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TreeLinks {
+    /// Left child pointer.
+    pub left: u64,
+    /// Right child pointer.
+    pub right: u64,
+    /// The node is the sentinel (`isnil != 0`).
+    pub is_nil: bool,
+}
+
+/// Reads the links of a tree node from its first `0x1A` bytes.
+pub fn parse_tree_links(node: &[u8]) -> Option<TreeLinks> {
+    Some(TreeLinks {
+        left: u64_at(node, NODE_LEFT)?,
+        right: u64_at(node, NODE_RIGHT)?,
+        is_nil: *node.get(NODE_ISNIL)? != 0,
+    })
+}
+
+/// A hero record of the hero tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeroNode {
+    /// Key: hero type.
+    pub hero_type: u8,
+    /// Current preset index, `None` when unset (`-1`).
+    pub cur_preset_idx: Option<u8>,
+    /// Current vessel id.
+    pub cur_vessel_id: u32,
+    /// Head pointer of the hero's own vessel tree (not validated).
+    pub vessel_head: u64,
+}
+
+/// Parses the fields of a hero node (needs [`HERO_NODE_LEN`] bytes).
+pub fn parse_hero_node(node: &[u8]) -> Option<HeroNode> {
+    let idx = *node.get(HERO_PRESET_IDX)? as i8;
+    Some(HeroNode {
+        hero_type: *node.get(HERO_KEY)?,
+        cur_preset_idx: u8::try_from(idx).ok(),
+        cur_vessel_id: u32_at(node, HERO_VESSEL)?,
+        vessel_head: u64_at(node, HERO_VESSEL_HEAD)?,
+    })
+}
+
+/// Parses a vessel node into its tree key and record (needs
+/// [`VESSEL_NODE_LEN`] bytes).
+pub fn parse_vessel_node(node: &[u8]) -> Option<(u32, ProbeVessel)> {
+    Some((
+        u32_at(node, VESSEL_KEY)?,
+        parse_vessel_record(node.get(VESSEL_REC..VESSEL_REC + VESSEL_SIZE)?)?,
+    ))
+}
+
+/// Size of `SizeOfImage` from the PE headers of a loaded module.
+pub fn pe_size_of_image(headers: &[u8]) -> Option<u32> {
+    let pe = u32_at(headers, 0x3C)? as usize;
+    if headers.get(..2)? != b"MZ" || headers.get(pe..pe + 4)? != b"PE\0\0" {
+        return None;
+    }
+    let opt = pe + 24;
+    if headers.get(opt..opt + 2)? != [0x0B, 0x02] {
+        return None;
+    }
+    u32_at(headers, opt + 56)
+}
+
+// ---------------------------------------------------------------------------
+// Walking game memory
+// ---------------------------------------------------------------------------
+
+/// A tree node read from memory.
+#[derive(Debug, Clone)]
+pub struct TreeNode {
+    /// Address of the node.
+    pub addr: u64,
+    /// The first bytes of the node.
+    pub bytes: Vec<u8>,
+}
+
+struct Notes(Vec<String>);
+
+impl Notes {
+    fn add(&mut self, text: String) {
+        if self.0.len() < MAX_NOTES && !self.0.contains(&text) {
+            self.0.push(text);
+        }
+    }
+}
+
+struct Walker<'a, R: MemoryReader> {
+    r: &'a R,
+    notes: Notes,
+}
+
+impl<R: MemoryReader> Walker<'_, R> {
+    fn bytes(&mut self, addr: u64, len: usize, what: &str) -> Option<Vec<u8>> {
+        let mut buf = vec![0u8; len];
+        if self.r.read(addr, &mut buf) {
+            Some(buf)
+        } else {
+            self.notes
+                .add(format!("{what}: memory at {addr:#x} is not readable"));
+            None
+        }
+    }
+
+    /// Reads the pointer stored at `at` and checks it (non-null, aligned,
+    /// user-mode range). Does not read the pointee.
+    fn pointer(&mut self, at: u64, what: &str) -> Option<u64> {
+        let raw = self.bytes(at, 8, what)?;
+        let value = u64::from_le_bytes(raw.try_into().ok()?);
+        if value == 0 {
+            self.notes
+                .add(format!("{what}: pointer at {at:#x} is null"));
+            return None;
+        }
+        if !plausible_pointer(value) {
+            self.notes.add(format!(
+                "{what}: pointer {value:#x} at {at:#x} is implausible"
+            ));
+            return None;
+        }
+        Some(value)
+    }
+
+    /// In-order walk of the MSVC red-black tree whose head node is at `head`,
+    /// reading `node_len` bytes per node (at least `0x1A`). Stops at
+    /// `max_nodes` nodes, at any unreadable or implausible node, and when a
+    /// node is reached twice. An empty tree (root equals head) is valid.
+    fn tree(&mut self, head: u64, node_len: usize, max_nodes: usize, what: &str) -> Vec<TreeNode> {
+        let mut out = Vec::new();
+        let Some(head_bytes) = self.bytes(head, 0x1A, what) else {
+            return out;
+        };
+        if !parse_tree_links(&head_bytes).is_some_and(|l| l.is_nil) {
+            self.notes
+                .add(format!("{what}: {head:#x} is not a tree head (isnil != 1)"));
+            return out;
+        }
+        let Some(root) = self.pointer(head + HEAD_ROOT, what) else {
+            return out;
+        };
+        if root == head {
+            return out;
+        }
+        let mut seen: HashSet<u64> = HashSet::new();
+        let mut stack: Vec<TreeNode> = Vec::new();
+        let mut cur = root;
+        loop {
+            while cur != head {
+                if !plausible_pointer(cur) {
+                    self.notes
+                        .add(format!("{what}: child pointer {cur:#x} is implausible"));
+                    break;
+                }
+                if !seen.insert(cur) {
+                    self.notes
+                        .add(format!("{what}: loop detected at node {cur:#x}"));
+                    break;
+                }
+                if seen.len() >= max_nodes * 2 + 8 {
+                    self.notes
+                        .add(format!("{what}: more than {max_nodes} nodes, cut off"));
+                    break;
+                }
+                let Some(bytes) = self.bytes(cur, node_len.max(0x1A), what) else {
+                    break;
+                };
+                let Some(links) = parse_tree_links(&bytes) else {
+                    break;
+                };
+                if links.is_nil {
+                    self.notes
+                        .add(format!("{what}: unexpected sentinel node at {cur:#x}"));
+                    break;
+                }
+                stack.push(TreeNode { addr: cur, bytes });
+                cur = links.left;
+            }
+            let Some(node) = stack.pop() else {
+                break;
+            };
+            let right = parse_tree_links(&node.bytes).map_or(head, |l| l.right);
+            if out.len() >= max_nodes {
+                self.notes
+                    .add(format!("{what}: more than {max_nodes} nodes, cut off"));
+                break;
+            }
+            out.push(node);
+            cur = right;
+        }
+        out
+    }
+
+    /// Reads a vessel tree through its head pointer.
+    fn vessels(&mut self, head: u64, what: &str) -> Vec<ProbeVessel> {
+        let mut out = Vec::new();
+        for node in self.tree(head, VESSEL_NODE_LEN, MAX_VESSEL_NODES, what) {
+            match parse_vessel_node(&node.bytes) {
+                Some((key, v)) => {
+                    if key != v.vessel_id {
+                        self.notes.add(format!(
+                            "{what}: node {:#x} key {key} differs from record id {}",
+                            node.addr, v.vessel_id
+                        ));
+                    }
+                    out.push(v);
+                }
+                None => self
+                    .notes
+                    .add(format!("{what}: node {:#x} too short", node.addr)),
+            }
+        }
+        out
+    }
+}
+
+/// Reads everything reachable from the `GameDataMan` global at `slot`.
+/// Total: every failure becomes a note and leaves the field empty.
+pub fn probe<R: MemoryReader>(reader: &R, slot: u64) -> ProbeSnapshot {
+    let mut w = Walker {
+        r: reader,
+        notes: Notes(Vec::new()),
+    };
+    let mut snap = ProbeSnapshot::default();
+    probe_into(&mut w, slot, &mut snap);
+    snap.notes = w.notes.0;
+    snap
+}
+
+fn probe_into<R: MemoryReader>(w: &mut Walker<'_, R>, slot: u64, snap: &mut ProbeSnapshot) {
+    let Some(gdm) = w.pointer(slot, "GameDataMan") else {
+        return;
+    };
+    let Some(pgd) = w.pointer(gdm + GDM_PLAYER_DATA, "PlayerGameData") else {
+        return;
+    };
+    // The hero byte doubles as the readability check of `PlayerGameData`.
+    let Some(b) = w.bytes(pgd + PGD_HERO, 1, "hero byte") else {
+        return;
+    };
+    snap.game_data_man_ok = true;
+    if (1..=10).contains(&b[0]) {
+        snap.hero_type = Some(b[0]);
+    } else {
+        w.notes.add(format!(
+            "hero byte at {:#x} is {} (expected 1-10)",
+            pgd + PGD_HERO,
+            b[0]
+        ));
+    }
+
+    let Some(container) = w.pointer(pgd + PGD_PRESETS, "preset container") else {
+        return;
+    };
+    read_presets(w, container, snap);
+
+    if let Some(head) = w.pointer(container + CONT_UNIVERSAL, "shared vessel tree head") {
+        let mut v = w.vessels(head, "shared vessels");
+        v.truncate(MAX_PROBE_VESSELS);
+        snap.universal_vessels = v;
+    }
+    if let Some(head) = w.pointer(container + CONT_HERO_TREE, "hero tree head") {
+        for node in w.tree(head, HERO_NODE_LEN, MAX_HEROES, "hero tree") {
+            let Some(h) = parse_hero_node(&node.bytes) else {
+                continue;
+            };
+            if !(1..=10).contains(&h.hero_type) {
+                w.notes.add(format!(
+                    "hero tree: node {:#x} has key {} (expected 1-10), skipped",
+                    node.addr, h.hero_type
+                ));
+                continue;
+            }
+            let what = format!("hero {} vessels", h.hero_type);
+            let mut vessels = if plausible_pointer(h.vessel_head) {
+                w.vessels(h.vessel_head, &what)
+            } else {
+                w.notes.add(format!(
+                    "{what}: tree head {:#x} (node {:#x}) is implausible",
+                    h.vessel_head, node.addr
+                ));
+                Vec::new()
+            };
+            vessels.truncate(MAX_PROBE_VESSELS);
+            snap.per_hero.push(ProbeHero {
+                hero_type: h.hero_type,
+                cur_vessel_id: Some(h.cur_vessel_id),
+                cur_preset_idx: h.cur_preset_idx,
+                vessels,
+            });
+        }
+    }
+}
+
+fn read_presets<R: MemoryReader>(w: &mut Walker<'_, R>, container: u64, snap: &mut ProbeSnapshot) {
+    let Some(raw) = w.bytes(container + CONT_PRESET_COUNT, 4, "preset count") else {
+        return;
+    };
+    let count = i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    let Ok(count) = u32::try_from(count) else {
+        w.notes.add(format!("preset count {count} is negative"));
+        return;
+    };
+    if count as usize > MAX_PROBE_PRESETS {
+        w.notes.add(format!(
+            "preset count {count} exceeds {MAX_PROBE_PRESETS}, presets not read"
+        ));
+        return;
+    }
+    snap.preset_count = Some(count);
+    if count == 0 {
+        return;
+    }
+    let first = (container + CONT_PRESETS).next_multiple_of(8);
+    let Some(all) = w.bytes(first, count as usize * PRESET_SIZE, "preset array") else {
+        return;
+    };
+    snap.presets = all
+        .chunks_exact(PRESET_SIZE)
+        .enumerate()
+        .filter_map(|(i, e)| parse_preset(i as u32, e))
+        .collect();
+}
+
+// ---------------------------------------------------------------------------
+// Resolving GameDataMan
+// ---------------------------------------------------------------------------
+
+/// The `GameDataMan` signature of [`SIGNATURES`].
+fn game_data_man_signature() -> Option<&'static Signature> {
+    SIGNATURES.iter().find(|s| s.name == "GameDataMan")
+}
+
+/// Resolves `sig` on `image` and requires the pinned target. Returns the RVA
+/// of the global. Fails closed on no match, several matches, or a target other
+/// than `sig.expected_target`.
+pub fn resolve_global(image: &Image<'_>, sig: &Signature) -> Result<u32, String> {
+    let expected = sig
+        .expected_target
+        .ok_or_else(|| format!("{}: no pinned target", sig.name))?;
+    let m = find_unique(image, sig).map_err(|e| format!("{}: signature: {e}", sig.name))?;
+    match m.target {
+        Some(t) if t == expected => Ok(t),
+        other => Err(format!(
+            "{}: signature resolves to {other:x?}, pinned target is {expected:#x}",
+            sig.name
+        )),
+    }
+}
+
+/// Copies the module mapped at `base` into a buffer indexed by RVA. Pages that
+/// cannot be read stay zero.
+pub fn load_image<R: MemoryReader>(reader: &R, base: u64) -> Result<Vec<u8>, String> {
+    const CHUNK: usize = 1 << 20;
+    const PAGE: usize = 0x1000;
+    let mut head = vec![0u8; PAGE];
+    if !reader.read(base, &mut head) {
+        return Err(format!("module headers at {base:#x} are not readable"));
+    }
+    let size = pe_size_of_image(&head).ok_or("module headers are not a PE64 image")? as usize;
+    if !(PAGE..=1 << 30).contains(&size) {
+        return Err(format!("implausible SizeOfImage {size:#x}"));
+    }
+    let mut image = vec![0u8; size];
+    for start in (0..size).step_by(CHUNK) {
+        let end = (start + CHUNK).min(size);
+        if reader.read(base + start as u64, &mut image[start..end]) {
+            continue;
+        }
+        for page in (start..end).step_by(PAGE) {
+            let pend = (page + PAGE).min(end);
+            let _ = reader.read(base + page as u64, &mut image[page..pend]);
+        }
+    }
+    Ok(image)
+}
+
+/// Finds the address of the `GameDataMan` global in the module at `base`:
+/// scans the in-memory image for the signature, requires a unique match that
+/// resolves to the pinned RVA, and returns `base + rva`.
+pub fn resolve_game_data_man<R: MemoryReader>(reader: &R, base: u64) -> Result<u64, String> {
+    let sig = game_data_man_signature().ok_or("GameDataMan signature missing")?;
+    let bytes = load_image(reader, base)?;
+    let image = Image::from_memory(&bytes, base).map_err(|e| format!("module image: {e}"))?;
+    Ok(base + u64::from(resolve_global(&image, sig)?))
+}
+
+// ---------------------------------------------------------------------------
+// Fitting a snapshot into one protocol line
+// ---------------------------------------------------------------------------
+
+/// Trims `snapshot` until its message fits one protocol line, noting what was
+/// dropped. The limits only matter for unusually large saves.
+pub fn fit_for_wire(mut snapshot: ProbeSnapshot) -> ProbeSnapshot {
+    let fits = |s: &ProbeSnapshot| {
+        nr_proto::encode(&ModMessage::Probe {
+            snapshot: s.clone(),
+        })
+        .is_ok()
+    };
+    if fits(&snapshot) {
+        return snapshot;
+    }
+    for (vessels, presets) in [(12, 100), (4, 50), (0, 20), (0, 0)] {
+        for h in &mut snapshot.per_hero {
+            h.vessels.truncate(vessels);
+        }
+        snapshot.universal_vessels.truncate(vessels);
+        snapshot.presets.truncate(presets);
+        snapshot.notes.push(format!(
+            "snapshot trimmed to {vessels} vessels, {presets} presets to fit one message"
+        ));
+        if fits(&snapshot) {
+            break;
+        }
+    }
+    snapshot
+}
+
+// ---------------------------------------------------------------------------
+// Scheduling: rate limit, retry with backoff, logging on state change
+// ---------------------------------------------------------------------------
+
+/// Minimum time between two probes.
+pub const MIN_INTERVAL: Duration = Duration::from_secs(1);
+/// First retry delay while the data is not readable yet.
+const RETRY_BASE: Duration = Duration::from_secs(1);
+/// Retry delay cap.
+const RETRY_MAX: Duration = Duration::from_secs(15);
+
+/// Whether a snapshot holds everything a probe is expected to find.
+pub fn is_complete(s: &ProbeSnapshot) -> bool {
+    s.game_data_man_ok
+        && s.hero_type.is_some()
+        && s.preset_count.is_some()
+        && !s.per_hero.is_empty()
+}
+
+/// A short fingerprint of the state of a snapshot, used to log and send an
+/// automatic probe only when something changed.
+pub fn state_key(s: &ProbeSnapshot) -> String {
+    format!(
+        "{}|{:?}|{:?}|{}|{}|{}|{}",
+        s.game_data_man_ok,
+        s.hero_type,
+        s.preset_count,
+        s.presets.len(),
+        s.per_hero.len(),
+        s.universal_vessels.len(),
+        s.notes.join(";")
+    )
+}
+
+/// What to do with a finished probe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outcome {
+    /// Send the snapshot to the app.
+    pub send: bool,
+    /// Log one line (the state changed since the last logged probe).
+    pub log: bool,
+}
+
+/// Decides when to probe. Pure: time is passed in.
+#[derive(Debug, Default)]
+pub struct Scheduler {
+    last_run: Option<Instant>,
+    connected: bool,
+    auto_pending: bool,
+    next_auto: Option<Instant>,
+    request_pending: bool,
+    running_for_request: bool,
+    retry_step: u32,
+    last_logged: Option<String>,
+    last_sent: Option<String>,
+}
+
+impl Scheduler {
+    /// New scheduler (disconnected).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Called every tick. `connected` is the link state, `request` whether the
+    /// app asked for a probe since the last tick. Returns `true` when a probe
+    /// must run now; the caller then reports it with [`Scheduler::finished`].
+    pub fn tick(&mut self, now: Instant, connected: bool, request: bool) -> bool {
+        if !connected {
+            self.connected = false;
+            self.auto_pending = false;
+            self.request_pending = false;
+            return false;
+        }
+        if !self.connected {
+            // Fresh connection: probe once, then retry until complete.
+            self.connected = true;
+            self.auto_pending = true;
+            self.next_auto = Some(now);
+            self.retry_step = 0;
+            self.last_sent = None;
+        }
+        self.request_pending |= request;
+        if self
+            .last_run
+            .is_some_and(|t| now.saturating_duration_since(t) < MIN_INTERVAL)
+        {
+            return false;
+        }
+        let auto_due = self.auto_pending && self.next_auto.is_none_or(|t| now >= t);
+        if self.request_pending || auto_due {
+            self.running_for_request = self.request_pending;
+            self.request_pending = false;
+            self.last_run = Some(now);
+            return true;
+        }
+        false
+    }
+
+    /// Reports the probe started by the last `tick`.
+    pub fn finished(&mut self, now: Instant, snapshot: &ProbeSnapshot) -> Outcome {
+        let key = state_key(snapshot);
+        let complete = is_complete(snapshot);
+        if complete {
+            self.auto_pending = false;
+            self.retry_step = 0;
+        } else {
+            let factor = 1u32 << self.retry_step.min(8);
+            self.next_auto = Some(now + RETRY_BASE.saturating_mul(factor).min(RETRY_MAX));
+            self.retry_step = self.retry_step.saturating_add(1);
+            self.auto_pending = true;
+        }
+        let log = self.last_logged.as_deref() != Some(key.as_str());
+        if log {
+            self.last_logged = Some(key.clone());
+        }
+        let changed = self.last_sent.as_deref() != Some(key.as_str());
+        let send = self.running_for_request || changed;
+        if send {
+            self.last_sent = Some(key);
+        }
+        Outcome { send, log }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Driver
+// ---------------------------------------------------------------------------
+
+/// Link side of the probe: connection state, incoming requests, outgoing
+/// snapshots.
+pub trait Transport {
+    /// The handshake with the app is established.
+    fn connected(&self) -> bool;
+    /// Drains incoming app messages; `true` when a probe was requested.
+    fn take_request(&self) -> bool;
+    /// Queues the snapshot for the app.
+    fn send(&self, snapshot: ProbeSnapshot);
+}
+
+/// Runs the probe on a schedule. One instance, driven by [`Driver::tick`].
+pub struct Driver<R, T> {
+    reader: R,
+    transport: T,
+    base: u64,
+    slot: Option<Result<u64, String>>,
+    scheduler: Scheduler,
+    log: fn(&str),
+}
+
+impl<R: MemoryReader, T: Transport> Driver<R, T> {
+    /// A driver for the module mapped at `base`. `log` receives one line per
+    /// state change.
+    pub fn new(reader: R, transport: T, base: u64, log: fn(&str)) -> Self {
+        Self {
+            reader,
+            transport,
+            base,
+            slot: None,
+            scheduler: Scheduler::new(),
+            log,
+        }
+    }
+
+    /// A driver whose `GameDataMan` slot is already known (tests).
+    pub fn with_slot(reader: R, transport: T, slot: u64, log: fn(&str)) -> Self {
+        let mut d = Self::new(reader, transport, 0, log);
+        d.slot = Some(Ok(slot));
+        d
+    }
+
+    /// One step: poll the transport, probe when the schedule says so. Never
+    /// panics: a panic inside the probe is turned into a note.
+    pub fn tick(&mut self, now: Instant) {
+        let request = self.transport.take_request();
+        if !self
+            .scheduler
+            .tick(now, self.transport.connected(), request)
+        {
+            return;
+        }
+        let snapshot = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run()))
+            .unwrap_or_else(|_| ProbeSnapshot {
+                notes: vec!["probe panicked, see the mod log".into()],
+                ..ProbeSnapshot::default()
+            });
+        let outcome = self.scheduler.finished(now, &snapshot);
+        if outcome.log {
+            (self.log)(&format!(
+                "probe: game_data_man_ok={} hero={:?} presets={:?}/{} heroes={} shared_vessels={} notes={:?}",
+                snapshot.game_data_man_ok,
+                snapshot.hero_type,
+                snapshot.preset_count,
+                snapshot.presets.len(),
+                snapshot.per_hero.len(),
+                snapshot.universal_vessels.len(),
+                snapshot.notes,
+            ));
+        }
+        if outcome.send {
+            self.transport.send(fit_for_wire(snapshot));
+        }
+    }
+
+    fn run(&mut self) -> ProbeSnapshot {
+        let slot = match &self.slot {
+            Some(s) => s.clone(),
+            None => {
+                let r = resolve_game_data_man(&self.reader, self.base);
+                self.slot = Some(r.clone());
+                r
+            }
+        };
+        match slot {
+            Ok(slot) => probe(&self.reader, slot),
+            Err(e) => ProbeSnapshot {
+                notes: vec![format!("GameDataMan not resolved: {e}")],
+                ..ProbeSnapshot::default()
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Real memory access (Windows)
+// ---------------------------------------------------------------------------
+
+/// Reads the current process with `VirtualQuery` validation.
+#[cfg(windows)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ProcessReader;
+
+#[cfg(windows)]
+impl MemoryReader for ProcessReader {
+    fn read(&self, addr: u64, buf: &mut [u8]) -> bool {
+        use std::ffi::c_void;
+        use std::mem::{size_of, zeroed};
+        use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+            PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
+            VirtualQuery,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        const READABLE: u32 = PAGE_READONLY
+            | PAGE_READWRITE
+            | PAGE_WRITECOPY
+            | PAGE_EXECUTE_READ
+            | PAGE_EXECUTE_READWRITE
+            | PAGE_EXECUTE_WRITECOPY;
+        if buf.is_empty() {
+            return true;
+        }
+        let Some(end) = addr.checked_add(buf.len() as u64) else {
+            return false;
+        };
+        if addr < MIN_PTR || end > MAX_PTR {
+            return false;
+        }
+        let mut cur = addr;
+        while cur < end {
+            // SAFETY: `info` is a plain-old-data out parameter of the size
+            // passed; VirtualQuery only reads the address space description.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { zeroed() };
+            let got = unsafe {
+                VirtualQuery(
+                    cur as usize as *const c_void,
+                    &mut info,
+                    size_of::<MEMORY_BASIC_INFORMATION>(),
+                )
+            };
+            if got == 0
+                || info.State != MEM_COMMIT
+                || info.Protect & READABLE == 0
+                || info.Protect & PAGE_GUARD != 0
+            {
+                return false;
+            }
+            let region_end =
+                (info.BaseAddress as usize as u64).saturating_add(info.RegionSize as u64);
+            if region_end <= cur {
+                return false;
+            }
+            cur = region_end;
+        }
+        let mut read = 0usize;
+        // SAFETY: the range was just verified committed and readable;
+        // ReadProcessMemory on the own process returns an error instead of
+        // faulting should the pages vanish in between, and `buf` is valid for
+        // `buf.len()` writes.
+        let ok = unsafe {
+            ReadProcessMemory(
+                GetCurrentProcess(),
+                addr as usize as *const c_void,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut read,
+            )
+        };
+        ok != 0 && read == buf.len()
+    }
+}
+
+/// Starts the probe thread for the running game. `transport` connects it to
+/// the link; call this only after the link has started.
+#[cfg(windows)]
+pub fn spawn<T: Transport + Send + 'static>(transport: T) {
+    use std::ptr;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+
+    // SAFETY: a null name asks for the handle of the process executable.
+    let base = unsafe { GetModuleHandleW(ptr::null()) } as usize as u64;
+    if base == 0 {
+        crate::log::warn("probe: cannot resolve the game module base");
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("nr-probe".into())
+        .spawn(move || {
+            let mut driver = Driver::new(ProcessReader, transport, base, crate::log::info);
+            loop {
+                driver.tick(Instant::now());
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+    match spawned {
+        Ok(_) => crate::log::info("probe: started (read-only)"),
+        Err(e) => crate::log::warn(&format!("probe: cannot start thread: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::collections::BTreeMap;
+
+    /// A synthetic address space: disjoint readable regions.
+    #[derive(Default)]
+    struct Mem {
+        regions: BTreeMap<u64, Vec<u8>>,
+        next: u64,
+    }
+
+    impl MemoryReader for Mem {
+        fn read(&self, addr: u64, buf: &mut [u8]) -> bool {
+            let Some((&start, data)) = self.regions.range(..=addr).next_back() else {
+                return false;
+            };
+            let off = (addr - start) as usize;
+            match data.get(off..off + buf.len()) {
+                Some(src) => {
+                    buf.copy_from_slice(src);
+                    true
+                }
+                None => false,
+            }
+        }
+    }
+
+    impl Mem {
+        fn new() -> Self {
+            Mem {
+                regions: BTreeMap::new(),
+                next: 0x1000_0000,
+            }
+        }
+        /// Allocates a zeroed, 16-byte aligned region.
+        fn alloc(&mut self, len: usize) -> u64 {
+            let addr = self.next;
+            self.next += (len as u64 + 0x1F) & !0xF;
+            self.regions.insert(addr, vec![0; len]);
+            addr
+        }
+        fn write(&mut self, addr: u64, data: &[u8]) {
+            let (&start, region) = self.regions.range_mut(..=addr).next_back().unwrap();
+            let off = (addr - start) as usize;
+            region[off..off + data.len()].copy_from_slice(data);
+        }
+        fn put_u64(&mut self, addr: u64, v: u64) {
+            self.write(addr, &v.to_le_bytes());
+        }
+        fn put_u32(&mut self, addr: u64, v: u32) {
+            self.write(addr, &v.to_le_bytes());
+        }
+        /// Builds a tree from node images (links are filled in), returns the head.
+        fn tree(&mut self, nodes: Vec<Vec<u8>>) -> u64 {
+            let head = self.alloc(0x40);
+            self.write(head + NODE_ISNIL as u64, &[1]);
+            let addrs: Vec<u64> = nodes
+                .iter()
+                .map(|n| {
+                    let a = self.alloc(n.len());
+                    self.write(a, n);
+                    a
+                })
+                .collect();
+            fn link(m: &mut Mem, addrs: &[u64], head: u64, parent: u64) -> u64 {
+                if addrs.is_empty() {
+                    return head;
+                }
+                let mid = addrs.len() / 2;
+                let node = addrs[mid];
+                let left = link(m, &addrs[..mid], head, node);
+                let right = link(m, &addrs[mid + 1..], head, node);
+                m.put_u64(node, left);
+                m.put_u64(node + 8, parent);
+                m.put_u64(node + 0x10, right);
+                node
+            }
+            let root = link(self, &addrs, head, head);
+            self.put_u64(head + HEAD_ROOT, root);
+            head
+        }
+    }
+
+    fn vessel_node(id: u32, relics: [u32; 6]) -> Vec<u8> {
+        let mut n = vec![0u8; VESSEL_NODE_LEN];
+        n[VESSEL_KEY..VESSEL_KEY + 4].copy_from_slice(&id.to_le_bytes());
+        n[VESSEL_REC..VESSEL_REC + 4].copy_from_slice(&id.to_le_bytes());
+        for (i, r) in relics.iter().enumerate() {
+            n[VESSEL_REC + 4 + i * 4..VESSEL_REC + 8 + i * 4].copy_from_slice(&r.to_le_bytes());
+        }
+        n
+    }
+
+    fn hero_node(hero: u8, preset_idx: i8, vessel: u32, vessel_head: u64) -> Vec<u8> {
+        let mut n = vec![0u8; HERO_NODE_LEN];
+        n[HERO_KEY] = hero;
+        n[HERO_PRESET_IDX] = preset_idx as u8;
+        n[HERO_VESSEL..HERO_VESSEL + 4].copy_from_slice(&vessel.to_le_bytes());
+        n[HERO_VESSEL_HEAD..HERO_VESSEL_HEAD + 8].copy_from_slice(&vessel_head.to_le_bytes());
+        n
+    }
+
+    fn preset_entry(hero: u8, name: &str, vessel: u32, relics: [u32; 6]) -> [u8; PRESET_SIZE] {
+        let mut e = [0u8; PRESET_SIZE];
+        e[0] = 1;
+        e[1] = hero;
+        for (i, u) in name.encode_utf16().take(PRESET_NAME_UNITS).enumerate() {
+            e[4 + i * 2..6 + i * 2].copy_from_slice(&u.to_le_bytes());
+        }
+        e[0x2C..0x30].copy_from_slice(&vessel.to_le_bytes());
+        for (i, r) in relics.iter().enumerate() {
+            e[0x30 + i * 4..0x34 + i * 4].copy_from_slice(&r.to_le_bytes());
+        }
+        e
+    }
+
+    /// Everything a healthy game would have; returns (memory, slot, container).
+    fn world() -> (Mem, u64, u64) {
+        let mut m = Mem::new();
+        let slot = m.alloc(8);
+        let gdm = m.alloc(0x20);
+        let pgd = m.alloc(0x800);
+        let container = m.alloc(0x2000);
+        m.put_u64(slot, gdm);
+        m.put_u64(gdm + 8, pgd);
+        m.write(pgd + 0xC7, &[4]);
+        m.put_u64(pgd + 0x6F8, container);
+        m.put_u32(container + 0x1F78, 100);
+        let p0 = preset_entry(4, "Duchess run", 1000, [11, 12, 13, 0, 0, 0]);
+        let p7 = preset_entry(3, "\u{e9}t\u{e9}", 2000, [21, 22, 23, 24, 25, 26]);
+        m.write(container + 0x30, &p0);
+        m.write(container + 0x30 + 7 * 80, &p7);
+        let shared = m.tree(vec![vessel_node(9000, [0; 6]), vessel_node(9001, [1; 6])]);
+        let h3v = m.tree(vec![vessel_node(2000, [21, 22, 23, 24, 25, 26])]);
+        let h4v = m.tree(vec![
+            vessel_node(1000, [11, 12, 13, 0, 0, 0]),
+            vessel_node(1001, [0; 6]),
+            vessel_node(1002, [0; 6]),
+        ]);
+        let heroes = m.tree(vec![
+            hero_node(3, 7, 2000, h3v),
+            hero_node(4, 0, 1000, h4v),
+            hero_node(9, -1, 3000, shared),
+        ]);
+        m.put_u64(container + 8, shared);
+        m.put_u64(container + 0x20, heroes);
+        (m, slot, container)
+    }
+
+    #[test]
+    fn preset_entry_parsing() {
+        let e = preset_entry(4, "Duchess", 1000, [1, 2, 3, 4, 5, 6]);
+        let p = parse_preset(9, &e).unwrap();
+        assert_eq!(p.index, 9);
+        assert_eq!(p.hero_id, 4);
+        assert_eq!(p.name, "Duchess");
+        assert_eq!(p.vessel_id, 1000);
+        assert_eq!(p.relics, [1, 2, 3, 4, 5, 6]);
+        // Free slot, valid byte 0 and 2, short buffer.
+        let mut free = e;
+        free[0] = 0;
+        assert_eq!(parse_preset(0, &free), None);
+        free[0] = 2;
+        assert_eq!(parse_preset(0, &free), None);
+        assert_eq!(parse_preset(0, &e[..79]), None);
+        // A name that fills all 18 units has no terminator.
+        let full = preset_entry(1, &"x".repeat(18), 1, [0; 6]);
+        assert_eq!(parse_preset(0, &full).unwrap().name, "x".repeat(18));
+    }
+
+    #[test]
+    fn vessel_and_hero_node_parsing() {
+        let v = vessel_node(7, [1, 2, 3, 4, 5, 6]);
+        let (key, rec) = parse_vessel_node(&v).unwrap();
+        assert_eq!(key, 7);
+        assert_eq!(rec.relics, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(parse_vessel_node(&v[..VESSEL_NODE_LEN - 1]), None);
+        assert_eq!(parse_vessel_record(&v[VESSEL_REC..VESSEL_REC + 27]), None);
+
+        let h = parse_hero_node(&hero_node(2, 5, 77, 0x1234_0000)).unwrap();
+        assert_eq!(h.hero_type, 2);
+        assert_eq!(h.cur_preset_idx, Some(5));
+        assert_eq!(h.cur_vessel_id, 77);
+        assert_eq!(h.vessel_head, 0x1234_0000);
+        assert_eq!(
+            parse_hero_node(&hero_node(2, -1, 1, 0))
+                .unwrap()
+                .cur_preset_idx,
+            None
+        );
+        assert_eq!(parse_hero_node(&[0; 0x3F]), None);
+
+        let mut n = vec![0u8; 0x1A];
+        n[0..8].copy_from_slice(&5u64.to_le_bytes());
+        n[0x10..0x18].copy_from_slice(&6u64.to_le_bytes());
+        n[0x19] = 1;
+        assert_eq!(
+            parse_tree_links(&n),
+            Some(TreeLinks {
+                left: 5,
+                right: 6,
+                is_nil: true
+            })
+        );
+        assert_eq!(parse_tree_links(&n[..0x19]), None);
+    }
+
+    #[test]
+    fn walks_the_whole_chain() {
+        let (m, slot, _) = world();
+        let s = probe(&m, slot);
+        assert!(s.game_data_man_ok);
+        assert_eq!(s.hero_type, Some(4));
+        assert_eq!(s.preset_count, Some(100));
+        assert_eq!(s.presets.len(), 2);
+        assert_eq!(s.presets[0].index, 0);
+        assert_eq!(s.presets[0].name, "Duchess run");
+        assert_eq!(s.presets[1].index, 7);
+        assert_eq!(s.presets[1].name, "\u{e9}t\u{e9}");
+        assert_eq!(s.presets[1].relics, [21, 22, 23, 24, 25, 26]);
+        let heroes: Vec<_> = s.per_hero.iter().map(|h| h.hero_type).collect();
+        assert_eq!(heroes, [3, 4, 9]);
+        assert_eq!(s.per_hero[0].cur_preset_idx, Some(7));
+        assert_eq!(s.per_hero[1].cur_vessel_id, Some(1000));
+        assert_eq!(s.per_hero[2].cur_preset_idx, None);
+        let ids: Vec<_> = s.per_hero[1].vessels.iter().map(|v| v.vessel_id).collect();
+        assert_eq!(ids, [1000, 1001, 1002]);
+        assert_eq!(s.per_hero[1].vessels[0].relics, [11, 12, 13, 0, 0, 0]);
+        let shared: Vec<_> = s.universal_vessels.iter().map(|v| v.vessel_id).collect();
+        assert_eq!(shared, [9000, 9001]);
+        assert!(s.notes.is_empty(), "{:?}", s.notes);
+        assert!(is_complete(&s));
+    }
+
+    #[test]
+    fn null_game_data_man_is_a_note_not_a_read() {
+        let (mut m, slot, _) = world();
+        m.put_u64(slot, 0);
+        let s = probe(&m, slot);
+        assert!(!s.game_data_man_ok);
+        assert_eq!(s.hero_type, None);
+        assert!(
+            s.notes
+                .iter()
+                .any(|n| n.contains("GameDataMan") && n.contains("null"))
+        );
+        assert!(!is_complete(&s));
+    }
+
+    #[test]
+    fn unreadable_slot_and_bad_pointers_stop_the_chain() {
+        let (m, _, _) = world();
+        let s = probe(&m, 0x7000_0000);
+        assert!(!s.game_data_man_ok);
+        assert!(s.notes[0].contains("not readable"));
+
+        // Pointers that are misaligned, tiny or non canonical are not followed.
+        for bad in [0x1001u64, 0x20, 0xFFFF_8000_0000_0000, u64::MAX] {
+            let (mut m, slot, _) = world();
+            let gdm = {
+                let mut b = [0u8; 8];
+                assert!(m.read(slot, &mut b));
+                u64::from_le_bytes(b)
+            };
+            m.put_u64(gdm + 8, bad);
+            let s = probe(&m, slot);
+            assert!(!s.game_data_man_ok, "{bad:#x}");
+            assert!(
+                s.notes.iter().any(|n| n.contains("implausible")),
+                "{bad:#x}"
+            );
+        }
+        // A plausible pointer into unmapped memory is "not readable".
+        let (mut m, slot, _) = world();
+        let gdm = {
+            let mut b = [0u8; 8];
+            m.read(slot, &mut b);
+            u64::from_le_bytes(b)
+        };
+        m.put_u64(gdm + 8, 0x5000_0000);
+        let s = probe(&m, slot);
+        assert!(!s.game_data_man_ok);
+        assert!(
+            s.notes
+                .iter()
+                .any(|n| n.contains("0x500000c7") && n.contains("not readable"))
+        );
+    }
+
+    #[test]
+    fn missing_container_keeps_hero_and_flags_the_rest() {
+        let (mut m, slot, _) = world();
+        let pgd = {
+            let mut b = [0u8; 8];
+            m.read(slot, &mut b);
+            let gdm = u64::from_le_bytes(b);
+            m.read(gdm + 8, &mut b);
+            u64::from_le_bytes(b)
+        };
+        m.put_u64(pgd + 0x6F8, 0);
+        let s = probe(&m, slot);
+        assert!(s.game_data_man_ok);
+        assert_eq!(s.hero_type, Some(4));
+        assert_eq!(s.preset_count, None);
+        assert!(s.per_hero.is_empty());
+        assert!(
+            s.notes
+                .iter()
+                .any(|n| n.contains("preset container") && n.contains("null"))
+        );
+        assert!(!is_complete(&s));
+    }
+
+    #[test]
+    fn implausible_hero_byte_and_preset_count() {
+        let (mut m, slot, container) = world();
+        let pgd = {
+            let mut b = [0u8; 8];
+            m.read(slot, &mut b);
+            let gdm = u64::from_le_bytes(b);
+            m.read(gdm + 8, &mut b);
+            u64::from_le_bytes(b)
+        };
+        m.write(pgd + 0xC7, &[0]);
+        m.put_u32(container + 0x1F78, 101);
+        let s = probe(&m, slot);
+        assert_eq!(s.hero_type, None);
+        assert_eq!(s.preset_count, None);
+        assert!(s.presets.is_empty());
+        assert!(s.notes.iter().any(|n| n.contains("hero byte")));
+        assert!(s.notes.iter().any(|n| n.contains("preset count 101")));
+        m.put_u32(container + 0x1F78, u32::MAX);
+        assert!(probe(&m, slot).notes.iter().any(|n| n.contains("negative")));
+        m.put_u32(container + 0x1F78, 0);
+        let s = probe(&m, slot);
+        assert_eq!(s.preset_count, Some(0));
+        assert!(s.presets.is_empty());
+    }
+
+    #[test]
+    fn preset_array_in_short_memory_is_not_over_read() {
+        let (mut m, slot, container) = world();
+        // Part of the claimed array is unmapped; the count field is mapped.
+        let data = m.regions.remove(&container).unwrap();
+        m.regions.insert(container, data[..0x1000].to_vec());
+        m.regions
+            .insert(container + 0x1F78, data[0x1F78..].to_vec());
+        let s = probe(&m, slot);
+        assert_eq!(s.preset_count, Some(100));
+        assert!(s.presets.is_empty());
+        assert!(s.notes.iter().any(|n| n.contains("preset array")));
+    }
+
+    #[test]
+    fn tree_loop_is_detected_and_ends() {
+        let (mut m, slot, container) = world();
+        // Make the hero tree's root a node whose left child is itself.
+        let mut b = [0u8; 8];
+        m.read(container + 0x20, &mut b);
+        let head = u64::from_le_bytes(b);
+        m.read(head + HEAD_ROOT, &mut b);
+        let root = u64::from_le_bytes(b);
+        m.put_u64(root, root);
+        let s = probe(&m, slot);
+        assert!(
+            s.notes.iter().any(|n| n.contains("loop detected")),
+            "{:?}",
+            s.notes
+        );
+        // It still terminates and still reads the preset part.
+        assert_eq!(s.presets.len(), 2);
+    }
+
+    #[test]
+    fn cyclic_right_chain_terminates_with_cap() {
+        let (mut m, slot, container) = world();
+        let mut b = [0u8; 8];
+        m.read(container + CONT_UNIVERSAL, &mut b);
+        let head = u64::from_le_bytes(b);
+        m.read(head + HEAD_ROOT, &mut b);
+        let root = u64::from_le_bytes(b);
+        // right child points back to the root
+        m.put_u64(root + 0x10, root);
+        let s = probe(&m, slot);
+        assert!(s.notes.iter().any(|n| n.contains("loop detected")));
+    }
+
+    #[test]
+    fn broken_tree_pieces_are_noted_and_skipped() {
+        let (mut m, slot, container) = world();
+        // A hero node with an out of range key, one with a bad vessel head.
+        let bad_head = m.alloc(0x40); // isnil stays 0
+        let heroes = m.tree(vec![
+            hero_node(0, 0, 1, 0),
+            hero_node(2, 1, 5, bad_head),
+            hero_node(5, 1, 5, 0x10),
+        ]);
+        m.put_u64(container + 0x20, heroes);
+        let s = probe(&m, slot);
+        let types: Vec<_> = s.per_hero.iter().map(|h| h.hero_type).collect();
+        assert_eq!(types, [2, 5]);
+        assert!(s.per_hero.iter().all(|h| h.vessels.is_empty()));
+        assert!(s.notes.iter().any(|n| n.contains("key 0")));
+        assert!(s.notes.iter().any(|n| n.contains("not a tree head")));
+        assert!(s.notes.iter().any(|n| n.contains("implausible")));
+    }
+
+    #[test]
+    fn child_pointer_into_unmapped_memory_keeps_readable_part() {
+        let (mut m, slot, container) = world();
+        let mut b = [0u8; 8];
+        m.read(container + CONT_UNIVERSAL, &mut b);
+        let head = u64::from_le_bytes(b);
+        m.read(head + HEAD_ROOT, &mut b);
+        let root = u64::from_le_bytes(b);
+        m.put_u64(root + 0x10, 0x6000_0000);
+        let s = probe(&m, slot);
+        assert!(
+            s.notes
+                .iter()
+                .any(|n| n.contains("0x6000000") && n.contains("not readable"))
+        );
+        assert!(!s.universal_vessels.is_empty());
+    }
+
+    #[test]
+    fn empty_tree_is_valid() {
+        let (mut m, slot, container) = world();
+        let empty = m.tree(vec![]);
+        m.put_u64(container + CONT_UNIVERSAL, empty);
+        let s = probe(&m, slot);
+        assert!(s.universal_vessels.is_empty());
+        assert!(s.notes.is_empty(), "{:?}", s.notes);
+    }
+
+    #[test]
+    fn huge_tree_is_cut_off() {
+        let (mut m, slot, container) = world();
+        let nodes = (0..(MAX_VESSEL_NODES + 40) as u32)
+            .map(|i| vessel_node(i, [0; 6]))
+            .collect();
+        let big = m.tree(nodes);
+        m.put_u64(container + CONT_UNIVERSAL, big);
+        let s = probe(&m, slot);
+        assert!(s.notes.iter().any(|n| n.contains("cut off")));
+        assert_eq!(s.universal_vessels.len(), MAX_PROBE_VESSELS);
+    }
+
+    #[test]
+    fn pe_size_of_image_reads_the_header() {
+        let mut h = vec![0u8; 0x200];
+        h[..2].copy_from_slice(b"MZ");
+        h[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        h[0x80..0x84].copy_from_slice(b"PE\0\0");
+        h[0x80 + 24..0x80 + 26].copy_from_slice(&[0x0B, 0x02]);
+        h[0x80 + 24 + 56..0x80 + 24 + 60].copy_from_slice(&0x4000_0000u32.to_le_bytes());
+        assert_eq!(pe_size_of_image(&h), Some(0x4000_0000));
+        h[0x80] = b'X';
+        assert_eq!(pe_size_of_image(&h), None);
+        assert_eq!(pe_size_of_image(&h[..0x10]), None);
+    }
+
+    /// A tiny PE64 with one executable section holding the test pattern.
+    fn tiny_pe(size: usize, text_rva: u32, at: u32, disp_target: u32) -> Vec<u8> {
+        let mut f = vec![0u8; size];
+        f[..2].copy_from_slice(b"MZ");
+        f[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        f[0x80..0x84].copy_from_slice(b"PE\0\0");
+        f[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        f[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        f[0x94..0x96].copy_from_slice(&0xF0u16.to_le_bytes());
+        let opt = 0x80 + 24;
+        f[opt..opt + 2].copy_from_slice(&[0x0B, 0x02]);
+        f[opt + 56..opt + 60].copy_from_slice(&(size as u32).to_le_bytes());
+        f[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
+        let sec = opt + 0xF0;
+        f[sec..sec + 5].copy_from_slice(b".text");
+        f[sec + 8..sec + 12].copy_from_slice(&0x1000u32.to_le_bytes());
+        f[sec + 12..sec + 16].copy_from_slice(&text_rva.to_le_bytes());
+        f[sec + 16..sec + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+        f[sec + 20..sec + 24].copy_from_slice(&text_rva.to_le_bytes());
+        f[sec + 36..sec + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
+        let code: [u8; 12] = [0x48, 0x8B, 0x0D, 0, 0, 0, 0, 0xF3, 0x48, 0x0F, 0x2C, 0xC0];
+        let a = at as usize;
+        f[a..a + 12].copy_from_slice(&code);
+        let disp = disp_target as i64 - (at as i64 + 7);
+        f[a + 3..a + 7].copy_from_slice(&(disp as i32).to_le_bytes());
+        f
+    }
+
+    const TEST_SIG: Signature = Signature {
+        name: "GameDataMan",
+        pattern: "48 8B 0D ?? ?? ?? ?? F3 48 0F 2C C0",
+        resolve: crate::signatures::Resolve::RipRelative {
+            disp_offset: 3,
+            instr_len: 7,
+        },
+        expected_rva: None,
+        expected_target: Some(0x2800),
+    };
+
+    #[test]
+    fn resolve_global_requires_the_pinned_target() {
+        let pe = tiny_pe(0x3000, 0x1000, 0x1100, 0x2800);
+        let image = Image::from_memory(&pe, 0x1_4000_0000).unwrap();
+        assert_eq!(resolve_global(&image, &TEST_SIG), Ok(0x2800));
+        // Same code resolving elsewhere: refused.
+        let moved = tiny_pe(0x3000, 0x1000, 0x1100, 0x2808);
+        let image = Image::from_memory(&moved, 0x1_4000_0000).unwrap();
+        assert!(
+            resolve_global(&image, &TEST_SIG)
+                .unwrap_err()
+                .contains("pinned")
+        );
+        // No pinned target: refused.
+        let unpinned = Signature {
+            expected_target: None,
+            ..TEST_SIG
+        };
+        assert!(resolve_global(&image, &unpinned).is_err());
+        // No match at all.
+        let blank = tiny_pe(0x3000, 0x1000, 0x1100, 0x2800);
+        let mut blank = blank;
+        blank[0x1100] = 0;
+        let image = Image::from_memory(&blank, 0x1_4000_0000).unwrap();
+        assert!(
+            resolve_global(&image, &TEST_SIG)
+                .unwrap_err()
+                .contains("signature")
+        );
+    }
+
+    #[test]
+    fn load_image_copies_by_rva_and_tolerates_unreadable_pages() {
+        let base = 0x1_4000_0000u64;
+        let pe = tiny_pe(0x3000, 0x1000, 0x1100, 0x2800);
+        let mut m = Mem::new();
+        // Map the module page by page, leaving the last page unmapped.
+        for page in 0..2u64 {
+            let lo = (page * 0x1000) as usize;
+            m.regions
+                .insert(base + page * 0x1000, pe[lo..lo + 0x1000].to_vec());
+        }
+        // The headers page alone is shorter than a chunk read, so the chunk
+        // read fails and pages are copied one by one.
+        let img = load_image(&m, base).unwrap();
+        assert_eq!(img.len(), 0x3000);
+        assert_eq!(&img[..0x2000], &pe[..0x2000]);
+        assert!(img[0x2000..].iter().all(|&b| b == 0));
+        assert!(load_image(&m, 0x2_0000_0000).is_err());
+    }
+
+    // ---- scheduler and driver ----
+
+    fn snap(ok: bool) -> ProbeSnapshot {
+        if ok {
+            ProbeSnapshot {
+                game_data_man_ok: true,
+                hero_type: Some(1),
+                per_hero: vec![ProbeHero {
+                    hero_type: 1,
+                    cur_vessel_id: Some(1),
+                    cur_preset_idx: None,
+                    vessels: vec![],
+                }],
+                preset_count: Some(100),
+                ..ProbeSnapshot::default()
+            }
+        } else {
+            ProbeSnapshot {
+                notes: vec!["GameDataMan: pointer at 0x1 is null".into()],
+                ..ProbeSnapshot::default()
+            }
+        }
+    }
+
+    #[test]
+    fn scheduler_probes_once_after_connect_and_rate_limits_requests() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut s = Scheduler::new();
+        assert!(!s.tick(at(0), false, true), "not connected: no probe");
+        assert!(s.tick(at(10), true, false), "auto probe on connect");
+        let o = s.finished(at(10), &snap(true));
+        assert!(o.send && o.log);
+        assert!(
+            !s.tick(at(500), true, false),
+            "complete: no more auto probes"
+        );
+        // A request inside the 1 s window waits for it, then runs once.
+        assert!(!s.tick(at(600), true, true));
+        assert!(!s.tick(at(900), true, false));
+        assert!(s.tick(at(1010), true, false));
+        let o = s.finished(at(1010), &snap(true));
+        assert!(o.send, "requests are always answered");
+        assert!(!o.log, "unchanged state is not logged again");
+        assert!(!s.tick(at(1100), true, false));
+        // Reconnect: probes again.
+        assert!(!s.tick(at(2000), false, false));
+        assert!(s.tick(at(3000), true, false));
+    }
+
+    #[test]
+    fn scheduler_retries_with_backoff_and_reports_changes_only() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut s = Scheduler::new();
+        let mut runs = Vec::new();
+        let mut sends = 0;
+        let mut logs = 0;
+        for sec in 0..40 {
+            if s.tick(at(sec), true, false) {
+                runs.push(sec);
+                let incomplete = sec < 25;
+                let o = s.finished(at(sec), &snap(!incomplete));
+                sends += o.send as u32;
+                logs += o.log as u32;
+            }
+        }
+        // 1, 2, 4, 8, then capped at 15 s, stops after the first complete one.
+        assert_eq!(runs, [0, 1, 3, 7, 15, 30]);
+        assert_eq!(sends, 2, "one incomplete state, one complete state");
+        assert_eq!(logs, 2);
+    }
+
+    struct FakeTransport {
+        connected: Cell<bool>,
+        request: Cell<bool>,
+        sent: RefCell<Vec<ProbeSnapshot>>,
+    }
+
+    impl Transport for &FakeTransport {
+        fn connected(&self) -> bool {
+            self.connected.get()
+        }
+        fn take_request(&self) -> bool {
+            self.request.replace(false)
+        }
+        fn send(&self, snapshot: ProbeSnapshot) {
+            self.sent.borrow_mut().push(snapshot);
+        }
+    }
+
+    #[test]
+    fn driver_sends_after_connect_and_on_request() {
+        let (m, slot, _) = world();
+        let t = FakeTransport {
+            connected: Cell::new(true),
+            request: Cell::new(false),
+            sent: RefCell::new(Vec::new()),
+        };
+        let mut d = Driver::with_slot(m, &t, slot, |_| {});
+        let t0 = Instant::now();
+        d.tick(t0);
+        assert_eq!(t.sent.borrow().len(), 1);
+        assert!(is_complete(&t.sent.borrow()[0]));
+        d.tick(t0 + Duration::from_secs(5));
+        assert_eq!(t.sent.borrow().len(), 1, "nothing new");
+        t.request.set(true);
+        d.tick(t0 + Duration::from_secs(6));
+        assert_eq!(t.sent.borrow().len(), 2);
+    }
+
+    #[test]
+    fn driver_reports_unresolved_game_data_man() {
+        let m = Mem::new();
+        let t = FakeTransport {
+            connected: Cell::new(true),
+            request: Cell::new(false),
+            sent: RefCell::new(Vec::new()),
+        };
+        let mut d = Driver::new(m, &t, 0x1_4000_0000, |_| {});
+        d.tick(Instant::now());
+        let sent = t.sent.borrow();
+        assert_eq!(sent.len(), 1);
+        assert!(!sent[0].game_data_man_ok);
+        assert!(sent[0].notes[0].contains("not resolved"));
+    }
+
+    /// Reader over the real game exe laid out as the loader maps it.
+    struct MappedExe {
+        base: u64,
+        image: Vec<u8>,
+    }
+
+    impl MemoryReader for MappedExe {
+        fn read(&self, addr: u64, buf: &mut [u8]) -> bool {
+            let Some(off) = addr.checked_sub(self.base) else {
+                return false;
+            };
+            match self.image.get(off as usize..off as usize + buf.len()) {
+                Some(src) => {
+                    buf.copy_from_slice(src);
+                    true
+                }
+                None => false,
+            }
+        }
+    }
+
+    /// Needs the real game: `NR_GAME_DIR=... cargo test -p nr-mod -- --ignored real_exe`.
+    #[test]
+    #[ignore = "needs NR_GAME_DIR with the game executable"]
+    fn real_exe_resolves_game_data_man_in_memory_layout() {
+        let dir = std::env::var("NR_GAME_DIR").expect("NR_GAME_DIR");
+        let file = std::fs::read(std::path::Path::new(&dir).join("nightreign.exe")).unwrap();
+        let disk = Image::from_file(&file).unwrap();
+        let mut image = vec![0u8; disk.size_of_image() as usize];
+        image[..0x1000].copy_from_slice(&file[..0x1000]);
+        for (i, s) in disk.sections().iter().enumerate() {
+            let bytes = disk.section_bytes(i);
+            image[s.rva as usize..s.rva as usize + bytes.len()].copy_from_slice(bytes);
+        }
+        let base = 0x7ff6_1234_0000u64;
+        let reader = MappedExe { base, image };
+        assert_eq!(resolve_game_data_man(&reader, base), Ok(base + 0x3c0_78d0));
+    }
+
+    #[test]
+    fn fit_for_wire_trims_only_when_needed() {
+        let s = snap(true);
+        assert_eq!(fit_for_wire(s.clone()), s);
+        let mut big = snap(true);
+        big.per_hero = (1..=32)
+            .map(|h| ProbeHero {
+                hero_type: h,
+                cur_vessel_id: Some(u32::MAX),
+                cur_preset_idx: Some(99),
+                vessels: (0..MAX_PROBE_VESSELS as u32)
+                    .map(|v| ProbeVessel {
+                        vessel_id: u32::MAX - v,
+                        relics: [u32::MAX; 6],
+                    })
+                    .collect(),
+            })
+            .collect();
+        assert!(
+            nr_proto::encode(&ModMessage::Probe {
+                snapshot: big.clone()
+            })
+            .is_err()
+        );
+        let fitted = fit_for_wire(big);
+        assert!(
+            nr_proto::encode(&ModMessage::Probe {
+                snapshot: fitted.clone()
+            })
+            .is_ok()
+        );
+        assert!(fitted.notes.iter().any(|n| n.contains("trimmed")));
+        assert_eq!(fitted.per_hero.len(), 32, "heroes are kept");
+    }
+}

@@ -200,6 +200,11 @@ fn api(state: &mut AppState, req: &HttpRequest) -> Result<Value, ApiError> {
             let body = parse_body(req)?;
             state.apply(&body)
         }
+        ("POST", "/api/mod/apply") => {
+            let body = parse_body(req)?;
+            state.mod_apply(&body)
+        }
+        ("GET", "/api/mod/probe") => state.mod_probe(&req.query),
         ("GET", "/api/weights/contributions") => {
             let profile = profile_param(&req.query)?;
             let hero = query_param(&req.query, "hero")
@@ -221,6 +226,8 @@ fn api(state: &mut AppState, req: &HttpRequest) -> Result<Value, ApiError> {
             | "/api/heroes"
             | "/api/builds"
             | "/api/apply"
+            | "/api/mod/apply"
+            | "/api/mod/probe"
             | "/api/weights/contributions"
             | "/api/weights/override",
         ) => Err(ApiError::new(
@@ -557,5 +564,35 @@ mod tests {
         assert_eq!(percent_decode("100%"), "100%");
         assert_eq!(percent_decode("%zz"), "%zz");
         assert_eq!(query_param("a=1&b=%32", "b").as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn mod_state_and_apply_routes() {
+        let mut st = state();
+        st.modlink.eac = Box::new(|| crate::eac::EacState::NotRunning);
+        let r = route(&mut st, &get("/api/state", ""), 7878);
+        assert_eq!(r.status, 200);
+        let m = &json(&r)["mod"];
+        assert_eq!(
+            (m["status"].as_str(), m["connected"].as_bool()),
+            (Some("unavailable"), Some(false))
+        );
+        assert_eq!(m["eac"]["status"], "not_running");
+        assert_eq!(route(&mut st, &get("/api/mod/apply", ""), 7878).status, 405);
+        let r = route(&mut st, &post("/api/mod/apply", "{}"), 7878);
+        assert_eq!(
+            (r.status, json(&r)["error"]["code"].clone()),
+            (400, "bad_request".into())
+        );
+        let body = r#"{"profile":0,"hero":"wylder","vessel_id":1,"relics":[0,0,0,0,0,0]}"#;
+        let r = route(&mut st, &post("/api/mod/apply", body), 7878);
+        assert_eq!(
+            (r.status, json(&r)["error"]["code"].clone()),
+            (409, "not_loaded".into())
+        );
+        // Cross-site posting is refused like on every other route.
+        let mut foreign = post("/api/mod/apply", body);
+        foreign.host = Some("evil.example".into());
+        assert_eq!(route(&mut st, &foreign, 7878).status, 403);
     }
 }

@@ -8,6 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use crate::mod_api::ModIntegration;
 use nr_core::gamedata::regulation::Regulation;
 use nr_core::gamedata::speffect::EffectValues;
 use nr_core::gamedata::texts::Texts;
@@ -43,7 +44,7 @@ impl ApiError {
         }
     }
 
-    fn bad(message: impl Into<String>) -> Self {
+    pub(crate) fn bad(message: impl Into<String>) -> Self {
         Self::new(400, "bad_request", message)
     }
 
@@ -162,10 +163,12 @@ pub struct AppState {
     pub probe: Box<dyn GameProbe + Send>,
     /// The save loaded by the last successful `/api/load`.
     pub loaded: Option<LoadedSave>,
+    /// The link to the in-game mod and what the UI needs to show about it.
+    pub modlink: ModIntegration,
 }
 
 /// Ownership of every vessel of the regulation in `profile`.
-fn vessel_states(profile: &Profile, data: &GameData) -> HashMap<u32, Ownership> {
+pub(crate) fn vessel_states(profile: &Profile, data: &GameData) -> HashMap<u32, Ownership> {
     let unlocks: Vec<VesselUnlock> = data
         .regulation
         .vessels()
@@ -379,7 +382,37 @@ fn string_field<'a>(body: &'a Value, key: &str) -> Result<&'a str, ApiError> {
         .ok_or_else(|| ApiError::bad(format!("missing string field `{key}`")))
 }
 
-fn uint_field(body: &Value, key: &str) -> Result<u64, ApiError> {
+/// The `hero` field of a request body: a hero key or a `hero_type` from 1 to 10.
+pub(crate) fn hero_field(body: &Value) -> Result<Hero, ApiError> {
+    match body.get("hero") {
+        Some(Value::String(s)) => parse_hero(s),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .and_then(|n| u8::try_from(n).ok())
+            .and_then(Hero::from_hero_type),
+        _ => None,
+    }
+    .ok_or_else(|| ApiError::bad("`hero` must be a hero key or a hero_type from 1 to 10"))
+}
+
+/// The `relics` field of a request body: six handles, `0` for an empty slot.
+pub(crate) fn relics_field(body: &Value) -> Result<[u32; RELIC_SLOTS], ApiError> {
+    let relics = body
+        .get("relics")
+        .and_then(Value::as_array)
+        .filter(|a| a.len() == RELIC_SLOTS)
+        .ok_or_else(|| ApiError::bad(format!("`relics` must list {RELIC_SLOTS} handles")))?;
+    let mut handles = [0u32; RELIC_SLOTS];
+    for (slot, v) in handles.iter_mut().zip(relics) {
+        *slot = v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| ApiError::bad("relic handles must be unsigned 32-bit numbers"))?;
+    }
+    Ok(handles)
+}
+
+pub(crate) fn uint_field(body: &Value, key: &str) -> Result<u64, ApiError> {
     body.get(key)
         .and_then(Value::as_u64)
         .ok_or_else(|| ApiError::bad(format!("missing non-negative integer field `{key}`")))
@@ -402,10 +435,11 @@ impl AppState {
             weights_info,
             probe,
             loaded: None,
+            modlink: ModIntegration::default(),
         }
     }
 
-    fn data(&self) -> Result<&GameData, ApiError> {
+    pub(crate) fn data(&self) -> Result<&GameData, ApiError> {
         self.data.as_ref().map_err(|why| {
             ApiError::new(
                 409,
@@ -447,6 +481,7 @@ impl AppState {
                 "warnings": self.weights_info.warnings,
             },
             "loaded": self.loaded.as_ref().map(loaded_json),
+            "mod": self.mod_json(),
         })
     }
 
@@ -578,33 +613,14 @@ impl AppState {
     pub fn apply(&mut self, body: &Value) -> Result<Value, ApiError> {
         let path = string_field(body, "path")?;
         let profile = uint_field(body, "profile")? as usize;
-        let hero = match body.get("hero") {
-            Some(Value::String(s)) => parse_hero(s),
-            Some(Value::Number(n)) => n
-                .as_u64()
-                .and_then(|n| u8::try_from(n).ok())
-                .and_then(Hero::from_hero_type),
-            _ => None,
-        }
-        .ok_or_else(|| ApiError::bad("`hero` must be a hero key or a hero_type from 1 to 10"))?;
+        let hero = hero_field(body)?;
         let vessel_id = u32::try_from(uint_field(body, "vessel_id")?)
             .map_err(|_| ApiError::bad("`vessel_id` out of range"))?;
         let name = string_field(body, "name")?.trim().to_owned();
         if name.is_empty() {
             return Err(ApiError::bad("`name` must not be empty"));
         }
-        let relics = body
-            .get("relics")
-            .and_then(Value::as_array)
-            .filter(|a| a.len() == RELIC_SLOTS)
-            .ok_or_else(|| ApiError::bad(format!("`relics` must list {RELIC_SLOTS} handles")))?;
-        let mut handles = [0u32; RELIC_SLOTS];
-        for (slot, v) in handles.iter_mut().zip(relics) {
-            *slot = v
-                .as_u64()
-                .and_then(|n| u32::try_from(n).ok())
-                .ok_or_else(|| ApiError::bad("relic handles must be unsigned 32-bit numbers"))?;
-        }
+        let handles = relics_field(body)?;
 
         let loaded = self.loaded.as_ref().ok_or_else(not_loaded)?;
         if Path::new(path) != loaded.path {
@@ -638,7 +654,7 @@ impl AppState {
     }
 }
 
-fn not_loaded() -> ApiError {
+pub(crate) fn not_loaded() -> ApiError {
     ApiError::new(409, "not_loaded", "no save is loaded; load one first")
 }
 
@@ -650,7 +666,7 @@ fn no_such_profile(index: usize) -> ApiError {
     )
 }
 
-fn find_profile(loaded: &LoadedSave, index: usize) -> Result<&LoadedProfile, ApiError> {
+pub(crate) fn find_profile(loaded: &LoadedSave, index: usize) -> Result<&LoadedProfile, ApiError> {
     loaded
         .profiles
         .iter()

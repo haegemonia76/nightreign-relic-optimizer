@@ -55,6 +55,83 @@ pub enum ProtoError {
     NonLoopback(String),
 }
 
+/// Most presets a [`ProbeSnapshot`] carries (the game has 100 slots).
+pub const MAX_PROBE_PRESETS: usize = 100;
+
+/// Most vessels a [`ProbeSnapshot`] carries per hero (and for the shared list).
+pub const MAX_PROBE_VESSELS: usize = 24;
+
+/// A vessel loadout read from game memory: id plus six relic handles
+/// (three normal slots, then three deep slots; `0` is an empty slot).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeVessel {
+    /// Vessel id.
+    pub vessel_id: u32,
+    /// Relic handles.
+    pub relics: [u32; 6],
+}
+
+/// A preset slot read from game memory (only valid slots are listed).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbePreset {
+    /// Slot index, 0-99.
+    pub index: u32,
+    /// Hero type the preset belongs to.
+    pub hero_id: u8,
+    /// Preset name.
+    pub name: String,
+    /// Vessel id.
+    pub vessel_id: u32,
+    /// Relic handles.
+    pub relics: [u32; 6],
+}
+
+/// One hero record of the in-memory hero tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeHero {
+    /// Hero type (1-10).
+    pub hero_type: u8,
+    /// Current vessel id, `None` when unreadable.
+    #[serde(default)]
+    pub cur_vessel_id: Option<u32>,
+    /// Index of the current preset, `None` when unset or unreadable.
+    #[serde(default)]
+    pub cur_preset_idx: Option<u8>,
+    /// The hero's own vessels (at most [`MAX_PROBE_VESSELS`]).
+    #[serde(default)]
+    pub vessels: Vec<ProbeVessel>,
+}
+
+/// Result of one read-only probe of the game's relic/preset memory (ADR 0007,
+/// slice 5). Every value is optional/empty when it could not be read safely;
+/// `notes` says why.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeSnapshot {
+    /// `GameDataMan` was resolved and its player data pointer was readable.
+    #[serde(default)]
+    pub game_data_man_ok: bool,
+    /// Current hero (`PlayerGameData+0xC7`), `None` when unreadable or
+    /// implausible.
+    #[serde(default)]
+    pub hero_type: Option<u8>,
+    /// Hero records, in tree order.
+    #[serde(default)]
+    pub per_hero: Vec<ProbeHero>,
+    /// Vessels shared by all heroes (at most [`MAX_PROBE_VESSELS`]).
+    #[serde(default)]
+    pub universal_vessels: Vec<ProbeVessel>,
+    /// Number of preset slots the container reports, `None` when unreadable.
+    #[serde(default)]
+    pub preset_count: Option<u32>,
+    /// The valid presets (at most [`MAX_PROBE_PRESETS`]).
+    #[serde(default)]
+    pub presets: Vec<ProbePreset>,
+    /// Validation failures and other remarks (for example "pointer at X is
+    /// not readable").
+    #[serde(default)]
+    pub notes: Vec<String>,
+}
+
 /// Messages sent by the mod to the app.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -97,6 +174,12 @@ pub enum ModMessage {
         #[serde(default)]
         error: Option<String>,
     },
+    /// Result of a read-only memory probe (answer to
+    /// [`AppMessage::ProbeRequest`], also sent once after connecting).
+    Probe {
+        /// What was read.
+        snapshot: ProbeSnapshot,
+    },
 }
 
 /// Messages sent by the app to the mod.
@@ -125,6 +208,8 @@ pub enum AppMessage {
         /// Validate and log only, do not write.
         dry_run: bool,
     },
+    /// Ask the mod for a fresh [`ModMessage::Probe`] (rate limited by the mod).
+    ProbeRequest,
     /// The app refuses the peer or a message (protocol mismatch, bad token,
     /// unknown message type).
     Refuse {
@@ -133,8 +218,8 @@ pub enum AppMessage {
     },
 }
 
-const MOD_TYPES: &[&str] = &["hello", "ping", "hero", "screen", "apply_result"];
-const APP_TYPES: &[&str] = &["welcome", "pong", "apply", "refuse"];
+const MOD_TYPES: &[&str] = &["hello", "ping", "hero", "screen", "apply_result", "probe"];
+const APP_TYPES: &[&str] = &["welcome", "pong", "apply", "refuse", "probe_request"];
 
 fn decode<T: DeserializeOwned>(line: &[u8], known: &[&str]) -> Result<T, ProtoError> {
     if line.len() > MAX_LINE_BYTES {
@@ -322,6 +407,102 @@ pub fn token_eq(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_snapshot() -> ProbeSnapshot {
+        ProbeSnapshot {
+            game_data_man_ok: true,
+            hero_type: Some(3),
+            per_hero: vec![ProbeHero {
+                hero_type: 3,
+                cur_vessel_id: Some(1000),
+                cur_preset_idx: Some(2),
+                vessels: vec![ProbeVessel {
+                    vessel_id: 1000,
+                    relics: [1, 2, 3, 0, 0, 0],
+                }],
+            }],
+            universal_vessels: vec![ProbeVessel {
+                vessel_id: 9000,
+                relics: [0; 6],
+            }],
+            preset_count: Some(100),
+            presets: vec![ProbePreset {
+                index: 5,
+                hero_id: 3,
+                name: "Ironeye \u{e9}".into(),
+                vessel_id: 1000,
+                relics: [1, 2, 3, 0, 0, 0],
+            }],
+            notes: vec!["pointer at 0x10 not readable".into()],
+        }
+    }
+
+    #[test]
+    fn probe_messages_round_trip() {
+        let msg = ModMessage::Probe {
+            snapshot: sample_snapshot(),
+        };
+        let line = encode(&msg).unwrap();
+        assert_eq!(decode_mod(&line).unwrap(), msg);
+        let line = encode(&AppMessage::ProbeRequest).unwrap();
+        assert_eq!(line, b"{\"type\":\"probe_request\"}\n");
+        assert_eq!(decode_app(&line).unwrap(), AppMessage::ProbeRequest);
+        // Probe is mod -> app only, ProbeRequest app -> mod only.
+        assert!(matches!(
+            decode_app(br#"{"type":"probe","snapshot":{}}"#),
+            Err(ProtoError::UnknownType(_))
+        ));
+        assert!(matches!(
+            decode_mod(br#"{"type":"probe_request"}"#),
+            Err(ProtoError::UnknownType(_))
+        ));
+    }
+
+    #[test]
+    fn probe_snapshot_tolerates_missing_optional_fields() {
+        let m = decode_mod(br#"{"type":"probe","snapshot":{"game_data_man_ok":false}}"#).unwrap();
+        let ModMessage::Probe { snapshot } = m else {
+            panic!("not a probe")
+        };
+        assert_eq!(
+            snapshot,
+            ProbeSnapshot {
+                game_data_man_ok: false,
+                ..ProbeSnapshot::default()
+            }
+        );
+    }
+
+    #[test]
+    fn full_size_probe_fits_in_a_line() {
+        let mut s = sample_snapshot();
+        s.presets = (0..MAX_PROBE_PRESETS as u32)
+            .map(|index| ProbePreset {
+                index,
+                hero_id: 10,
+                name: "\u{4e2d}".repeat(18),
+                vessel_id: u32::MAX,
+                relics: [u32::MAX; 6],
+            })
+            .collect();
+        s.per_hero = (1..=10)
+            .map(|h| ProbeHero {
+                hero_type: h,
+                cur_vessel_id: Some(u32::MAX),
+                cur_preset_idx: Some(99),
+                vessels: (0..MAX_PROBE_VESSELS as u32)
+                    .map(|v| ProbeVessel {
+                        vessel_id: v,
+                        relics: [u32::MAX; 6],
+                    })
+                    .collect(),
+            })
+            .collect();
+        assert!(
+            encode(&ModMessage::Probe { snapshot: s }).is_ok(),
+            "worst case probe must fit one line"
+        );
+    }
 
     fn hello() -> ModMessage {
         ModMessage::Hello {

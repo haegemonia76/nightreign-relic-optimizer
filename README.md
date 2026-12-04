@@ -15,6 +15,24 @@ See `CONTEXT.md` and `docs/adr/`.
 
 A Rust DLL loaded by me3 as a native; for now it only logs that it loaded. Build and profile setup: `docs/mod-build.md`.
 
+### Connecting the app and the mod
+
+The app opens a loopback-only link (`127.0.0.1`) for the mod at startup and writes `nr-link.json` (port and a per-run token) into a folder. The mod reads that file from **its own folder** (the folder of `nr_mod.dll`), so point the app there:
+
+```sh
+nr-app --link-dir <folder of nr_mod.dll>
+```
+
+Without `--link-dir` the file goes to `nr-optimizer/mod/` in your config directory (`~/.config` on Linux, `%APPDATA%` on Windows); copy it next to the DLL after every start of the app. The path is printed at startup. `--link-port N` fixes the port. The file changes on every start, so start the app first, then the game. The header shows `Mod: waiting for the game`, then `Mod: connected` with the mod and game versions.
+
+With the mod connected:
+
+- **Hero:** the picker takes the hero the game shows once, when the mod first connects, and labels it "(from game)". After that the selection is yours; **Use game hero** reads it again on demand.
+- **Apply in game** (next to **Add preset to save** on every build) sends the build to the mod. It is enabled only while the mod is connected, the relic list is open in the game for the same hero, and no Easy Anti-Cheat process is detected. **Dry run** makes the mod check the build and change nothing. The result states that the game path was used and that no save file was modified; `.sl2` is never modified by the app.
+- The in-game apply itself ships with a later mod release. Until then the mod answers with an error or not at all; the UI reports exactly that (a timeout reads "the mod did not answer") and never shows success.
+
+`POST /api/mod/apply` takes `{profile, hero, vessel_id, relics: [6], dry_run}` for the loaded profile, and `GET /api/state` has a `mod` object with the connection, versions, latest hero and screen, and the Easy Anti-Cheat scan.
+
 ## Tuning the weights
 
 Builds are ranked by weights: a number per effect (or per category of effects), per hero and objective. The shipped base values are a first guess. Change them in the app (the "Tune weights" panel under the builds, which edits the file below) or by hand.

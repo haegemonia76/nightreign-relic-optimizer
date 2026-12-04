@@ -8,6 +8,7 @@
 pub mod guard;
 pub mod link;
 pub mod log;
+pub mod probe;
 pub mod signatures;
 
 /// Mod initialisation, run on the init thread (never under the loader lock).
@@ -18,7 +19,9 @@ pub mod signatures;
 /// 1. log the start line (this slice);
 /// 2. EAC guard (`guard`): prove the me3 host is present and EAC is absent;
 /// 3. signature layer (`signatures`): locate game structures, check the build;
-/// 4. local link (`link`): connect to the app on `127.0.0.1`.
+/// 4. local link (`link`): connect to the app on `127.0.0.1`;
+/// 5. read-only probe (`probe`): starts after the link, reads only once the
+///    app is connected.
 ///
 /// The log path must have been set with [`log::set_dll_path`] beforehand,
 /// otherwise nothing is written.
@@ -134,7 +137,43 @@ mod entry {
             *slot = Some(link::Link::start(cfg));
         }
         log::info("link: started");
+        // 4. Read-only memory probe; it only starts once the link exists and
+        //    waits for a connected app before touching game memory.
+        crate::probe::spawn(LinkTransport);
         true
+    }
+
+    /// Connects the probe to the process-wide link.
+    struct LinkTransport;
+
+    impl crate::probe::Transport for LinkTransport {
+        fn connected(&self) -> bool {
+            LINK.lock()
+                .ok()
+                .is_some_and(|g| g.as_ref().is_some_and(|l| l.is_connected()))
+        }
+
+        fn take_request(&self) -> bool {
+            let Ok(guard) = LINK.lock() else {
+                return false;
+            };
+            let Some(link) = guard.as_ref() else {
+                return false;
+            };
+            // Other app messages (`Apply`, `Refuse`) have no consumer yet and
+            // are dropped here; later slices take over this poll.
+            link.poll()
+                .iter()
+                .any(|m| matches!(m, crate::link::AppMessage::ProbeRequest))
+        }
+
+        fn send(&self, snapshot: nr_proto::ProbeSnapshot) {
+            if let Ok(guard) = LINK.lock()
+                && let Some(link) = guard.as_ref()
+            {
+                link.send(crate::link::ModMessage::Probe { snapshot });
+            }
+        }
     }
 
     /// Init thread body: runs outside the loader lock.

@@ -11,7 +11,9 @@ use nr_core::save::apply::{GameProbe, SystemProbe};
 use nr_core::weights::{BASE_TOML, WeightProfile};
 
 use crate::api::{AppState, GameData, WeightsInfo};
+use crate::modlink::{ModLink, ModLinkConfig};
 use crate::server::LocalServer;
+use nr_proto::LINK_FILE_NAME;
 
 /// Port used when `--port` is not given.
 pub const DEFAULT_PORT: u16 = 7878;
@@ -20,13 +22,17 @@ pub const DEFAULT_PORT: u16 = 7878;
 pub const USAGE: &str = "\
 nr-app: local Nightreign relic optimizer (serves a web UI on 127.0.0.1 only)
 
-Usage: nr-app [--port N] [--game-dir DIR] [--save FILE] [--weights FILE] [--no-open]
+Usage: nr-app [--port N] [--game-dir DIR] [--save FILE] [--weights FILE]
+              [--link-dir DIR] [--link-port N] [--no-open]
 
   --port N        port to listen on, 127.0.0.1 only (default 7878)
   --game-dir DIR  the `Game` folder of the install (default: auto-detect)
   --save FILE     a NR0000.sl2 / NR0000.co2 file to offer first
   --weights FILE  the weight override file to read and edit
                   (default: nr-optimizer/weights.toml in the config directory)
+  --link-dir DIR  where to write nr-link.json for the in-game mod: the folder
+                  of nr_mod.dll (default: nr-optimizer/mod/ in the config directory)
+  --link-port N   loopback port for the mod link (default: a free one)
   --no-open       do not open the browser
   -h, --help      show this text
 ";
@@ -42,6 +48,10 @@ pub struct Args {
     pub save: Option<PathBuf>,
     /// `--weights`.
     pub weights: Option<PathBuf>,
+    /// `--link-dir`.
+    pub link_dir: Option<PathBuf>,
+    /// `--link-port` (0 picks a free port).
+    pub link_port: u16,
     /// `--no-open`.
     pub no_open: bool,
     /// `--help` was requested.
@@ -57,6 +67,8 @@ impl Args {
             game_dir: None,
             save: None,
             weights: None,
+            link_dir: None,
+            link_port: 0,
             no_open: false,
             help: false,
         };
@@ -80,6 +92,11 @@ impl Args {
                 "--game-dir" => out.game_dir = Some(value("--game-dir")?.into()),
                 "--save" => out.save = Some(value("--save")?.into()),
                 "--weights" => out.weights = Some(value("--weights")?.into()),
+                "--link-dir" => out.link_dir = Some(value("--link-dir")?.into()),
+                "--link-port" => {
+                    let v = value("--link-port")?;
+                    out.link_port = v.parse().map_err(|_| format!("invalid port `{v}`"))?;
+                }
                 "--no-open" => out.no_open = true,
                 "-h" | "--help" => out.help = true,
                 other => return Err(format!("unknown argument `{other}`\n\n{USAGE}")),
@@ -89,8 +106,8 @@ impl Args {
     }
 }
 
-/// `<config dir>/nr-optimizer/weights.toml`, when a config dir can be found.
-pub fn user_weights_path(env: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
+/// `<config dir>/nr-optimizer`, when a config dir can be found.
+fn user_config_dir(env: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
     let base = if cfg!(windows) {
         env("APPDATA")
     } else {
@@ -98,7 +115,57 @@ pub fn user_weights_path(env: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBu
             .filter(|p| p.is_absolute())
             .or_else(|| env("HOME").map(|h| h.join(".config")))
     }?;
-    Some(base.join("nr-optimizer").join("weights.toml"))
+    Some(base.join("nr-optimizer"))
+}
+
+/// `<config dir>/nr-optimizer/weights.toml`, when a config dir can be found.
+pub fn user_weights_path(env: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
+    Some(user_config_dir(env)?.join("weights.toml"))
+}
+
+/// Where the link file goes: `--link-dir`, else `<config dir>/nr-optimizer/mod/`.
+pub fn link_dir(args: &Args, env: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
+    args.link_dir
+        .clone()
+        .or_else(|| Some(user_config_dir(env)?.join("mod")))
+}
+
+/// Starts the mod link listener and hands it to `state`. A failure is not
+/// fatal: it is kept in the state (shown in the UI) and printed.
+pub fn start_modlink(args: &Args, state: &mut AppState) {
+    let Some(dir) = link_dir(args, |k| std::env::var_os(k).map(PathBuf::from)) else {
+        let why = "no config directory for the mod link; pass --link-dir".to_owned();
+        eprintln!("mod link: {why}");
+        state.modlink.error = Some(why);
+        return;
+    };
+    let path = ModLinkConfig::link_path_in(&dir);
+    let mut config = ModLinkConfig::new(&path, env!("CARGO_PKG_VERSION"));
+    config.port = args.link_port;
+    let started = std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("cannot create {}: {e}", dir.display()))
+        .and_then(|()| ModLink::start(config).map_err(|e| e.to_string()));
+    match started {
+        Ok(link) => {
+            eprintln!(
+                "mod link: listening on 127.0.0.1:{}; link file {}",
+                link.port(),
+                path.display()
+            );
+            if args.link_dir.is_none() {
+                eprintln!(
+                    "mod link: the mod reads {} from the folder of nr_mod.dll; copy the file there \
+                     or restart with --link-dir <folder of nr_mod.dll> (the file changes on every start)",
+                    LINK_FILE_NAME
+                );
+            }
+            state.modlink.attach(link, path);
+        }
+        Err(why) => {
+            eprintln!("mod link: not started: {why}");
+            state.modlink.error = Some(why);
+        }
+    }
 }
 
 /// Loads the base weights and merges the user file, when it exists. A broken
@@ -219,6 +286,7 @@ pub fn open_browser(url: &str) {
 /// Runs the app until the process is killed.
 pub fn run(args: Args) -> Result<(), String> {
     let mut state = build_state(&args, Box::new(SystemProbe))?;
+    start_modlink(&args, &mut state);
     let server = LocalServer::bind(args.port)
         .map_err(|e| format!("cannot listen on 127.0.0.1:{}: {e}", args.port))?;
     let url = format!("http://127.0.0.1:{}/", server.port());
@@ -266,6 +334,80 @@ mod tests {
         assert!(parse(&["--port", "70000"]).is_err());
         assert!(parse(&["--bind", "0.0.0.0"]).is_err());
         assert!(parse(&["--help"]).unwrap().help);
+    }
+
+    #[test]
+    fn link_flags_parse_and_the_link_dir_defaults_to_the_config_dir() {
+        let a = parse(&[]).unwrap();
+        assert_eq!((a.link_dir.clone(), a.link_port), (None, 0));
+        let env = |k: &str| (k == "HOME").then(|| PathBuf::from("/home/u"));
+        if !cfg!(windows) {
+            assert_eq!(
+                link_dir(&a, env),
+                Some("/home/u/.config/nr-optimizer/mod".into())
+            );
+        }
+        let a = parse(&["--link-dir", "/g/mods", "--link-port=4711"]).unwrap();
+        assert_eq!(
+            (a.link_dir.clone(), a.link_port),
+            (Some("/g/mods".into()), 4711)
+        );
+        assert_eq!(link_dir(&a, |_| None), Some("/g/mods".into()));
+        assert!(parse(&["--link-dir"]).is_err());
+        assert!(parse(&["--link-port", "70000"]).is_err());
+    }
+
+    #[test]
+    fn start_modlink_writes_the_link_file_and_reports_failures() {
+        let state = || {
+            let (w, _) = nr_core::weights::WeightProfile::builtin(None).unwrap();
+            AppState::new(
+                nr_core::locate::Located::default(),
+                Err("test".into()),
+                w,
+                WeightsInfo::default(),
+                Box::new(|| false),
+            )
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("not-yet").join("mod");
+        let mut args = parse(&[]).unwrap();
+        args.link_dir = Some(target.clone());
+        let mut st = state();
+        start_modlink(&args, &mut st);
+        let link = st.modlink.link.as_ref().expect("link started");
+        let file = nr_proto::LinkFile::parse(&std::fs::read(target.join(LINK_FILE_NAME)).unwrap())
+            .unwrap();
+        assert_eq!(
+            (file.port, file.token.as_str()),
+            (link.port(), link.token())
+        );
+        assert_eq!(
+            st.modlink.link_file.as_deref(),
+            Some(target.join(LINK_FILE_NAME).as_path())
+        );
+        // The port is taken: the failure is kept for the UI instead of aborting.
+        let mut clash = parse(&[]).unwrap();
+        clash.link_dir = Some(dir.path().join("second"));
+        clash.link_port = link.port();
+        let mut st2 = state();
+        start_modlink(&clash, &mut st2);
+        assert!(st2.modlink.link.is_none());
+        assert!(st2.modlink.error.is_some());
+        // A link dir that cannot be created.
+        let blocker = dir.path().join("file");
+        std::fs::write(&blocker, b"x").unwrap();
+        clash.link_dir = Some(blocker.join("sub"));
+        clash.link_port = 0;
+        let mut st3 = state();
+        start_modlink(&clash, &mut st3);
+        assert!(
+            st3.modlink
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("cannot create")
+        );
     }
 
     #[test]

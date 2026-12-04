@@ -11,6 +11,7 @@
 <header>
   <h1>Nightreign Relic Optimizer</h1>
   <p class="tagline">Proposes relic builds from the relics you own. Local only: nothing leaves this computer.</p>
+  <p id="mod-status" class="mod-status muted" role="status">Mod: checking...</p>
 </header>
 
 <div id="banners" aria-live="polite"></div>
@@ -42,6 +43,8 @@
     <div class="row">
       <label for="hero-select">Hero</label>
       <select id="hero-select"></select>
+      <button id="game-hero-btn" type="button" hidden title="Take the hero the game currently shows">Use game hero</button>
+      <span id="hero-source" class="muted"></span>
       <span id="hero-info" class="muted"></span>
     </div>
   </section>
@@ -53,6 +56,10 @@
       <button type="button" role="tab" data-objective="survivability" aria-selected="false">Survivability</button>
       <button type="button" role="tab" data-objective="support" aria-selected="false">Support</button>
     </div>
+    <div class="row">
+      <label class="wide"><input type="checkbox" id="dry-run"> Dry run: the mod only checks the build and changes nothing</label>
+    </div>
+    <p class="muted path-note"><strong>Add preset to save</strong> edits the <code>.co2</code> file while the game is closed (backup first). <strong>Apply in game</strong> goes through the in-game mod and leaves the save file alone. <code>.sl2</code> is never modified by either.</p>
     <div id="results"></div>
     <details id="weights-panel"><summary>Tune weights</summary><div id="weights-body"></div></details>
   </section>

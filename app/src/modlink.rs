@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 
 use nr_proto::{
     AppMessage, Frame, FrameReader, LINK_FILE_NAME, LinkFile, ModMessage, PROTOCOL_VERSION,
-    ProtoError,
+    ProbeSnapshot, ProtoError,
 };
 use serde::Serialize;
 
@@ -111,6 +111,11 @@ pub struct ModState {
     pub hero_type: Option<u8>,
     /// Latest relic screen state.
     pub screen: Option<ScreenState>,
+    /// Latest memory probe sent by the mod.
+    pub probe: Option<ProbeSnapshot>,
+    /// Number of probes received on this connection (lets a caller wait for a
+    /// newer one even when its content is unchanged).
+    pub probe_count: u64,
 }
 
 /// Result of an apply request.
@@ -255,6 +260,17 @@ impl ModLink {
             dry_run,
         });
         Ok(request_id)
+    }
+
+    /// Asks the connected mod for a fresh probe; the answer arrives as
+    /// [`ModState::probe`]. `false` when no mod is connected.
+    pub fn request_probe(&self) -> bool {
+        let mut inner = self.shared.lock();
+        if !inner.state.connected {
+            return false;
+        }
+        inner.outgoing.push_back(AppMessage::ProbeRequest);
+        true
     }
 
     /// Takes the outcome of `request_id` if it has arrived. A mod disconnect
@@ -447,6 +463,8 @@ impl Server {
                 mod_info: Some(info),
                 hero_type: None,
                 screen: None,
+                probe: None,
+                probe_count: 0,
             };
         }
 
@@ -500,6 +518,11 @@ impl Server {
         match message {
             ModMessage::Ping => send(writer, &AppMessage::Pong)?,
             ModMessage::Hello { .. } => {}
+            ModMessage::Probe { snapshot } => {
+                let mut inner = self.shared.lock();
+                inner.state.probe = Some(snapshot);
+                inner.state.probe_count += 1;
+            }
             ModMessage::Hero { hero_type } => self.shared.lock().state.hero_type = hero_type,
             ModMessage::Screen {
                 relic_list_open,
@@ -617,6 +640,38 @@ mod tests {
             Some(AppMessage::Welcome { protocol: 1, .. })
         ));
         f
+    }
+
+    #[test]
+    fn probe_snapshot_is_stored_and_requests_reach_the_mod() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = start(dir.path());
+        assert!(!link.request_probe(), "no mod connected yet");
+        let mut f = welcomed(&link);
+        assert!(until(|| link.state().connected));
+        assert_eq!(link.state().probe, None);
+        let first = ProbeSnapshot {
+            game_data_man_ok: true,
+            hero_type: Some(2),
+            ..ProbeSnapshot::default()
+        };
+        f.send(&ModMessage::Probe {
+            snapshot: first.clone(),
+        });
+        assert!(until(|| link.state().probe.as_ref() == Some(&first)));
+        let second = ProbeSnapshot {
+            notes: vec!["later".into()],
+            ..ProbeSnapshot::default()
+        };
+        f.send(&ModMessage::Probe {
+            snapshot: second.clone(),
+        });
+        assert!(until(|| link.state().probe.as_ref() == Some(&second)));
+        assert!(link.request_probe());
+        assert_eq!(f.recv(), Some(AppMessage::ProbeRequest));
+        // A disconnect forgets the snapshot with the rest of the state.
+        drop(f);
+        assert!(until(|| link.state() == ModState::default()));
     }
 
     #[test]

@@ -58,3 +58,12 @@ code { background: #2a2d36; padding: 1px 4px; border-radius: 3px; }
 .legend-item { display: inline-flex; gap: 5px; align-items: center; }
 .has-tip { text-decoration: underline dotted var(--muted); text-underline-offset: 3px; cursor: help; }
 .also-on { font-size: 12px; margin-top: 6px; }
+.mod-status { margin: 6px 0 0; font-size: 13px; }
+.mod-status.ok { color: var(--ok); }
+.mod-status.warn { color: var(--accent); }
+.row label.wide { width: auto; color: var(--text); }
+.path-note { font-size: 13px; margin: 0 0 8px; }
+.game-why { font-size: 13px; }
+.game-result { margin-top: 8px; font-size: 13px; color: var(--muted); }
+.game-result.ok { color: var(--ok); }
+.game-result.error { color: var(--curse); }

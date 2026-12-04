@@ -13,6 +13,8 @@ fn args(game: PathBuf, save: PathBuf, weights: PathBuf) -> Args {
         game_dir: Some(game),
         save: Some(save),
         weights: Some(weights),
+        link_dir: None,
+        link_port: 0,
         no_open: true,
         help: false,
     }

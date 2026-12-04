@@ -73,6 +73,8 @@ fn state_load_builds_and_apply_on_a_temp_copy() {
         game_dir: Some(PathBuf::from(game)),
         save: Some(co2.clone()),
         weights: None,
+        link_dir: None,
+        link_port: 0,
         no_open: true,
         help: false,
     };
