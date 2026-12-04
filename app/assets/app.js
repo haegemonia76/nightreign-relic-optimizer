@@ -178,7 +178,7 @@ function renderLoaded(prev) {
   for (const p of l.profiles) {
     sel.append(el("option", {
       value: String(p.index),
-      text: `Profile ${p.index + 1}: ${p.player_name || "(unnamed)"} \u00b7 ${p.relics} relics`,
+      text: `Profile ${p.index + 1}: ${p.player_name || "(unnamed)"}`,
     }));
   }
   const keep = l.profiles.find((p) => p.index === prev.profile);
@@ -191,7 +191,7 @@ function renderLoaded(prev) {
 function renderProfileCounts() {
   const p = S.loaded && S.loaded.profiles.find((x) => x.index === S.profile);
   $("profile-counts").textContent = p
-    ? `${p.normal_relics} normal \u00b7 ${p.deep_relics} deep \u00b7 ${p.presets_used} presets`
+    ? `${p.relics} relics: ${p.normal_relics} normal \u00b7 ${p.deep_relics} Deep of Night \u00b7 ${p.presets_used} presets`
     : "";
 }
 
