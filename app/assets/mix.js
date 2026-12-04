@@ -57,10 +57,19 @@
     return { values: [40, 20, 20, 20], on: [true, true, true, true] };
   }
 
+  // Shown as chips in this order. Each preset's values are integers summing to 100;
+  // the objectives it does not list are switched off (at most 3 of the 4).
   const PRESETS = [
     { id: "balanced", label: "Balanced", mix: { damage: 25, survivability: 25, support: 25, exploration: 25 } },
     { id: "damage-focus", label: "Damage focus", mix: { damage: 70, survivability: 30 } },
+    { id: "glass-cannon", label: "Glass cannon", mix: { damage: 90, survivability: 10 } },
+    { id: "boss-fight", label: "Boss fight", mix: { damage: 60, survivability: 40 } },
+    { id: "survivability-focus", label: "Survivability focus", mix: { survivability: 70, damage: 30 } },
+    { id: "tank", label: "Tank", mix: { survivability: 80, support: 20 } },
+    { id: "support-focus", label: "Support focus", mix: { support: 70, survivability: 30 } },
+    { id: "co-op-team", label: "Co-op team", mix: { support: 50, damage: 30, survivability: 20 } },
     { id: "exploration", label: "Exploration", mix: { exploration: 80, survivability: 20 } },
+    { id: "expedition", label: "Expedition", mix: { exploration: 40, damage: 30, survivability: 30 } },
   ];
 
   // A preset: the listed objectives are ON with their values, the rest OFF.
