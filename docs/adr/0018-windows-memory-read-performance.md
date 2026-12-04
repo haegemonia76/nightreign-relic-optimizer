@@ -1,6 +1,6 @@
 # Windows memory read performance and late apply answers
 
-Status: accepted (maintainer request after a friend's Windows run). Nothing here was run on Windows.
+Status: accepted (maintainer request after a friend's Windows run). Verified on that Windows machine after the change (see "Result on Windows").
 
 ## Context
 
@@ -33,8 +33,18 @@ On Linux/Proton everything is instant (Wine emulates `VirtualQuery` cheaply), so
 * An apply that reuses a scan can locate a relic that moved or was freed only if the verification passes; the verification re-reads every object it relies on, so a mismatch falls back to the full scan.
 * The app's UI can show the outcome of an apply that finished after the app gave up.
 
+## Result on Windows
+
+The same friend ran the new `nr_mod.dll` and `nr-app.exe` (log `nr-mod.log`, session 21:57-22:11, Windows 11, same machine and mods). The slow-step lines are written only at 200 ms or more (`SLOW_PROBE`, `SLOW_RELICS`), so a missing line means faster than 200 ms:
+
+* The relic scan (596 relics, 5120 slots) finished in the same second as the character load; no `relics: scan took` line was written. Before: 22 to 26 s.
+* No `probe: took` line in the whole session (the previous sessions had one per pass, 262 to 522 ms). Every probe pass is under 200 ms.
+* 12 real applies answered ok in 54 to 155 ms (10 more were refused by design while an earlier apply was still undoable, each answered in under 120 ms) (about 60 to 130 ms when the old scan, more than 60 s old, had to be redone: `apply: scanning the inventory again`). One apply that reused a 32 s old scan: `relics located from the scan of generation 1 (32399 ms old), 6 verified`, 54 ms. Before: 31 s.
+* Undo answered in 40 ms. Replace-after-refusal worked; applies were tried on all 10 heroes.
+
+So the full rescan itself now costs about 100 ms, where it was 22 s. The `vq`/`rpm` counters did not appear because nothing was slow, so which of the two calls was the expensive one is still not measured; the region-cache hypothesis is consistent with the result but not proven by a counter. The Toolhelp snapshot latency of `/api/state` was not measured either.
+
 ## Not verified
 
-* Nothing was run on Windows. The cause (cost of `VirtualQuery` in large regions) is a hypothesis; the change may help less than expected if the time is spent elsewhere (for example `ReadProcessMemory` slowed by Defender). The new counters are there to tell.
-* Verified on the host only: unit tests (region cache, one-read fallback, inventory reuse and its fallbacks, TTL cache, late answer over HTTP) and the Windows cross-build and clippy.
-* That a Toolhelp snapshot is fast on the friend's machine is assumed; no measurement exists.
+* The exact split between `VirtualQuery` and `ReadProcessMemory` before the change (the counters did not fire after it).
+* Verified on the host: unit tests (region cache, one-read fallback, inventory reuse and its fallbacks, TTL cache, late answer over HTTP) and the Windows cross-build and clippy.
