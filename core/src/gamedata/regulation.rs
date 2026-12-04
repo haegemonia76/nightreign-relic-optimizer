@@ -464,7 +464,8 @@ pub struct EffectDisplay {
     pub display_percentage_symbol: bool,
 }
 
-/// One row of `AttachEffectTableParam`: a candidate effect of a table.
+/// One row of `AttachEffectTableParam`: a candidate effect of a table. Several
+/// rows share one `id`; together they are that table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EffectTableRow {
     /// Row ID.
@@ -487,7 +488,7 @@ pub struct Regulation {
     relics: BTreeMap<i32, RelicParam>,
     vessels: BTreeMap<i32, VesselParam>,
     effects: BTreeMap<i32, EffectParam>,
-    effect_table_rows: BTreeMap<i32, EffectTableRow>,
+    effect_tables: BTreeMap<i32, Vec<EffectTableRow>>,
     sp_effects: BTreeMap<i32, SpEffectParam>,
     effect_displays: BTreeMap<i32, EffectDisplay>,
 }
@@ -617,15 +618,15 @@ impl Regulation {
             l.slot("chanceWeight_dlc"),
         );
         for (id, row) in param_rows("AttachEffectTableParam", find("AttachEffectTableParam")?, l)? {
-            reg.effect_table_rows.insert(
-                id,
-                EffectTableRow {
+            reg.effect_tables
+                .entry(id)
+                .or_default()
+                .push(EffectTableRow {
                     id,
                     attach_effect_id: effect.read(row),
                     chance_weight: weight.read(row) as u16,
                     chance_weight_dlc: weight_dlc.read(row) as i16,
-                },
-            );
+                });
         }
 
         // Absent in reduced archives; effect values then fall back to 1.0.
@@ -701,16 +702,19 @@ impl Regulation {
         self.effects.values()
     }
 
-    /// Row of `AttachEffectTableParam` by row ID. A relic's table ID (from
-    /// [`RelicParam::effect_tables`] / [`RelicParam::curse_tables`]) is the ID of
-    /// the row naming the effect; negative IDs mean "no effect".
-    pub fn effect_table_row(&self, id: i32) -> Option<&EffectTableRow> {
-        self.effect_table_rows.get(&id)
+    /// Rows of the `AttachEffectTableParam` table `id`, in file order. A table
+    /// is the set of rows sharing one row ID (the ID is not unique in the
+    /// param); a relic's table ID (from [`RelicParam::effect_tables`] /
+    /// [`RelicParam::curse_tables`]) names it. Empty when no row has that ID
+    /// and for negative IDs ("no effect").
+    pub fn effect_table(&self, id: i32) -> &[EffectTableRow] {
+        self.effect_tables.get(&id).map_or(&[], Vec::as_slice)
     }
 
-    /// All `AttachEffectTableParam` rows, by ascending ID.
+    /// All `AttachEffectTableParam` rows, by ascending table ID, file order
+    /// within a table.
     pub fn effect_table_rows(&self) -> impl Iterator<Item = &EffectTableRow> {
-        self.effect_table_rows.values()
+        self.effect_tables.values().flatten()
     }
 }
 
@@ -969,12 +973,18 @@ mod tests {
         t1[10..12].copy_from_slice(&(-1i16).to_le_bytes());
         let mut t2 = vec![0u8; 12];
         put(&mut t2, 4, 222);
+        let mut t3 = vec![0u8; 12];
+        put(&mut t3, 4, 333);
+        t3[8..10].copy_from_slice(&5u16.to_le_bytes());
 
         bnd4(&[
             ("AttachEffectParam", param(&[(111, effect), (222, effect2)])),
             ("AntiqueStandParam", param(&[(1000, stand)])),
             ("EquipParamAntique", param(&[(2000, relic)])),
-            ("AttachEffectTableParam", param(&[(10, t1), (11, t2)])),
+            (
+                "AttachEffectTableParam",
+                param(&[(10, t1), (10, t3), (11, t2)]),
+            ),
         ])
     }
 
@@ -1005,12 +1015,15 @@ mod tests {
         assert_eq!(r.effect_tables, [10, 20, 30]);
         assert_eq!(r.curse_tables, [-1, 41, 42]);
 
-        let row = reg.effect_table_row(10).unwrap();
-        assert_eq!(row.attach_effect_id, 111);
-        assert_eq!(row.chance_weight, 300);
-        assert_eq!(row.chance_weight_dlc, -1);
-        assert_eq!(reg.effect_table_row(11).unwrap().attach_effect_id, 222);
-        assert!(reg.effect_table_row(5).is_none());
+        let table = reg.effect_table(10);
+        assert_eq!(table.len(), 2);
+        assert_eq!(table[0].attach_effect_id, 111);
+        assert_eq!(table[0].chance_weight, 300);
+        assert_eq!(table[0].chance_weight_dlc, -1);
+        assert_eq!(table[1].attach_effect_id, 333);
+        assert_eq!(reg.effect_table(11)[0].attach_effect_id, 222);
+        assert!(reg.effect_table(5).is_empty());
+        assert_eq!(reg.effect_table_rows().count(), 3);
     }
 
     #[test]
@@ -1048,7 +1061,8 @@ mod tests {
                 && v.deep_colors == [0, 1, 3]),
             "Wylder's Chalice not found"
         );
-        // Relic tables resolve to rows whose effect exists (a few IDs are dangling).
+        // Tables of relic types have rows (a few IDs are dangling, see ADR 0010)
+        // and nearly all rows name an existing effect.
         let (mut total, mut found) = (0, 0);
         for t in reg
             .relics()
@@ -1056,12 +1070,18 @@ mod tests {
             .filter(|t| *t >= 0)
         {
             total += 1;
-            if let Some(row) = reg.effect_table_row(t) {
-                found += 1;
-                assert!(reg.effect(row.attach_effect_id).is_some());
-            }
+            found += usize::from(!reg.effect_table(t).is_empty());
         }
         assert!(found * 100 >= total * 90, "{found}/{total} tables resolved");
+        let rows = reg.effect_table_rows().count();
+        let resolved = reg
+            .effect_table_rows()
+            .filter(|r| reg.effect(r.attach_effect_id).is_some())
+            .count();
+        assert!(
+            rows > 10_000 && resolved * 100 >= rows * 95,
+            "{resolved}/{rows} rows resolve"
+        );
         assert!(reg.relics().any(|r| r.is_deep && r.curse_tables[0] >= 0));
     }
 }

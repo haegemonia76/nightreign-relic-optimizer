@@ -47,6 +47,7 @@ button.danger { background: #5a2b2b; border-color: #8a3d3d; }
 .slot li .pts { margin-left: auto; color: var(--muted); white-space: nowrap; }
 .slot li.curse { color: var(--curse); }
 .slot li.stacked .label { text-decoration: line-through; opacity: .6; }
+.slot li.inert { opacity: .5; font-style: italic; }
 .card-foot { margin-top: 10px; display: flex; gap: 10px; align-items: center; }
 dialog { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 8px; max-width: 560px; }
 dialog::backdrop { background: #000a; }

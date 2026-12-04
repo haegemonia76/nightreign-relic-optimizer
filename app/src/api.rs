@@ -779,6 +779,7 @@ fn build_json(
                         "score": e.base,
                         "counted": e.counted,
                         "stacked": e.counted != e.base,
+                        "inert": e.inert,
                     })
                 })
                 .collect();
@@ -1047,6 +1048,7 @@ mod tests {
                 curse: false,
                 base: 1.0,
                 counted: 1.0,
+                inert: false,
             }],
         }
     }

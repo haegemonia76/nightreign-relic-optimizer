@@ -283,13 +283,13 @@ function slotView(s) {
     el("span", { class: "score", text: fmt(s.score) }),
   ]);
   const list = el("ul", {}, s.effects.map((e) => {
-    const cls = [e.curse ? "curse" : "", e.stacked ? "stacked" : ""].join(" ").trim();
-    const pts = e.stacked ? `${fmt(e.counted)} (base ${fmt(e.score)}, does not stack)` : fmt(e.counted);
+    const cls = [e.curse ? "curse" : "", e.stacked && !e.inert ? "stacked" : "", e.inert ? "inert" : ""].join(" ").trim();
+    const pts = e.inert ? "inactive for this hero" : e.stacked ? `${fmt(e.counted)} (base ${fmt(e.score)}, does not stack)` : fmt(e.counted);
     return el("li", { class: cls }, [
       el("span", {
         class: e.description ? "label has-tip" : "label",
         text: `${e.curse ? "Curse: " : ""}${e.name}`,
-        title: e.description || "",
+        title: e.inert ? "Restricted to another hero; the relic can still be equipped but this effect is not counted." : (e.description || ""),
       }),
       el("span", { class: "pts", text: pts }),
     ]);

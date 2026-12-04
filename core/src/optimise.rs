@@ -17,14 +17,16 @@
 //!   ([`crate::save::profile::Relic::is_deep`]).
 //! * **No relic twice** in a build. Relics already equipped on other heroes (or
 //!   in other vessels) are candidates like any other.
-//! * **Hero restriction.** A relic is a candidate only if *every* one of its
-//!   effects and curses passes `EffectParam::allows_hero` for the hero. A relic
-//!   whose param row or any effect row is missing is not a candidate. On the
-//!   reference save 76 of the 81 equipped relics satisfy this; the 5 others
-//!   carry a hero-specific effect of another hero (the game's own loadouts do
-//!   contain a few such relics, so the flag may only gate the effect, not the
-//!   equipping; the strict reading is kept because it never proposes a build
-//!   with an effect that does not apply).
+//! * **Hero restriction.** `EffectParam::allows_hero` gates the *effect*, not
+//!   the equipping (ADR 0009: relic rolls ignore the hero, the reference save
+//!   equips 5 such relics, 3 of them in a hero's current vessel, and the
+//!   community documents the effect as dimmed). A relic whose param row or any
+//!   effect row is missing is not a candidate. Every other relic is, and an
+//!   effect or curse the hero is not allowed to use is *inert*: it scores `0`,
+//!   never stacks and is flagged [`ScoredEffect::inert`] /
+//!   [`EffectContribution::inert`]; the relic's other effects count.
+//!   [`Optimiser::with_allow_inert_effects`]`(false)` restores the strict rule
+//!   (a relic with any such effect is not a candidate).
 //! * **Vessels.** Candidates are the hero's own vessels in the profile
 //!   ([`crate::save::profile::HeroLoadout::vessels`]: universal then hero ones)
 //!   whose `VesselParam::hero_type` is the hero or not a hero id (`0`, or `11`
@@ -231,6 +233,9 @@ pub struct ScoredEffect {
     pub score: f64,
     /// Stacking group, if any.
     pub group: Option<StackGroup>,
+    /// The effect is restricted to other heroes: kept on the relic, scored
+    /// `0`, never grouped (see [`Optimiser::with_allow_inert_effects`]).
+    pub inert: bool,
 }
 
 /// A relic that may be placed in a build.
@@ -280,6 +285,8 @@ pub struct EffectContribution {
     pub base: f64,
     /// Score counted in this build (`0` when a stacking rule hides it).
     pub counted: f64,
+    /// The effect is not allowed for the hero and scores `0`.
+    pub inert: bool,
 }
 
 /// A relic placed in a slot, with its contributions.
@@ -727,6 +734,7 @@ fn materialise(classes: &[Class], entry: &Entry) -> Build {
                 curse: e.curse,
                 base: e.score,
                 counted,
+                inert: e.inert,
             });
         }
         total += score;
@@ -801,10 +809,12 @@ pub struct Optimiser<'a> {
     value: Box<dyn Fn(u32) -> f64 + 'a>,
     owned_vessels: Option<HashSet<u32>>,
     max_shared: usize,
+    allow_inert: bool,
 }
 
 impl<'a> Optimiser<'a> {
-    /// Optimiser using every vessel the profile lists and a value of 1 per effect.
+    /// Optimiser using every vessel the profile lists, a value of 1 per effect and
+    /// relics with inert effects allowed.
     pub fn new(
         profile: &'a Profile,
         regulation: &'a Regulation,
@@ -817,7 +827,17 @@ impl<'a> Optimiser<'a> {
             value: Box::new(|_| 1.0),
             owned_vessels: None,
             max_shared: DEFAULT_MAX_SHARED,
+            allow_inert: true,
         }
+    }
+
+    /// Whether relics that carry an effect or curse the hero is not allowed to
+    /// use are candidates (default `true`). Such an effect scores `0`, is
+    /// flagged `inert` and never stacks; the relic's other effects count.
+    /// `false` is the strict rule: the relic is not a candidate (ADR 0009).
+    pub fn with_allow_inert_effects(mut self, allow: bool) -> Self {
+        self.allow_inert = allow;
+        self
     }
 
     /// Replaces the value of an effect (default 1.0); see the module docs.
@@ -859,15 +879,21 @@ impl<'a> Optimiser<'a> {
                 let Some(effect) = self.regulation.effect(id as i32) else {
                     continue 'relics;
                 };
-                if !effect.allows_hero(hero_type) {
+                let inert = !effect.allows_hero(hero_type);
+                if inert && !self.allow_inert {
                     continue 'relics;
                 }
                 let weight = self.weights.weight(hero, objective, id);
                 effects.push(ScoredEffect {
                     effect_id: id,
                     curse,
-                    score: effect_score(weight, (self.value)(id), curse),
-                    group: StackGroup::of(effect),
+                    score: if inert {
+                        0.0
+                    } else {
+                        effect_score(weight, (self.value)(id), curse)
+                    },
+                    group: if inert { None } else { StackGroup::of(effect) },
+                    inert,
                 });
             }
             out.push(Candidate {
@@ -980,13 +1006,15 @@ mod tests {
             8 => (5.0, Some(StackGroup::Single(8))),
             9 => (-1.0, Some(StackGroup::Exclusive(2))),
             10 => (-2.0, None),
+            12 => (0.0, None),
             _ => (-3.0, Some(StackGroup::Single(11))),
         };
         ScoredEffect {
             effect_id: id,
-            curse: id >= 9,
+            curse: (9..=11).contains(&id),
             score,
             group,
+            inert: id == 12,
         }
     }
 
@@ -1003,7 +1031,8 @@ mod tests {
             let deep = rng.below(2) == 0;
             let mut effects = Vec::new();
             for _ in 0..1 + rng.below(3) {
-                effects.push(pool_effect(1 + rng.below(8) as u32));
+                let id = 1 + rng.below(9) as u32;
+                effects.push(pool_effect(if id == 9 { 12 } else { id }));
             }
             if deep {
                 for _ in 0..rng.below(3) {
@@ -1608,12 +1637,14 @@ mod tests {
                                 effects: vec![]
                             }
                         ));
-                        for id in r.effects.iter().chain(&r.curses).flatten() {
-                            assert!(
-                                reg.effect(*id as i32)
+                        for e in &p.effects {
+                            assert_eq!(
+                                e.inert,
+                                !reg.effect(e.effect_id as i32)
                                     .unwrap()
                                     .allows_hero(hero.hero_type())
                             );
+                            assert!(!e.inert || (e.base == 0.0 && e.counted == 0.0));
                         }
                     }
                 }
@@ -1652,6 +1683,40 @@ mod tests {
             path.display(),
             started.elapsed()
         );
+    }
+
+    /// Strict rule: a subset pool without inert effects; relaxing never lowers
+    /// the best score and every inert effect scores 0.
+    #[test]
+    fn real_data_strict_against_inert_allowed() {
+        let Some((reg, profile, _)) = real_inputs() else {
+            eprintln!("NR_SAVE / NR_GAME_DIR not set, skipping");
+            return;
+        };
+        let (weights, _) = WeightProfile::builtin(None).unwrap();
+        let relaxed = Optimiser::new(&profile, &reg, &weights);
+        let strict = Optimiser::new(&profile, &reg, &weights).with_allow_inert_effects(false);
+        for hero in Hero::ALL {
+            let pool = strict.candidates(hero, Objective::Damage);
+            let all = relaxed.candidates(hero, Objective::Damage);
+            assert!(pool.len() <= all.len());
+            assert!(pool.iter().flat_map(|c| &c.effects).all(|e| !e.inert));
+            assert!(
+                all.iter()
+                    .flat_map(|c| &c.effects)
+                    .all(|e| !e.inert || (e.score == 0.0 && e.group.is_none()))
+            );
+            for objective in OBJECTIVES {
+                let s = strict.optimise(hero, objective);
+                let r = relaxed.optimise(hero, objective);
+                assert!(r[0].score >= s[0].score - 1e-9, "{hero:?} {objective:?}");
+                assert!(
+                    s.iter()
+                        .flat_map(|b| b.slots.iter().flatten())
+                        .all(|p| p.effects.iter().all(|e| !e.inert))
+                );
+            }
+        }
     }
 
     /// Three diverse builds per objective for three heroes: relic type names,

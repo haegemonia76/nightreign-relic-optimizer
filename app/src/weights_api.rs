@@ -571,6 +571,7 @@ mod tests {
                     curse: false,
                     base: counted,
                     counted,
+                    inert: false,
                 })
                 .collect(),
         }
