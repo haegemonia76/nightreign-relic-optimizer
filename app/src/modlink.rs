@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 
 use nr_proto::{
     AppMessage, Frame, FrameReader, LINK_FILE_NAME, LinkFile, ModMessage, PROTOCOL_VERSION,
-    ProbeSnapshot, ProtoError, RelicsAssembler, RelicsSnapshot,
+    ProbeSnapshot, ProtoError, RelicsAssembler, RelicsSnapshot, ScreenSnapshot,
 };
 use serde::Serialize;
 
@@ -122,6 +122,24 @@ pub struct ModState {
     pub relics_count: u64,
 }
 
+/// One labelled relic-screen scan the maintainer took in a session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ScreenObservation {
+    /// Running number, from 1.
+    pub seq: u64,
+    /// The label given with the request (`title`, `hold`, ...).
+    pub label: String,
+    /// Unix seconds when the scan result arrived.
+    pub taken_unix: u64,
+    /// What the mod found.
+    pub snapshot: ScreenSnapshot,
+}
+
+/// Most labelled observations kept.
+const MAX_OBSERVATIONS: usize = 100;
+/// Most unclaimed scan results kept.
+const MAX_SCREENS: usize = 8;
+
 /// Result of an apply request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ApplyOutcome {
@@ -165,6 +183,9 @@ struct Inner {
     finished: HashMap<u64, ApplyOutcome>,
     next_id: u64,
     relics_asm: RelicsAssembler,
+    screens: HashMap<u64, ScreenSnapshot>,
+    observations: Vec<ScreenObservation>,
+    obs_seq: u64,
 }
 
 struct Shared {
@@ -265,6 +286,75 @@ impl ModLink {
             dry_run,
         });
         Ok(request_id)
+    }
+
+    /// Asks the connected mod to scan for the relic screen's dialogs; returns
+    /// the request id, `None` when no mod is connected.
+    pub fn request_screen(&self, dump: bool) -> Option<u64> {
+        let mut inner = self.shared.lock();
+        if !inner.state.connected {
+            return None;
+        }
+        inner.next_id += 1;
+        let request_id = inner.next_id;
+        inner
+            .outgoing
+            .push_back(AppMessage::ScreenRequest { request_id, dump });
+        Some(request_id)
+    }
+
+    /// Waits up to `timeout` for the scan result of `request_id` and takes it.
+    /// `None` on timeout or when the mod disconnects.
+    pub fn wait_screen(&self, request_id: u64, timeout: Duration) -> Option<ScreenSnapshot> {
+        let deadline = Instant::now() + timeout;
+        let mut inner = self.shared.lock();
+        loop {
+            if let Some(s) = inner.screens.remove(&request_id) {
+                return Some(s);
+            }
+            if !inner.state.connected {
+                return None;
+            }
+            let left = deadline.checked_duration_since(Instant::now())?;
+            inner = self
+                .shared
+                .results
+                .wait_timeout(inner, left)
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
+    }
+
+    /// Appends a labelled observation (oldest dropped beyond a cap) and
+    /// returns it.
+    pub fn record_observation(&self, label: &str, snapshot: ScreenSnapshot) -> ScreenObservation {
+        let mut inner = self.shared.lock();
+        inner.obs_seq += 1;
+        let obs = ScreenObservation {
+            seq: inner.obs_seq,
+            label: label.to_owned(),
+            taken_unix: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
+            snapshot,
+        };
+        if inner.observations.len() >= MAX_OBSERVATIONS {
+            inner.observations.remove(0);
+        }
+        inner.observations.push(obs.clone());
+        obs
+    }
+
+    /// All labelled observations of this session, oldest first.
+    pub fn observations(&self) -> Vec<ScreenObservation> {
+        self.shared.lock().observations.clone()
+    }
+
+    /// Forgets all labelled observations.
+    pub fn clear_observations(&self) {
+        let mut inner = self.shared.lock();
+        inner.observations.clear();
+        inner.obs_seq = 0;
     }
 
     /// Asks the connected mod for a fresh relic inventory; the answer arrives
@@ -401,6 +491,7 @@ impl Server {
         let mut inner = self.shared.lock();
         inner.state = ModState::default();
         inner.relics_asm = RelicsAssembler::default();
+        inner.screens.clear();
         inner.outgoing.clear();
         let pending: Vec<u64> = inner.pending.drain().collect();
         for id in pending {
@@ -537,6 +628,20 @@ impl Server {
         match message {
             ModMessage::Ping => send(writer, &AppMessage::Pong)?,
             ModMessage::Hello { .. } => {}
+            ModMessage::ScreenScan {
+                request_id,
+                snapshot,
+            } => {
+                let mut inner = self.shared.lock();
+                if inner.screens.len() >= MAX_SCREENS
+                    && let Some(&oldest) = inner.screens.keys().min()
+                {
+                    inner.screens.remove(&oldest);
+                }
+                inner.screens.insert(request_id, snapshot);
+                drop(inner);
+                self.shared.results.notify_all();
+            }
             m @ ModMessage::Relics { .. } => {
                 let mut inner = self.shared.lock();
                 if let Some(done) = inner.relics_asm.push(&m) {
@@ -734,6 +839,52 @@ mod tests {
         assert_eq!(f.recv(), Some(AppMessage::RelicsRequest));
         drop(f);
         assert!(until(|| link.state() == ModState::default()));
+    }
+
+    #[test]
+    fn screen_requests_results_and_observations() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = start(dir.path());
+        assert_eq!(link.request_screen(false), None, "no mod connected yet");
+        let mut f = welcomed(&link);
+        assert!(until(|| link.state().connected));
+        let id = link.request_screen(true).unwrap();
+        assert_eq!(
+            f.recv(),
+            Some(AppMessage::ScreenRequest {
+                request_id: id,
+                dump: true
+            })
+        );
+        let snap = ScreenSnapshot {
+            relic_list_open: Some(true),
+            ..ScreenSnapshot::default()
+        };
+        f.send(&ModMessage::ScreenScan {
+            request_id: id,
+            snapshot: snap.clone(),
+        });
+        assert_eq!(
+            link.wait_screen(id, Duration::from_secs(5)),
+            Some(snap.clone())
+        );
+        assert_eq!(
+            link.wait_screen(id, Duration::from_millis(50)),
+            None,
+            "taken once"
+        );
+        // A mod that never answers times out.
+        assert_eq!(link.wait_screen(id + 1, Duration::from_millis(50)), None);
+        // Observations keep their order, survive a disconnect and can be cleared.
+        link.record_observation("title", ScreenSnapshot::default());
+        let second = link.record_observation("hold", snap);
+        assert_eq!((second.seq, second.label.as_str()), (2, "hold"));
+        drop(f);
+        assert!(until(|| !link.state().connected));
+        let labels: Vec<_> = link.observations().into_iter().map(|o| o.label).collect();
+        assert_eq!(labels, ["title", "hold"]);
+        link.clear_observations();
+        assert!(link.observations().is_empty());
     }
 
     #[test]

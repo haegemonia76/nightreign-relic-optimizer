@@ -84,3 +84,55 @@ Read-only checks that need no game: `scripts/verify-signatures.sh` (pinned RVAs 
 What should match: `relics.count` close to the save's relic count (the save is only as new as its last write); `handle_map.verdict` `ok`; `delta.summary` "all N matched relics differ by -2" (a different but uniform number is fine, it only needs to be measured); `unmatched_save_count` and `unmatched_game_count` 0; `verification.mismatches_total` 0 and `missing_total` 0. Ambiguous groups are expected for duplicate relics; their candidates should contain the handle memory uses (`ambiguous_ok`).
 
 What a failure means: `relics.count` 0 with a note about the vtable means the `CSGaitemImp` global or its vtable is not what the code analysis says; count 0 with other objects only means the relic vtable selects nothing; many unmatched with identical item ids means the effect/curse offsets or the empty marker are wrong (the `aux` words in a few raw entries would show; send the JSON, `snapshot` has no raw relics, so tell me and I add a raw dump); non-uniform deltas mean the game numbers handles differently per relic and only the content map is usable; a changed delta after a restart means handles are not stable across runs and must always be translated through a fresh map.
+
+## Relic screen detection (issue #28, read-only)
+
+Goal: tell that the relic list is open, and for which hero, without hooks. This step only reads memory and only runs when asked.
+
+### What the code shows
+
+* The dialogs (`AntiqueEquipDialog` vtable `0x2c4b078`, `AntiqueStandPresetDialog` `0x2c4d520`, `AntiquePresetNameEditDialog` `0x2c4caa0`, base `AntiqueDialogBase` `0x2c4a6e8`, list view `AntiqueStandViewItemList` `0x2c46de0`) are heap objects. The equip dialog's creator (RVA `0x91d2d0`) allocates `0x13fe8` bytes through the game allocator, runs the constructor `0x919fa0` (which chains to `0x9123d0` and `0x78a890`) and calls a virtual (`+0x98`) on the result.
+* I found no static registry of open dialogs reachable from `CSMenuManImp` (constructor `0x7b3d10`, called from `0xf34c9a`): the constructor chain is full of Arxan junk and the base class does not store `this` in an obvious global. The "walk the menu stack" route is therefore **not available** with what I could derive statically; it would need a runtime look at `CSMenuManImp` (a diagnostic dump of that object is a possible follow-up, no hook needed).
+* So the scan uses the fallback: a bounded heap scan for the five vtables.
+
+### Method, cost, risks
+
+The probe thread walks the address space with `VirtualQuery`, reads committed private `PAGE_READWRITE` regions (guard, no-access, execute, image and mapped regions are skipped) in 1 MiB chunks, and counts 8-byte aligned words equal to each vtable address. Each hit is a candidate live object (its first word is that class's vtable).
+
+* Never automatic: only `GET /api/mod/screen` (an `AppMessage::ScreenRequest`) starts a scan.
+* Budget: at most 12 GiB and 10 s per scan; if either is hit, the result says `complete: false` and a count of 0 is not trusted.
+* Throttle: a 1 ms pause after every 4 MiB, on the probe thread (never a game thread). Measured in Proton on a tiny process: 5 MB in 2 ms (about 2.5 GB/s of copy). For the real game, expect roughly 1-3 GB/s of reading plus the pauses: a game with 4 GB of private memory should take about 3-6 s, one core at moderate load. Watch for a hitch in the game while it runs; the `screen:` line in `nr-mod.log` records bytes and milliseconds.
+* Read-only: no write, no protection change, no hook, no game call. Pages that vanish during a read fail the copy (skipped and counted as `chunks_unreadable`), they do not fault.
+* The scan excludes its own buffer, the scanning thread's stack window, and keeps the vtable values XOR-encoded so they never sit in the mod's memory as plain words (otherwise the scan would count itself).
+
+### Evidence rule (unverified until the session below)
+
+`relic_list_open` is published as the `Screen` message only when it is decided: `true` when at least one `AntiqueEquipDialog` was found; `false` when a complete scan found no equip, no preset and no name-edit dialog; otherwise nothing is published (incomplete scan without a hit, or only a preset/name dialog). `hero_type` is always `None`: the hero byte (`PlayerGameData+0xC7`) is reported next to the counts as `hero_byte`, but whether it equals the hero shown in the list is unknown, and no dialog field is verified. With `dump=1` the first instance of each class is dumped (first 0x40 bytes) and, for `AntiqueStandPresetDialog`, the raw words at the offsets ADR 0007 names (`+0xEB8`, `+0xC29`, `+0x17B8` which covers the byte at `+0x17B9`, `+0x2C30`, `+0x295C`). They are published as raw numbers only.
+
+### Unverified assumptions
+
+* a live dialog's first word is its own class vtable (true for C++ objects without a pooled/embedded layout, not checked at runtime);
+* the dialogs exist only while the screen is open (a cached or pooled dialog would show up at the hold, which the session below tests);
+* the game allocator keeps these objects in private `PAGE_READWRITE` heap memory (not in a large-page or mapped arena); a missed region shows up as a 0 count on the relic screen;
+* the cost estimate above.
+
+### Maintainer session
+
+Start the game as in the other tests, with the app and mod connected. In a terminal or the browser, one call per screen (each takes a few seconds and prints the whole list so far; add `&dump=1` on the screens marked *dump*):
+
+1. title screen, before loading the character: `http://127.0.0.1:7878/api/mod/screen?label=title`
+2. Roundtable hold, standing, no menu open: `...?label=hold`
+3. open the relic list at the rites altar / relic screen (the list of relics, with the vessel preview): `...?label=relic_list&dump=1` (the call blocks the browser tab for the scan; the game keeps running, do not touch the menu until it returns)
+4. switch to another hero on that screen (the hero shown changes): `...?label=relic_list_hero2&dump=1` and note which hero it is
+5. open the preset dialog / vessel dialog if you can reach them: `...?label=preset_dialog&dump=1`, and the preset name edit: `...?label=preset_name&dump=1`
+6. close everything, back to the hold: `...?label=hold_again`
+
+Send back the final JSON (the `summary` lines are the key result) and `nr-mod.log` (the `screen:` lines show counts, `hero_byte`, megabytes read and milliseconds).
+
+What the outcomes mean:
+
+* `AntiqueEquipDialog` counts `0` at title and hold, `1` on the relic screens, `0` at `hold_again`: the signal works; `relic_list_open` then follows the screens.
+* `1` at the hold or at `hold_again`: the dialog is cached after closing; the count cannot mean "open" and a field inside the object (state/visible flag) must be found from the dumps.
+* `0` everywhere with `complete: true`: the objects are not in private read/write heap memory, or their first word is not the vtable; send the JSON and say so.
+* `complete: false`: the scan hit its budget; send the `bytes_scanned` and `duration_ms` so the budget can be set from the real size.
+* `hero_byte` changing with the hero you switch to in step 4 (compare with the label names): the byte follows the hero of the screen. If it does not, the dumps of the two relic-screen observations are the way to find a field that does (compare the 0x40 bytes and the `AntiqueStandPresetDialog` words between hero 1 and hero 2).

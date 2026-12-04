@@ -769,6 +769,8 @@ pub struct Requests {
     pub probe: bool,
     /// A fresh relic inventory was requested.
     pub relics: bool,
+    /// A relic-screen scan was requested: (request id, include dumps).
+    pub screen: Option<(u64, bool)>,
 }
 
 /// Link side of the probe: connection state, incoming requests, outgoing
@@ -780,8 +782,8 @@ pub trait Transport {
     fn take_requests(&self) -> Requests;
     /// Queues the snapshot for the app.
     fn send(&self, snapshot: ProbeSnapshot);
-    /// Queues the relic chunks of one scan for the app.
-    fn send_relics(&self, chunks: Vec<ModMessage>);
+    /// Queues messages (relic chunks, screen scan results) for the app.
+    fn send_messages(&self, messages: Vec<ModMessage>);
 }
 
 /// Minimum time between two relic scans.
@@ -804,7 +806,7 @@ pub struct Driver<R, T> {
     last_relics_key: Option<String>,
 }
 
-impl<R: MemoryReader, T: Transport> Driver<R, T> {
+impl<R: crate::screen::AddressSpace, T: Transport> Driver<R, T> {
     /// A driver for the module mapped at `base`. `log` receives one line per
     /// state change.
     pub fn new(reader: R, transport: T, base: u64, log: fn(&str)) -> Self {
@@ -850,6 +852,58 @@ impl<R: MemoryReader, T: Transport> Driver<R, T> {
             self.run_probe(now);
         }
         self.relics_tick(now, connected, requests.relics);
+        if let (true, Some((id, dump))) = (connected, requests.screen) {
+            self.screen_scan(id, dump);
+        }
+    }
+
+    /// Runs one relic-screen scan for the app (read-only, bounded, see
+    /// [`crate::screen`]) and sends its snapshot; when the evidence rule gives
+    /// an answer, also the `Screen` state the app already understands.
+    fn screen_scan(&mut self, request_id: u64, dump: bool) {
+        use crate::screen;
+        let targets = screen::targets(self.base);
+        let stack = screen::own_stack_window();
+        let mut pace = screen::RealPace::new();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            screen::scan(&self.reader, &targets, &[stack], &mut pace)
+        }));
+        let Ok(result) = result else {
+            (self.log)("screen: scan panicked");
+            return;
+        };
+        let hero_byte = match &self.slot {
+            Some(Ok(slot)) => probe(&self.reader, *slot).hero_type,
+            _ => None,
+        };
+        let snapshot = screen::snapshot(&self.reader, &targets, &result, dump, hero_byte);
+        let counts: Vec<String> = snapshot
+            .classes
+            .iter()
+            .map(|c| format!("{}={}", c.class, c.count))
+            .collect();
+        (self.log)(&format!(
+            "screen: {} open={:?} hero_byte={:?} {} MiB in {} ms complete={} {:?}",
+            counts.join(" "),
+            snapshot.relic_list_open,
+            snapshot.hero_byte,
+            snapshot.scan.bytes_scanned >> 20,
+            snapshot.scan.duration_ms,
+            snapshot.scan.complete,
+            snapshot.notes,
+        ));
+        let mut out = Vec::new();
+        if let Some(open) = snapshot.relic_list_open {
+            out.push(ModMessage::Screen {
+                relic_list_open: open,
+                hero_type: snapshot.hero_type,
+            });
+        }
+        out.push(ModMessage::ScreenScan {
+            request_id,
+            snapshot,
+        });
+        self.transport.send_messages(out);
     }
 
     fn run_probe(&mut self, now: Instant) {
@@ -928,7 +982,7 @@ impl<R: MemoryReader, T: Transport> Driver<R, T> {
         }
         self.relics_generation = self.relics_generation.wrapping_add(1);
         self.transport
-            .send_relics(scan.to_chunks(self.relics_generation));
+            .send_messages(scan.to_chunks(self.relics_generation));
     }
 
     fn run(&mut self) -> ProbeSnapshot {
@@ -1823,6 +1877,7 @@ mod tests {
         request: Cell<Requests>,
         sent: RefCell<Vec<ProbeSnapshot>>,
         relics: RefCell<Vec<Vec<ModMessage>>>,
+        screens: RefCell<Vec<Vec<ModMessage>>>,
     }
 
     impl FakeTransport {
@@ -1832,6 +1887,7 @@ mod tests {
                 request: Cell::new(Requests::default()),
                 sent: RefCell::new(Vec::new()),
                 relics: RefCell::new(Vec::new()),
+                screens: RefCell::new(Vec::new()),
             }
         }
     }
@@ -1846,9 +1902,61 @@ mod tests {
         fn send(&self, snapshot: ProbeSnapshot) {
             self.sent.borrow_mut().push(snapshot);
         }
-        fn send_relics(&self, chunks: Vec<ModMessage>) {
-            self.relics.borrow_mut().push(chunks);
+        fn send_messages(&self, messages: Vec<ModMessage>) {
+            // Screen scans are kept apart from relic chunks.
+            if messages
+                .iter()
+                .any(|m| matches!(m, ModMessage::ScreenScan { .. }))
+            {
+                self.screens.borrow_mut().push(messages);
+            } else {
+                self.relics.borrow_mut().push(messages);
+            }
         }
+    }
+
+    impl crate::screen::AddressSpace for Mem {
+        fn region_at(&self, _addr: u64) -> Option<crate::screen::RegionInfo> {
+            None
+        }
+    }
+
+    #[test]
+    fn driver_answers_a_screen_request_with_a_snapshot_and_the_screen_state() {
+        let (m, slot, _) = world();
+        let t = FakeTransport::new();
+        let mut d = Driver::with_slot(m, &t, slot, 0, 0, |_| {});
+        let t0 = Instant::now();
+        d.tick(t0);
+        assert!(t.screens.borrow().is_empty(), "never automatic");
+        t.request.set(Requests {
+            screen: Some((42, true)),
+            ..Requests::default()
+        });
+        d.tick(t0 + Duration::from_secs(1));
+        let sent = t.screens.borrow();
+        assert_eq!(sent.len(), 1);
+        // The synthetic space has no scannable memory: a complete scan with no
+        // hits means "not open", published as the Screen state, plus the
+        // snapshot with the hero byte of the probe chain.
+        assert_eq!(
+            sent[0][0],
+            ModMessage::Screen {
+                relic_list_open: false,
+                hero_type: None
+            }
+        );
+        let ModMessage::ScreenScan {
+            request_id,
+            snapshot,
+        } = &sent[0][1]
+        else {
+            panic!("no snapshot")
+        };
+        assert_eq!(*request_id, 42);
+        assert_eq!(snapshot.hero_byte, Some(4));
+        assert!(snapshot.scan.complete);
+        assert_eq!(snapshot.classes.len(), 5);
     }
 
     const GBASE: u64 = 0x7ff7_0000_0000;
@@ -1883,6 +1991,7 @@ mod tests {
         t.request.set(Requests {
             probe: true,
             relics: false,
+            screen: None,
         });
         d.tick(t0 + Duration::from_secs(6));
         assert_eq!(t.sent.borrow().len(), 2);
@@ -1910,12 +2019,14 @@ mod tests {
         t.request.set(Requests {
             probe: false,
             relics: true,
+            screen: None,
         });
         d.tick(t0 + Duration::from_millis(10_200));
         assert_eq!(t.relics.borrow().len(), 2);
         t.request.set(Requests {
             probe: false,
             relics: true,
+            screen: None,
         });
         d.tick(t0 + Duration::from_millis(10_400));
         assert_eq!(t.relics.borrow().len(), 2, "within one second of the last");
@@ -1935,6 +2046,7 @@ mod tests {
         t.request.set(Requests {
             probe: false,
             relics: true,
+            screen: None,
         });
         let mut d = Driver::new(Mem::new(), &t, 0x1_4000_0000, |_| {});
         d.tick(Instant::now());

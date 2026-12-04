@@ -253,6 +253,79 @@ impl RelicsAssembler {
     }
 }
 
+/// One word read from a candidate dialog object, for diagnosis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenWord {
+    /// Offset from the object start.
+    pub offset: u32,
+    /// The 32-bit value found there.
+    pub value: u32,
+}
+
+/// Live instances of one dialog class found by a [`ScreenSnapshot`] scan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenClass {
+    /// RTTI class name, for example `AntiqueEquipDialog`.
+    pub class: String,
+    /// Number of objects whose first word is this class's vtable.
+    pub count: u32,
+    /// Addresses of the first few (hex strings; at most 8).
+    #[serde(default)]
+    pub addresses: Vec<String>,
+    /// With `dump`: hex of the first 0x40 bytes of the first instance.
+    #[serde(default)]
+    pub dump: Option<String>,
+    /// With `dump`: raw words of the first instance at offsets the ADR names.
+    #[serde(default)]
+    pub words: Vec<ScreenWord>,
+}
+
+/// Cost and coverage of one scan.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenScanInfo {
+    /// How the objects were found (`heap_scan`).
+    pub method: String,
+    /// Bytes of game memory read.
+    pub bytes_scanned: u64,
+    /// Memory regions scanned.
+    pub regions_scanned: u32,
+    /// Chunks that could not be read and were skipped.
+    pub chunks_unreadable: u32,
+    /// Wall time of the scan.
+    pub duration_ms: u64,
+    /// The whole address space was covered within the budget.
+    pub complete: bool,
+    /// Why the scan stopped early (`byte_budget`, `time_budget`).
+    #[serde(default)]
+    pub stopped_by: Option<String>,
+}
+
+/// Result of one read-only scan for the relic screen's dialog objects
+/// (ADR 0007, slice 6, issue #28).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenSnapshot {
+    /// Per dialog class, in a fixed order.
+    #[serde(default)]
+    pub classes: Vec<ScreenClass>,
+    /// Cost and coverage.
+    #[serde(default)]
+    pub scan: ScreenScanInfo,
+    /// The hero byte (`PlayerGameData+0xC7`) at scan time, for comparison.
+    #[serde(default)]
+    pub hero_byte: Option<u8>,
+    /// The derived "relic list open", `None` when the evidence rule gives no
+    /// answer. Published to the app as [`ModMessage::Screen`] only when set.
+    #[serde(default)]
+    pub relic_list_open: Option<bool>,
+    /// The derived hero of the open list; always `None` until a field that
+    /// proves it is verified.
+    #[serde(default)]
+    pub hero_type: Option<u8>,
+    /// Remarks.
+    #[serde(default)]
+    pub notes: Vec<String>,
+}
+
 /// Messages sent by the mod to the app.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -300,6 +373,14 @@ pub enum ModMessage {
     Probe {
         /// What was read.
         snapshot: ProbeSnapshot,
+    },
+    /// Result of a read-only scan for the relic screen's dialog objects,
+    /// answering [`AppMessage::ScreenRequest`].
+    ScreenScan {
+        /// The id of the request this answers.
+        request_id: u64,
+        /// What the scan found.
+        snapshot: ScreenSnapshot,
     },
     /// One chunk of the relic inventory (answer to
     /// [`AppMessage::RelicsRequest`], also sent after a character loads).
@@ -356,6 +437,15 @@ pub enum AppMessage {
     ProbeRequest,
     /// Ask the mod for a fresh relic inventory ([`ModMessage::Relics`]).
     RelicsRequest,
+    /// Ask the mod to scan for the relic screen's dialog objects now (costly,
+    /// a few seconds of background reads; never automatic).
+    ScreenRequest {
+        /// Echoed in [`ModMessage::ScreenScan`].
+        request_id: u64,
+        /// Include raw object dumps.
+        #[serde(default)]
+        dump: bool,
+    },
     /// The app refuses the peer or a message (protocol mismatch, bad token,
     /// unknown message type).
     Refuse {
@@ -372,6 +462,7 @@ const MOD_TYPES: &[&str] = &[
     "apply_result",
     "probe",
     "relics",
+    "screen_scan",
 ];
 const APP_TYPES: &[&str] = &[
     "welcome",
@@ -380,6 +471,7 @@ const APP_TYPES: &[&str] = &[
     "refuse",
     "probe_request",
     "relics_request",
+    "screen_request",
 ];
 
 fn decode<T: DeserializeOwned>(line: &[u8], known: &[&str]) -> Result<T, ProtoError> {
@@ -586,6 +678,56 @@ mod tests {
             other_objects: 7,
             notes: vec!["note".into()],
         }
+    }
+
+    #[test]
+    fn screen_messages_round_trip() {
+        let snap = ScreenSnapshot {
+            classes: vec![ScreenClass {
+                class: "AntiqueEquipDialog".into(),
+                count: 1,
+                addresses: vec!["0x1000".into()],
+                dump: Some("00".repeat(0x40)),
+                words: vec![ScreenWord {
+                    offset: 0x295C,
+                    value: 3,
+                }],
+            }],
+            scan: ScreenScanInfo {
+                method: "heap_scan".into(),
+                bytes_scanned: 1 << 30,
+                regions_scanned: 12,
+                chunks_unreadable: 1,
+                duration_ms: 900,
+                complete: true,
+                stopped_by: None,
+            },
+            hero_byte: Some(3),
+            relic_list_open: Some(true),
+            hero_type: None,
+            notes: vec!["n".into()],
+        };
+        let msg = ModMessage::ScreenScan {
+            request_id: 7,
+            snapshot: snap,
+        };
+        assert_eq!(decode_mod(&encode(&msg).unwrap()).unwrap(), msg);
+        let req = AppMessage::ScreenRequest {
+            request_id: 7,
+            dump: true,
+        };
+        assert_eq!(decode_app(&encode(&req).unwrap()).unwrap(), req);
+        assert_eq!(
+            decode_app(br#"{"type":"screen_request","request_id":1}"#).unwrap(),
+            AppMessage::ScreenRequest {
+                request_id: 1,
+                dump: false
+            }
+        );
+        assert!(matches!(
+            decode_app(br#"{"type":"screen_scan","request_id":1,"snapshot":{}}"#),
+            Err(ProtoError::UnknownType(_))
+        ));
     }
 
     #[test]

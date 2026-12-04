@@ -10,6 +10,7 @@ pub mod guard;
 pub mod link;
 pub mod log;
 pub mod probe;
+pub mod screen;
 pub mod signatures;
 
 /// Mod initialisation, run on the init thread (never under the loader lock).
@@ -168,6 +169,9 @@ mod entry {
                 match m {
                     crate::link::AppMessage::ProbeRequest => out.probe = true,
                     crate::link::AppMessage::RelicsRequest => out.relics = true,
+                    crate::link::AppMessage::ScreenRequest { request_id, dump } => {
+                        out.screen = Some((request_id, dump))
+                    }
                     _ => {}
                 }
             }
@@ -182,7 +186,7 @@ mod entry {
             }
         }
 
-        fn send_relics(&self, chunks: Vec<crate::link::ModMessage>) {
+        fn send_messages(&self, chunks: Vec<crate::link::ModMessage>) {
             if let Ok(guard) = LINK.lock()
                 && let Some(link) = guard.as_ref()
             {

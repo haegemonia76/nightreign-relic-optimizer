@@ -166,6 +166,36 @@ fn main() {
         img.as_ref()
             .is_ok_and(|i| pe_size_of_image(i) == Some(i.len() as u32)),
     );
+    // Heap scan (issue #28): plant a fake object whose first word is a
+    // made-up vtable value and look for exactly that one.
+    {
+        use nr_mod::screen::{RealPace, Target, scan};
+        let fake_base = 0x7ff6_1234_0000u64;
+        let mut object = vec![0u64; 0x2000];
+        object[0x100] = fake_base + 0x40;
+        let targets = [Target::new("Planted", fake_base, 0x40)];
+        let stack = nr_mod::screen::own_stack_window();
+        let found = scan(&r, &targets, &[stack], &mut RealPace::new());
+        say(&format!("heap scan: {:?}", found.info));
+        check(
+            "heap scan finds exactly the planted object",
+            found.hits[0].count == 1,
+        );
+        check(
+            "heap scan reports its address",
+            found.hits[0].addresses == [object.as_ptr() as u64 + 0x100 * 8],
+        );
+        check(
+            "heap scan completes",
+            found.info.complete && found.info.bytes_scanned > 0,
+        );
+        object[0x100] = 0;
+        let again = scan(&r, &targets, &[stack], &mut RealPace::new());
+        check(
+            "scan after clearing finds nothing",
+            again.hits[0].count == 0,
+        );
+    }
     drop((
         slot,
         gdm,
