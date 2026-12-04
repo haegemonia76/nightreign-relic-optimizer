@@ -23,3 +23,13 @@ Going further needs an inline hook or a deeper analysis of Arxan-obfuscated code
 ## Consequences
 
 Issue #28 is closed as not feasible read-only. The `/api/mod/screen*` diagnostics and `nr-app session screen` stay as development tools.
+
+## Verification on the real game (2026-12-04)
+
+Maintainer run, game 1.03.3.0 under me3 0.13.0 / GE-Proton11-7, character at the Hold, Relic Rites closed:
+- Dry run showed the correct old relics per slot for vessel 3006 (the maintainer had just equipped six relics there) and nothing was written. VERIFIED.
+- Real apply without `nr-mod.toml` was refused with the opt-in message and wrote nothing. VERIFIED.
+- Real apply with `allow_apply = true`: seven 4-byte stores, no calls into game code; Relic Rites then showed the new relics; the game stayed stable. VERIFIED (one run).
+- Undo restored the previous relics. VERIFIED.
+- After applying again, saving, quitting and relaunching, the new relics were still equipped (the game persisted the change). VERIFIED (one run).
+Not checked: effect/stat refresh details, applying with the Relic Rites screen open, other heroes and vessel types (universal vessels), repeated applies.
