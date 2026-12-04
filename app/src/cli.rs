@@ -93,7 +93,10 @@ impl Args {
                 "--game-dir" => out.game_dir = Some(value("--game-dir")?.into()),
                 "--save" => out.save = Some(value("--save")?.into()),
                 "--weights" => out.weights = Some(value("--weights")?.into()),
-                "--link-dir" => out.link_dir = Some(value("--link-dir")?.into()),
+                "--link-dir" => {
+                    // Drops `.` components, so `C:\dir\.` (from `%~dp0.` in a .bat) reads `C:\dir`.
+                    out.link_dir = Some(PathBuf::from(value("--link-dir")?).components().collect());
+                }
                 "--link-port" => {
                     let v = value("--link-port")?;
                     out.link_port = v.parse().map_err(|_| format!("invalid port `{v}`"))?;
@@ -392,6 +395,9 @@ mod tests {
             (Some("/g/mods".into()), 4711)
         );
         assert_eq!(link_dir(&a, |_| None), Some("/g/mods".into()));
+        // A trailing `.` (a .bat passing `%~dp0.`) is dropped.
+        let a = parse(&["--link-dir", "/g/mods/."]).unwrap();
+        assert_eq!(a.link_dir, Some("/g/mods".into()));
         assert!(parse(&["--link-dir"]).is_err());
         assert!(parse(&["--link-port", "70000"]).is_err());
     }
