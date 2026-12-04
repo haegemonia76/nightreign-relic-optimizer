@@ -130,8 +130,9 @@ mod entry {
             return false;
         };
         let dir = dll.parent().map(PathBuf::from).unwrap_or_default();
+        let link_path = dir.join(nr_proto::LINK_FILE_NAME);
         let cfg = link::LinkConfig::new(
-            dir.join(nr_proto::LINK_FILE_NAME),
+            link_path.clone(),
             env!("CARGO_PKG_VERSION"),
             image.file_version().unwrap_or_default(),
             build.sha256_hex(),
@@ -139,7 +140,10 @@ mod entry {
         if let Ok(mut slot) = LINK.lock() {
             *slot = Some(link::Link::start(cfg));
         }
-        log::info("link: started");
+        log::info(&format!(
+            "link: started; reads {} (start nr-app with --link-dir pointing at this DLL's folder)",
+            link_path.display()
+        ));
         // 4. Read-only memory probe; it only starts once the link exists and
         //    waits for a connected app before touching game memory.
         crate::probe::spawn(LinkTransport);
