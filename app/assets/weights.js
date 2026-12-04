@@ -17,17 +17,27 @@ function weightsMessage(kind, text) {
 
 async function refreshWeights() {
   const panel = weightsPanel();
-  if (!panel || !panel.open || S.profile === null || !S.hero) return;
+  if (!panel || panel.hidden || S.profile === null || !S.hero) return;
   const token = ++W.token;
   let data;
   try {
     data = await api(`/api/weights/contributions?profile=${S.profile}&hero=${S.hero}&objective=${S.objective}`);
   } catch (e) {
-    if (token === W.token) weightsMessage("error", e.message);
+    if (token === W.token && panel.open) weightsMessage("error", e.message);
     return;
   }
   if (token !== W.token) return;
-  renderWeights(data);
+  const cats = data.rows.filter((r) => r.kind === "category").length;
+  const changed = data.rows.filter((r) => r.overridden).length;
+  document.getElementById("weights-sub").textContent =
+    `${cats} categories \u00b7 ${changed === 0 ? "all at default" : `${changed} changed`}`;
+  if (panel.open) renderWeights(data);
+}
+
+async function sendWeight(row, weight) {
+  await api("/api/weights/override", {
+    hero: S.hero, objective: S.objective, kind: row.kind, key: row.key, weight,
+  });
 }
 
 function renderWeights(data) {
@@ -36,26 +46,32 @@ function renderWeights(data) {
   const where = data.weights.path
     ? `Saved to ${data.weights.path}. Changes apply to ${S.hero} and ${S.objective} only.`
     : "No config directory was found, so weights cannot be saved. Start the app with --weights FILE.";
-  body.append(el("p", { class: "muted", text: where }));
+  body.append(el("p", { class: "muted w-intro", text: where }));
   if (data.weights.error) body.append(el("p", { class: "error", text: data.weights.error }));
   if (data.rows.length === 0) {
     body.append(el("p", { text: "The shown builds have no effects to tune." }));
     return;
   }
+  const overridden = data.rows.filter((r) => r.overridden);
+  const resetAll = el("button", { type: "button", text: "Reset all", title: "Back to the base weights" });
+  resetAll.disabled = !data.editable || overridden.length === 0;
+  resetAll.onclick = async () => {
+    resetAll.disabled = true;
+    try {
+      for (const row of overridden) await sendWeight(row, null);
+    } catch (e) {
+      const err = document.getElementById("weights-error");
+      err.textContent = e.message;
+      err.hidden = false;
+    }
+    showBuilds();
+  };
+  body.append(resetAll);
   // Overridden rows are always listed so they can be reset.
   const shown = W.showAll ? data.rows : data.rows.filter((r, i) => i < WEIGHT_ROWS_SHOWN || r.overridden);
-  const table = el("table", { class: "weights-table" });
-  table.append(el("thead", {}, el("tr", {}, [
-    el("th", { text: "Category / effect" }),
-    el("th", { text: "Contribution" }),
-    el("th", { text: "Base" }),
-    el("th", { text: "Weight" }),
-    el("th", {}),
-  ])));
-  const tbody = el("tbody");
-  for (const row of shown) tbody.append(weightRow(row, data.editable));
-  table.append(tbody);
-  body.append(table);
+  const list = el("div", { class: "w-list" });
+  for (const row of shown) list.append(weightRow(row, data.editable));
+  body.append(list);
   if (data.rows.length > shown.length || W.showAll) {
     const toggle = el("button", {
       type: "button",
@@ -69,30 +85,26 @@ function renderWeights(data) {
 
 function weightRow(row, editable) {
   const isEffect = row.kind === "effect";
-  const label = el("td", {}, [
+  const detail = isEffect
+    ? `effect ${row.key}`
+    : row.effects.length === 0
+      ? "category (not used by the shown builds)"
+      : `category, ${row.effects.length} effect(s): ${row.effects.map((e) => e.name).join(", ")}`;
+  const label = el("div", { class: "w-text", title: detail }, [
     el("div", { class: "w-label", text: row.label }),
-    el("div", {
-      class: "muted w-sub",
-      text: isEffect
-        ? `effect ${row.key}`
-        : row.effects.length === 0
-          ? "category (not used by the shown builds)"
-          : `category, ${row.effects.length} effect(s): ${row.effects.map((e) => e.name).join(", ")}`,
-    }),
+    el("div", { class: "w-sub", text: `Contribution ${fmt(row.contribution)} \u00b7 Base ${fmt(row.base_weight)}` }),
   ]);
   const input = el("input", {
     type: "number", step: "0.1", min: "-1000", max: "1000",
     value: String(row.weight), "aria-label": `Weight of ${row.label}`,
   });
   input.disabled = !editable;
-  const reset = el("button", { type: "button", text: "Reset", title: "Back to the base weight" });
+  const reset = el("button", { type: "button", class: "w-reset", text: "\u21ba", title: "Back to the base weight", "aria-label": `Reset ${row.label}` });
   reset.disabled = !editable || !row.overridden;
   const send = async (weight) => {
     const err = document.getElementById("weights-error");
     try {
-      await api("/api/weights/override", {
-        hero: S.hero, objective: S.objective, kind: row.kind, key: row.key, weight,
-      });
+      await sendWeight(row, weight);
     } catch (e) {
       err.textContent = e.message;
       err.hidden = false;
@@ -113,14 +125,7 @@ function weightRow(row, editable) {
     send(n);
   };
   reset.onclick = () => send(null);
-  const tr = el("tr", { class: row.overridden ? "overridden" : "" }, [
-    label,
-    el("td", { text: fmt(row.contribution) }),
-    el("td", { text: fmt(row.base_weight) }),
-    el("td", {}, input),
-    el("td", {}, reset),
-  ]);
-  return tr;
+  return el("div", { class: `w-row${row.overridden ? " overridden" : ""}` }, [label, input, reset]);
 }
 
 // Refresh the panel whenever app.js re-optimises (hero, profile, objective,

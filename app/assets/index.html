@@ -8,71 +8,147 @@
 <link rel="stylesheet" href="/weights.css">
 </head>
 <body>
-<header>
-  <h1>Nightreign Relic Optimizer</h1>
-  <p class="tagline">Proposes relic builds from the relics you own. Local only: nothing leaves this computer.</p>
-  <p id="mod-status" class="mod-status muted" role="status">Mod: checking...</p>
+<header class="top">
+  <div class="top-inner">
+    <div class="brand">
+      <h1>Nightreign Relic Optimizer</h1>
+      <p class="tagline">Proposes relic builds from the relics you own. Local only: nothing leaves this computer.</p>
+    </div>
+    <nav id="nav" class="seg nav" role="tablist" aria-label="Page">
+      <button type="button" role="tab" data-tab="optimize" aria-selected="true">Optimize</button>
+      <button type="button" role="tab" data-tab="loadouts" aria-selected="false">Loadouts</button>
+    </nav>
+    <p id="mod-status" class="mod-status muted" role="status">Mod: checking...</p>
+  </div>
 </header>
 
-<div id="banners" aria-live="polite"></div>
+<div id="banners" class="wrap" aria-live="polite"></div>
 
-<main>
-  <section id="save-section">
-    <h2>1. Save file</h2>
-    <div class="row">
-      <label for="save-select">Found saves</label>
-      <select id="save-select"></select>
-    </div>
-    <div class="row">
-      <label for="save-path">Or a path</label>
-      <input id="save-path" type="text" spellcheck="false" placeholder="/path/to/NR0000.co2">
-    </div>
-    <div class="row">
-      <button id="load-btn" type="button">Load</button>
-      <button id="refresh-btn" type="button" disabled title="Read the file again, e.g. after playing">Refresh</button>
-      <span id="save-info" class="muted"></span>
-    </div>
-  </section>
+<main id="view-optimize" class="wrap layout">
+  <aside class="side">
+    <details id="setup" class="setup" open>
+      <summary class="side-summary">
+        <span class="side-title">Save, profile and hero</span>
+        <span id="setup-summary" class="side-sub muted"></span>
+      </summary>
+      <section id="save-section" class="card">
+        <h2><span class="badge">1</span>Save file</h2>
+        <div class="field">
+          <label for="save-select">Found saves</label>
+          <select id="save-select"></select>
+        </div>
+        <div class="field">
+          <label for="save-path">Or a path</label>
+          <input id="save-path" type="text" spellcheck="false" placeholder="/path/to/NR0000.co2">
+        </div>
+        <div class="btns">
+          <button id="load-btn" type="button" class="primary">Load</button>
+          <button id="refresh-btn" type="button" disabled title="Read the file again, e.g. after playing">Refresh</button>
+        </div>
+        <p id="save-info" class="muted small"></p>
+      </section>
 
-  <section id="profile-section" hidden>
-    <h2>2. Profile and hero</h2>
-    <div class="row">
-      <label for="profile-select">Profile</label>
-      <select id="profile-select"></select>
-    </div>
-    <div class="row">
-      <label for="hero-select">Hero</label>
-      <select id="hero-select"></select>
-      <button id="game-hero-btn" type="button" hidden title="Take the hero the game currently shows">Use game hero</button>
-      <span id="hero-source" class="muted"></span>
-      <span id="hero-info" class="muted"></span>
-    </div>
-    <div class="row">
-      <label for="vessel-select">Vessel</label>
-      <select id="vessel-select"></select>
-      <span id="vessel-chips" class="chips"></span>
-      <span id="vessel-info" class="muted"></span>
-    </div>
-  </section>
+      <section id="profile-section" class="card" hidden>
+        <h2><span class="badge">2</span>Profile and hero</h2>
+        <div class="field">
+          <label for="profile-select">Profile</label>
+          <select id="profile-select"></select>
+        </div>
+        <div class="field">
+          <label for="hero-select">Hero</label>
+          <select id="hero-select"></select>
+          <div class="inline-note">
+            <button id="game-hero-btn" type="button" hidden title="Take the hero the game currently shows">Use game hero</button>
+            <span id="hero-source" class="muted small"></span>
+            <span id="hero-info" class="muted small"></span>
+          </div>
+        </div>
+        <div class="field">
+          <label for="vessel-select">Vessel</label>
+          <div class="vessel-field">
+            <span id="vessel-chips" class="chips"></span>
+            <select id="vessel-select"></select>
+          </div>
+          <p id="vessel-info" class="muted small"></p>
+        </div>
+        <p id="profile-counts" class="muted small"></p>
+      </section>
+    </details>
 
-  <section id="results-section" hidden>
-    <h2>3. Builds</h2>
-    <div id="tabs" role="tablist">
+    <details id="weights-panel" class="weights-card" hidden>
+      <summary class="side-summary">
+        <span class="gear" aria-hidden="true">&#9881;</span>
+        <span class="side-text">
+          <span class="side-title">Tune weights</span>
+          <span id="weights-sub" class="side-sub muted"></span>
+        </span>
+        <span class="chev" aria-hidden="true"></span>
+      </summary>
+      <div id="weights-body"></div>
+    </details>
+  </aside>
+
+  <section id="results-section" class="card main-card" hidden>
+    <h2><span class="badge">3</span>Builds</h2>
+    <div id="tabs" class="seg" role="tablist" aria-label="Objective">
       <button type="button" role="tab" data-objective="damage" aria-selected="true">Damage</button>
       <button type="button" role="tab" data-objective="survivability" aria-selected="false">Survivability</button>
       <button type="button" role="tab" data-objective="support" aria-selected="false">Support</button>
+      <button type="button" role="tab" data-objective="exploration" aria-selected="false" disabled title="Coming soon">Exploration</button>
     </div>
-    <div class="row">
-      <label class="wide"><input type="checkbox" id="dry-run" checked> Dry run: the mod only checks the build and shows what it would change; nothing is written</label>
+    <div class="target-row">
+      <label for="target-select">Target</label>
+      <select id="target-select" disabled title="Coming soon">
+        <option>No specific target (general purpose)</option>
+      </select>
+      <span class="muted target-hint">Optionally tune builds to a Nightlord&rsquo;s weaknesses and resistances.</span>
     </div>
-    <p class="muted path-note">To apply in game: close the Relic Rites screen and stay in the Hold, then press <strong>Apply in game</strong>. The build replaces the chosen vessel's current relics in the running game (and makes it the hero's current vessel); the game saves it at its next save. A real apply also needs <code>allow_apply = true</code> in <code>nr-mod.toml</code> next to <code>nr_mod.dll</code> (see docs/mod-apply.md).</p>
-    <div class="row">
-      <button type="button" id="undo-btn" disabled>Undo last in-game apply</button>
-      <span id="undo-result" class="game-result" role="status"></span>
+    <div id="game-banner"></div>
+    <div class="panel dry-panel">
+      <div class="dry-row">
+        <label class="check"><input type="checkbox" id="dry-run" checked><span class="box" aria-hidden="true"></span><strong>Dry run</strong></label>
+        <span class="muted">The mod only checks the build and shows what it would change; nothing is written.</span>
+      </div>
+      <div class="undo-row">
+        <button type="button" id="undo-btn" class="quiet" disabled>Undo last in-game apply</button>
+        <span id="undo-result" class="game-result" role="status"></span>
+      </div>
+      <p class="muted notes">To apply in game: close the Relic Rites screen and stay in the Hold, then press <strong>Apply in game</strong>. The build replaces the chosen vessel&rsquo;s current relics in the running game; the game saves it at its next save. A real apply also needs <code>allow_apply = true</code> in <code>nr-mod.toml</code> next to <code>nr_mod.dll</code> (see docs/mod-apply.md). <strong>Add preset to save</strong> edits the <code>.co2</code> file while the game is closed (backup first). The <code>.sl2</code> is never modified.</p>
     </div>
-    <p class="muted path-note"><strong>Add preset to save</strong> edits the <code>.co2</code> file while the game is closed (backup first). <strong>Apply in game</strong> goes through the in-game mod and leaves the save file alone. <code>.sl2</code> is never modified by either.</p>
+    <div id="build-tabs" class="build-tabs" role="tablist" aria-label="Build"></div>
     <div id="results"></div>
-    <details id="weights-panel"><summary>Tune weights</summary><div id="weights-body"></div></details>
+    <div id="legend"></div>
+  </section>
+
+  <div id="actions" class="actions">
+    <p id="game-why" class="muted small game-why"></p>
+    <label class="check bar-only"><input type="checkbox" id="dry-run-bar" checked><span class="box" aria-hidden="true"></span><span>Dry run <span class="muted hide-sm">&middot; nothing is written</span></span></label>
+    <div class="act-btns">
+      <button type="button" id="apply-btn" class="primary">Apply in game</button>
+      <button type="button" id="preset-btn">Add preset<span class="hide-sm"> to save</span>...</button>
+      <button type="button" id="undo-btn-bar" class="quiet bar-only" disabled>Undo</button>
+    </div>
+    <div id="apply-result" class="game-result" role="status"></div>
+  </div>
+</main>
+
+<main id="view-loadouts" class="wrap loadouts" hidden>
+  <aside class="card hero-list" aria-label="Characters">
+    <h2 class="eyebrow">Characters</h2>
+    <div id="lo-heroes" class="hero-items"></div>
+  </aside>
+  <section class="lo-main">
+    <div class="lo-head">
+      <div>
+        <h2 id="lo-title" class="lo-title">Existing configurations</h2>
+        <p class="muted">What each vessel currently holds, read from your save. Nothing is changed here.</p>
+      </div>
+      <div id="lo-tabs" class="seg" role="tablist" aria-label="Configurations">
+        <button type="button" role="tab" data-lo="vessels" aria-selected="true">Vessels</button>
+        <button type="button" role="tab" data-lo="presets" aria-selected="false">Saved presets</button>
+      </div>
+    </div>
+    <div id="lo-body"></div>
   </section>
 </main>
 
@@ -87,22 +163,23 @@
       <li>Use offline or Seamless Co-op only, never with Easy Anti-Cheat enabled. Editing saves can get an online account banned.</li>
       <li>Existing vessel loadouts are left alone; a new preset is added.</li>
     </ul>
-    <div class="row">
+    <div class="field">
       <label for="preset-name">Preset name</label>
       <input id="preset-name" type="text" maxlength="18" required>
     </div>
     <p id="apply-error" class="error" hidden></p>
-    <div class="row buttons">
+    <div class="btns buttons">
       <button type="button" id="apply-cancel">Cancel</button>
       <button type="submit" id="apply-confirm" class="danger">Add preset</button>
     </div>
   </form>
 </dialog>
 
-<footer>
+<footer class="wrap">
   <p>Not affiliated with FromSoftware or Bandai Namco. Keep your own backups.</p>
 </footer>
 <script src="/app.js"></script>
 <script src="/weights.js"></script>
+<script src="/loadouts.js"></script>
 </body>
 </html>

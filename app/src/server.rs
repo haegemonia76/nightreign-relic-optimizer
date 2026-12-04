@@ -21,6 +21,7 @@ const INDEX_HTML: &str = include_str!("../assets/index.html");
 const APP_JS: &str = include_str!("../assets/app.js");
 const STYLE_CSS: &str = include_str!("../assets/style.css");
 const WEIGHTS_JS: &str = include_str!("../assets/weights.js");
+const LOADOUTS_JS: &str = include_str!("../assets/loadouts.js");
 const WEIGHTS_CSS: &str = include_str!("../assets/weights.css");
 
 /// Largest accepted request body.
@@ -204,6 +205,13 @@ fn api(state: &mut AppState, req: &HttpRequest) -> Result<Value, ApiError> {
             };
             state.builds_for(profile, hero, objective, vessel)
         }
+        ("GET", "/api/loadouts") => {
+            let profile = profile_param(&req.query)?;
+            let hero = query_param(&req.query, "hero")
+                .and_then(|h| parse_hero(&h))
+                .ok_or_else(|| bad("`hero` must be a hero key or a number from 1 to 10"))?;
+            state.loadouts(profile, hero)
+        }
         ("POST", "/api/apply") => {
             let body = parse_body(req)?;
             state.apply(&body)
@@ -238,6 +246,7 @@ fn api(state: &mut AppState, req: &HttpRequest) -> Result<Value, ApiError> {
             | "/api/load"
             | "/api/heroes"
             | "/api/builds"
+            | "/api/loadouts"
             | "/api/apply"
             | "/api/mod/apply"
             | "/api/mod/undo"
@@ -277,6 +286,7 @@ pub fn route(state: &mut AppState, req: &HttpRequest, port: u16) -> HttpResponse
         "/app.js" => HttpResponse::asset("text/javascript; charset=utf-8", APP_JS),
         "/style.css" => HttpResponse::asset("text/css; charset=utf-8", STYLE_CSS),
         "/weights.js" => HttpResponse::asset("text/javascript; charset=utf-8", WEIGHTS_JS),
+        "/loadouts.js" => HttpResponse::asset("text/javascript; charset=utf-8", LOADOUTS_JS),
         "/weights.css" => HttpResponse::asset("text/css; charset=utf-8", WEIGHTS_CSS),
         _ => HttpResponse::error(&ApiError::new(404, "not_found", "not found")),
     }
@@ -504,6 +514,16 @@ mod tests {
         assert_eq!(r.status, 400);
         let r = route(&mut st, &get("/api/builds", "hero=3"), 7878);
         assert_eq!(r.status, 400);
+        let r = route(
+            &mut st,
+            &get("/api/loadouts", "profile=0&hero=nobody"),
+            7878,
+        );
+        assert_eq!(r.status, 400);
+        let r = route(&mut st, &get("/api/loadouts", "profile=0&hero=3"), 7878);
+        assert_eq!(r.status, 409);
+        let r = route(&mut st, &post("/api/loadouts", "{}"), 7878);
+        assert_eq!(r.status, 405);
         let r = route(
             &mut st,
             &get("/api/builds", "profile=0&hero=3&objective=tank"),

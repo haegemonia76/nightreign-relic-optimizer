@@ -18,10 +18,19 @@ const S = {
   heroSource: "manual", // "game" while the hero was taken from the mod, else "manual"
   gameHeroPending: false, // take the game hero when the hero list is next built (first connect)
   wasConnected: false,    // mod connection seen by the last state poll
-  gameUpdaters: [],       // one per rendered build card: refreshes its Apply in game button
+  tab: "optimize",  // "optimize" | "loadouts"
+  data: null,       // last /api/builds response
+  buildIdx: 0,      // selected build tab
+  current: null,    // {build, hero} behind the Apply in game / Add preset buttons
 };
 
 const $ = (id) => document.getElementById(id);
+
+// The Apply in game / Add preset buttons live inside the shown build card and
+// are parked in the page while no card is shown, so that they stay reachable.
+function parkActions() {
+  $("view-optimize").append($("actions"));
+}
 
 function el(tag, props = {}, children = []) {
   const node = document.createElement(tag);
@@ -68,15 +77,15 @@ function renderBanners() {
   const box = $("banners");
   box.replaceChildren();
   const st = S.state;
+  $("game-banner").replaceChildren(...(st && st.game_running
+    ? [banner("warn", "Nightreign appears to be running. Close the game before applying a build; the game may overwrite changes.")]
+    : []));
   if (S.notice) box.append(banner("info", S.notice));
   if (!st) return;
   if (!st.install) {
     box.append(banner("error", "No Nightreign install found. Start nr-app with --game-dir pointing at the Game folder."));
   } else if (!st.game_data.ready) {
     box.append(banner("error", `Game data could not be read: ${st.game_data.error}`));
-  }
-  if (st.game_running) {
-    box.append(banner("warn", "Nightreign appears to be running. Close the game before applying a build; the game may overwrite changes."));
   }
   if (st.saves.length === 0) {
     box.append(banner("info", "No save file found automatically. Enter the path of NR0000.sl2 or NR0000.co2 below."));
@@ -98,14 +107,18 @@ function renderBanners() {
   }
 }
 
+function shortSteamId(id) {
+  return id.length > 9 ? `${id.slice(0, 4)}\u2026${id.slice(-4)}` : id;
+}
+
 function renderSaves() {
   const sel = $("save-select");
   sel.replaceChildren();
   for (const s of S.state.saves) {
-    const id = s.steam_id ? `Steam ${s.steam_id}` : "Steam ?";
-    const label = `${s.kind.toUpperCase()}${s.writable ? "" : " (read-only)"} - ${id} - ${when(s.modified)} - ${s.path}`;
-    const o = el("option", { value: s.path, text: label });
-    sel.append(o);
+    const id = s.steam_id ? `Steam ${shortSteamId(String(s.steam_id))}` : "Steam ?";
+    const day = s.modified ? new Date(s.modified * 1000).toLocaleDateString() : "unknown date";
+    const label = `${s.kind.toUpperCase()}${s.writable ? "" : " (read-only)"} \u00b7 ${id} \u00b7 ${day}`;
+    sel.append(el("option", { value: s.path, text: label, title: s.path }));
   }
   sel.onchange = () => { $("save-path").value = sel.value; };
   if (S.state.saves.length) $("save-path").value = sel.value;
@@ -142,24 +155,52 @@ function renderLoaded(prev) {
   const l = S.loaded;
   $("refresh-btn").disabled = !l;
   $("save-info").textContent = l
-    ? `${l.kind.toUpperCase()}, modified ${when(l.modified)}, ${l.profiles.length} profile(s)`
+    ? `${l.kind.toUpperCase()} \u00b7 modified ${when(l.modified)} \u00b7 ${l.profiles.length} profile${l.profiles.length === 1 ? "" : "s"}`
     : "";
   $("profile-section").hidden = !l || l.profiles.length === 0;
   $("results-section").hidden = $("profile-section").hidden;
-  if ($("profile-section").hidden) return;
+  $("weights-panel").hidden = $("profile-section").hidden;
+  if ($("profile-section").hidden) {
+    $("profile-counts").textContent = "";
+    updateSetupSummary();
+    showLoadouts();
+    return;
+  }
 
   const sel = $("profile-select");
   sel.replaceChildren();
   for (const p of l.profiles) {
     sel.append(el("option", {
       value: String(p.index),
-      text: `Profile ${p.index + 1}: ${p.player_name || "(unnamed)"} - ${p.relics} relics (${p.normal_relics} normal, ${p.deep_relics} deep), ${p.presets_used} presets`,
+      text: `Profile ${p.index + 1}: ${p.player_name || "(unnamed)"} \u00b7 ${p.relics} relics`,
     }));
   }
   const keep = l.profiles.find((p) => p.index === prev.profile);
   S.profile = keep ? keep.index : l.profiles[0].index;
   sel.value = String(S.profile);
+  renderProfileCounts();
   loadHeroes(prev.hero);
+}
+
+function renderProfileCounts() {
+  const p = S.loaded && S.loaded.profiles.find((x) => x.index === S.profile);
+  $("profile-counts").textContent = p
+    ? `${p.normal_relics} normal \u00b7 ${p.deep_relics} deep \u00b7 ${p.presets_used} presets`
+    : "";
+}
+
+// One line for the collapsed setup section on small screens.
+function updateSetupSummary() {
+  const parts = [];
+  if (S.loaded) {
+    parts.push(S.loaded.kind.toUpperCase());
+    if (S.profile !== null) parts.push(`Profile ${S.profile + 1}`);
+    const h = S.heroes.find((x) => x.key === S.hero);
+    if (h) parts.push(h.name);
+    const v = $("vessel-select");
+    if (v.selectedOptions.length && S.vessel !== "best") parts.push(v.selectedOptions[0].dataset.name || "");
+  }
+  $("setup-summary").textContent = parts.filter(Boolean).join(" \u00b7 ");
 }
 
 async function loadHeroes(preferred) {
@@ -202,7 +243,11 @@ async function showBuilds() {
     S.vesselScope = scope;
     S.vessel = "best";
   }
-  S.gameUpdaters = [];
+  S.current = null;
+  S.data = null;
+  parkActions();
+  clearBuildChrome();
+  updateGameButtons();
   if (S.state && !S.state.game_data.ready) {
     box.replaceChildren(banner("error", "Builds need the game data, which could not be loaded (see above)."));
     return;
@@ -223,42 +268,76 @@ async function showBuilds() {
     return;
   }
   if (token !== S.buildToken) return;
+  S.data = data;
+  S.buildIdx = 0;
   renderVessels(data.vessels);
+  renderBuilds();
+}
+
+function clearBuildChrome() {
+  $("build-tabs").replaceChildren();
+  $("legend").replaceChildren();
+  $("apply-result").replaceChildren();
+}
+
+// The notices, build tabs, selected build and legend of S.data.
+function renderBuilds() {
+  const data = S.data;
+  const box = $("results");
+  parkActions();
   box.replaceChildren();
+  clearBuildChrome();
+  S.current = null;
   const result = data.results[0];
   if (!data.hero_in_profile) {
     box.append(banner("warn", `${data.hero.name} has no loadout in this profile, so no vessels are known for it.`));
   }
   if (data.ownership_note) box.append(banner("warn", data.ownership_note));
-  box.append(legend(data.colour_legend || []));
   if (result.builds.length === 0) {
     box.append(el("p", {
       text: data.vessel
         ? "No builds: none of your relics can be placed in this vessel for this objective."
         : "No builds: no usable vessel and relic combination was found for this hero and objective.",
     }));
+    updateGameButtons();
     return;
   }
   if (data.vessel && result.builds.some((b) => b.slots.some((s) => s.empty))) {
     box.append(banner("warn", "This vessel has fewer matching relics than slots, so the builds below leave some slots empty."));
   }
-  for (const b of result.builds) box.append(card(b, data.hero));
+  const tabs = $("build-tabs");
+  result.builds.forEach((b, i) => {
+    const t = el("button", { type: "button", role: "tab", "aria-selected": String(i === S.buildIdx) }, [
+      el("span", { text: `Build #${b.rank}` }),
+      el("b", { text: fmt(b.score) }),
+    ]);
+    t.onclick = () => { S.buildIdx = i; renderBuilds(); };
+    tabs.append(t);
+  });
+  const build = result.builds[S.buildIdx];
+  S.current = { build, hero: data.hero };
+  box.append(card(build));
+  $("legend").replaceChildren(legend(data.colour_legend || []));
+  const writable = S.loaded && S.loaded.writable;
+  $("preset-btn").disabled = !writable;
+  $("preset-btn").title = writable ? "" : "Read-only save (.sl2): builds can only be added to .co2";
+  updateGameButtons();
 }
 
 // Fills the Vessel select from the builds response: "Best of all vessels",
 // then the hero's vessels grouped into hero and universal ones.
 function renderVessels(vessels) {
   const sel = $("vessel-select");
-  sel.replaceChildren(el("option", { value: "best", text: "Best of all vessels" }));
+  sel.replaceChildren(el("option", { value: "best", text: "Best of all vessels", "data-name": "Best vessel" }));
   for (const [label, universal] of [["Hero vessels", false], ["Universal vessels", true]]) {
     const list = vessels.filter((v) => v.universal === universal);
     if (list.length === 0) continue;
     sel.append(el("optgroup", { label }, list.map((v) => {
       const owned = v.ownership === "owned";
-      const equipped = v.equipped > 0 ? ` - ${v.equipped} relic(s) equipped` : "";
       return el("option", {
         value: String(v.vessel_id),
-        text: `${v.label}${owned ? equipped : " (ownership unknown)"}`,
+        text: `${v.label}${owned ? "" : " (ownership unknown)"}`,
+        "data-name": v.label,
         ...(owned ? {} : { disabled: "" }),
       });
     })));
@@ -268,7 +347,10 @@ function renderVessels(vessels) {
   $("vessel-chips").replaceChildren(...(chosen
     ? [...chosen.slot_colours.normal.map((c) => colourChip(c, false)), ...chosen.slot_colours.deep.map((c) => colourChip(c, true))]
     : []));
-  $("vessel-info").textContent = chosen ? `${chosen.equipped} of 6 slots equipped in the save` : "";
+  $("vessel-info").textContent = chosen
+    ? `${chosen.equipped} of 6 slots equipped in the save`
+    : `Builds are optimized for one vessel at a time. \u201cBest of all vessels\u201d lets the tool pick the best of ${vessels.filter((v) => v.ownership === "owned").length} usable vessels.`;
+  updateSetupSummary();
 }
 
 function colourChip(c, deep) {
@@ -282,39 +364,22 @@ function legend(colours) {
     el("span", { text: c.label }),
   ]));
   const hint = "A relic fits a slot of its own colour; Any slots accept every colour. Circles are normal slots, squares deep slots.";
-  return el("div", { class: "legend muted", title: hint }, [el("span", { text: "Slot colours:" }), ...items]);
+  return el("div", { class: "legend muted", title: hint }, [el("span", { text: "Slot colours" }), ...items]);
 }
 
-function card(b, hero) {
+function card(b) {
   const chips = el("span", { class: "chips" }, [
     ...b.slot_colours.normal.map((c) => colourChip(c, false)),
     ...b.slot_colours.deep.map((c) => colourChip(c, true)),
   ]);
-  const head = el("div", { class: "card-head" }, [
+  const head = el("div", { class: "build-head" }, [
     el("span", { class: "rank", text: `#${b.rank}` }),
     el("span", { class: "vessel", text: b.vessel_label }),
     chips,
-    el("span", { class: "score", text: `Score ${fmt(b.score)}` }),
+    el("span", { class: "score" }, [el("span", { text: "Score" }), el("b", { text: fmt(b.score) })]),
   ]);
   const slots = el("div", { class: "slots" }, b.slots.map(slotView));
-  const save = el("button", { type: "button", text: "Add preset to save..." });
-  const writable = S.loaded && S.loaded.writable;
-  save.disabled = !writable;
-  if (!writable) save.title = "Read-only save (.sl2): builds can only be added to .co2";
-  save.onclick = () => openApply(b, hero);
-  const game = el("button", { type: "button", text: "Apply in game" });
-  const why = el("span", { class: "muted game-why" });
-  const result = el("div", { class: "game-result", role: "status" });
-  game.onclick = () => applyInGame(b, hero, game, result);
-  S.gameUpdaters.push(() => {
-    const { block, warn } = gameApplyState(hero);
-    game.disabled = !!block;
-    game.title = block || warn || "Apply this build through the in-game mod";
-    why.textContent = block || warn || "";
-  });
-  const foot = el("div", { class: "card-foot" }, [save, game, why]);
-  S.gameUpdaters[S.gameUpdaters.length - 1]();
-  return el("div", { class: "card" }, [head, slots, foot, result]);
+  return el("div", { class: "build" }, [head, slots, $("actions")]);
 }
 
 function slotView(s) {
@@ -330,7 +395,7 @@ function slotView(s) {
   ]);
   const list = el("ul", {}, s.effects.map((e) => {
     const cls = [e.curse ? "curse" : "", e.stacked && !e.inert ? "stacked" : "", e.inert ? "inert" : ""].join(" ").trim();
-    const pts = e.inert ? "inactive for this hero" : e.stacked ? `${fmt(e.counted)} (base ${fmt(e.score)}, does not stack)` : fmt(e.counted);
+    const pts = e.inert ? "\u2014" : e.stacked ? `${fmt(e.counted)} (base ${fmt(e.score)}, does not stack)` : fmt(e.counted);
     return el("li", { class: cls }, [
       el("span", {
         class: e.description ? "label has-tip" : "label",
@@ -338,10 +403,11 @@ function slotView(s) {
         title: e.inert ? "Restricted to another hero; the relic can still be equipped but this effect is not counted." : (e.description || ""),
       }),
       el("span", { class: "pts", text: pts }),
+      e.inert ? el("span", { class: "sub", text: "Inactive for this hero" }) : null,
     ]);
   }));
   const also = (s.also_on || []).length
-    ? el("div", { class: "also-on muted", text: `Also equipped on: ${s.also_on.map((h) => h.name).join(", ")}` })
+    ? el("div", { class: "also-on", text: `Also equipped on: ${s.also_on.map((h) => h.name).join(", ")}` })
     : null;
   return el("div", { class: "slot" }, [head, list, also]);
 }
@@ -406,28 +472,29 @@ function renderModStatus() {
   const box = $("mod-status");
   if (!m) { box.textContent = ""; return; }
   let kind = "muted";
-  let text;
+  const parts = [];
   if (m.status === "unavailable") {
     kind = "warn";
-    text = `Mod: link not running${m.link.error ? ` (${m.link.error})` : ""}`;
+    parts.push(`Mod: link not running${m.link.error ? ` (${m.link.error})` : ""}`);
   } else if (m.status === "eac") {
     kind = "warn";
-    text = `Mod: Easy Anti-Cheat detected (${m.eac.components.join(", ")}); Apply in game is disabled`;
+    parts.push(`Mod: Easy Anti-Cheat detected (${m.eac.components.join(", ")}); Apply in game is disabled`);
   } else if (m.connected) {
     kind = "ok";
-    text = `Mod: connected (mod ${m.mod_version}, game ${m.game_version})`;
-    if (m.hero) text += `; selected hero (game): ${m.hero.name}`;
-    if (m.character_loaded === true) text += "; character loaded";
-    else if (m.character_loaded === false) text += "; no character loaded yet";
+    parts.push("Mod connected", `mod ${m.mod_version}`);
+    parts.push(el("span", { class: "hide-sm", text: `game ${m.game_version}` }));
+    if (m.hero) parts.push(`game hero ${m.hero.name}`);
+    if (m.character_loaded === true) parts.push("character loaded");
+    else if (m.character_loaded === false) parts.push("no character loaded yet");
   } else {
-    text = `Mod: waiting for the game (link file ${m.link.file || "?"})`;
+    parts.push(`Mod: waiting for the game (link file ${m.link.file || "?"})`);
   }
   if (m.eac.status === "unknown") {
     kind = kind === "ok" ? "warn" : kind;
-    text += "; could not check for Easy Anti-Cheat";
+    parts.push("could not check for Easy Anti-Cheat");
   }
   box.className = `mod-status ${kind}`;
-  box.textContent = text;
+  box.replaceChildren(el("span", { class: "mod-text" }, parts.map((p) => (typeof p === "string" ? el("span", { text: p }) : p))));
   if (m.build_hash) box.title = `build ${m.build_hash}`;
   else box.removeAttribute("title");
 }
@@ -464,7 +531,7 @@ function useGameHero() {
 // `block` is the reason it is not, `warn` something to be aware of.
 function gameApplyState(hero) {
   const m = modState();
-  const dry = $("dry-run").checked;
+  const dry = dryRun();
   if (!m || m.status === "unavailable") return { block: "The mod link is not running." };
   if (!m.connected) return { block: "The mod is not connected: start the game through me3 with the mod." };
   if (m.eac.status === "running") return { block: "Easy Anti-Cheat detected: Apply in game is disabled." };
@@ -476,8 +543,24 @@ function gameApplyState(hero) {
   return {};
 }
 
+function dryRun() {
+  return $("dry-run").checked;
+}
+
+// Apply in game works on the build shown in the selected build tab.
 function updateGameButtons() {
-  for (const f of S.gameUpdaters) f();
+  const btn = $("apply-btn");
+  const why = $("game-why");
+  if (!S.current) {
+    btn.disabled = true;
+    btn.title = "";
+    why.textContent = "";
+    return;
+  }
+  const { block, warn } = gameApplyState(S.current.hero);
+  btn.disabled = !!block;
+  btn.title = block || warn || "Apply this build through the in-game mod";
+  why.textContent = block || warn || "";
 }
 
 // Shows an apply plan: hero, vessel and the old -> new relic per slot.
@@ -508,7 +591,7 @@ function changesSentence(r, label) {
 }
 
 async function applyInGame(build, hero, btn, out) {
-  const dry = $("dry-run").checked;
+  const dry = dryRun();
   if (!dry && !window.confirm(
     `Apply ${hero.name}, ${build.vessel_label} in the running game?\n\n` +
     "This REPLACES the relics currently in that vessel in the game's memory and makes it the hero's current vessel. " +
@@ -556,6 +639,7 @@ async function undoInGame() {
   const out = $("undo-result");
   if (!window.confirm("Restore what the last in-game apply changed? (Only works while the game has not changed that vessel since.)")) return;
   $("undo-btn").disabled = true;
+  $("undo-btn-bar").disabled = true;
   out.className = "game-result";
   out.textContent = "Waiting for the game...";
   try {
@@ -572,9 +656,12 @@ async function undoInGame() {
 
 function updateUndoButton() {
   const m = modState();
-  const btn = $("undo-btn");
-  btn.disabled = !(m && m.connected && m.undo_available && m.eac.status === "not_running");
-  btn.title = btn.disabled ? "Nothing to undo (or the mod is not connected)" : "Restore the vessel as it was before the last in-game apply";
+  const off = !(m && m.connected && m.undo_available && m.eac.status === "not_running");
+  const title = off ? "Nothing to undo (or the mod is not connected)" : "Restore the vessel as it was before the last in-game apply";
+  for (const id of ["undo-btn", "undo-btn-bar"]) {
+    $(id).disabled = off;
+    $(id).title = title;
+  }
 }
 
 // Polls the state so the Mod line, the game hero and the Apply in game
@@ -599,7 +686,7 @@ async function refreshState() {
 function wire() {
   $("load-btn").onclick = () => loadSave(false);
   $("refresh-btn").onclick = () => loadSave(true);
-  $("profile-select").onchange = (ev) => { S.profile = Number(ev.target.value); loadHeroes(S.hero); };
+  $("profile-select").onchange = (ev) => { S.profile = Number(ev.target.value); renderProfileCounts(); loadHeroes(S.hero); };
   $("hero-select").onchange = (ev) => {
     S.hero = ev.target.value;
     S.heroSource = "manual";
@@ -612,8 +699,21 @@ function wire() {
     showBuilds();
   };
   $("game-hero-btn").onclick = useGameHero;
-  $("dry-run").onchange = updateGameButtons;
+  for (const [id, other] of [["dry-run", "dry-run-bar"], ["dry-run-bar", "dry-run"]]) {
+    $(id).onchange = () => { $(other).checked = $(id).checked; updateGameButtons(); };
+  }
   $("undo-btn").onclick = undoInGame;
+  $("undo-btn-bar").onclick = undoInGame;
+  $("apply-btn").onclick = () => {
+    if (S.current) applyInGame(S.current.build, S.current.hero, $("apply-btn"), $("apply-result"));
+  };
+  $("preset-btn").onclick = () => {
+    if (S.current) openApply(S.current.build, S.current.hero);
+  };
+  const setup = window.matchMedia("(max-width: 700px)");
+  const syncSetup = () => { $("setup").open = !setup.matches; };
+  syncSetup();
+  setup.addEventListener("change", syncSetup);
   for (const tab of document.querySelectorAll("#tabs button")) {
     tab.onclick = () => {
       S.objective = tab.dataset.objective;
