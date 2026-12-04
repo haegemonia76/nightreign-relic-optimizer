@@ -24,6 +24,15 @@ use crate::modlink::CaptureRecord;
 /// Most candidates listed per object (and per pointer-like list).
 const TOP: usize = 20;
 
+/// Identity of a captured object across captures: its stack key when it has
+/// one (stable although stack addresses move), else class and address (the
+/// pooled heap objects do not move).
+pub fn ident(o: &CapturedObject) -> String {
+    o.key
+        .clone()
+        .unwrap_or_else(|| format!("{}@{:#x}", o.class, o.address))
+}
+
 /// What the caller knows about the two sets, for scoring.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Hints {
@@ -57,8 +66,10 @@ pub struct Candidate {
 pub struct ObjectDiff {
     /// Class name.
     pub class: String,
-    /// Address, hex.
+    /// Address, hex (in the first capture of set A).
     pub address: String,
+    /// Identity key of a stack-resident object.
+    pub key: Option<String>,
     /// Words compared (all captures of both sets cover them).
     pub words_compared: usize,
     /// Words that vary within set A.
@@ -160,16 +171,14 @@ pub fn diff<'a>(a: &[&'a CaptureRecord], b: &[&'a CaptureRecord], hints: &Hints)
         .collect();
     for obj in &first_a.snapshot.objects {
         let find = |c: &&'a CaptureRecord| -> Option<&'a CapturedObject> {
-            c.snapshot
-                .objects
-                .iter()
-                .find(|o| o.class == obj.class && o.address == obj.address)
+            c.snapshot.objects.iter().find(|o| ident(o) == ident(obj))
         };
         let sa: Vec<_> = a.iter().map(find).collect();
         let sb: Vec<_> = b.iter().map(find).collect();
         let mut d = ObjectDiff {
             class: obj.class.clone(),
             address: format!("{:#x}", obj.address),
+            key: obj.key.clone(),
             words_compared: 0,
             noise_a: 0,
             noise_b: 0,
@@ -266,6 +275,125 @@ pub fn diff<'a>(a: &[&'a CaptureRecord], b: &[&'a CaptureRecord], hints: &Hints)
     report
 }
 
+/// One cell of the presence matrix: in how many captures of a label a stack
+/// object was seen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PresenceCell {
+    /// The label.
+    pub label: String,
+    /// Captures of the label containing the object.
+    pub present: usize,
+    /// Captures of the label.
+    pub of: usize,
+}
+
+/// One stack-resident object across the labels.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PresenceRow {
+    /// Identity key without the `#obj`/`#win` suffix.
+    pub key: String,
+    /// Class name.
+    pub class: String,
+    /// One cell per label, in label order.
+    pub cells: Vec<PresenceCell>,
+    /// `every label`, `no label` or the labels where it was seen.
+    pub seen_in: String,
+}
+
+/// The presence matrix of stack-resident objects.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Presence {
+    /// Labels, in order of first appearance.
+    pub labels: Vec<String>,
+    /// One row per stack object key.
+    pub rows: Vec<PresenceRow>,
+    /// The same as text lines: `key: label present/of, ...`.
+    pub table: Vec<String>,
+}
+
+/// Which labelled captures contain which stack objects. Only keyed objects
+/// take part; the pooled heap objects are static by address.
+pub fn presence(captures: &[&CaptureRecord]) -> Presence {
+    let mut labels: Vec<String> = Vec::new();
+    for c in captures {
+        if !labels.contains(&c.label) {
+            labels.push(c.label.clone());
+        }
+    }
+    let base = |k: &str| k.rsplit_once('#').map_or(k, |(b, _)| b).to_owned();
+    let mut keys: Vec<(String, String)> = Vec::new();
+    for c in captures {
+        for o in &c.snapshot.objects {
+            if let Some(k) = &o.key {
+                let k = base(k);
+                if !keys.iter().any(|(x, _)| *x == k) {
+                    keys.push((k, o.class.clone()));
+                }
+            }
+        }
+    }
+    let rows: Vec<PresenceRow> = keys
+        .into_iter()
+        .map(|(key, class)| {
+            let cells: Vec<PresenceCell> = labels
+                .iter()
+                .map(|l| {
+                    let of: Vec<&&CaptureRecord> =
+                        captures.iter().filter(|c| &c.label == l).collect();
+                    let present = of
+                        .iter()
+                        .filter(|c| {
+                            c.snapshot
+                                .objects
+                                .iter()
+                                .any(|o| o.key.as_deref().is_some_and(|k| base(k) == key))
+                        })
+                        .count();
+                    PresenceCell {
+                        label: l.clone(),
+                        present,
+                        of: of.len(),
+                    }
+                })
+                .collect();
+            let seen: Vec<&str> = cells
+                .iter()
+                .filter(|c| c.present > 0)
+                .map(|c| c.label.as_str())
+                .collect();
+            let seen_in = if seen.len() == cells.len() {
+                "every label".to_owned()
+            } else if seen.is_empty() {
+                "no label".to_owned()
+            } else {
+                seen.join(", ")
+            };
+            PresenceRow {
+                key,
+                class,
+                cells,
+                seen_in,
+            }
+        })
+        .collect();
+    let table = rows
+        .iter()
+        .map(|r| {
+            let cells: Vec<String> = r
+                .cells
+                .iter()
+                .map(|c| format!("{} {}/{}", c.label, c.present, c.of))
+                .collect();
+            format!("{}: {}", r.key, cells.join(", "))
+        })
+        .collect();
+    Presence {
+        labels,
+        rows,
+        table,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -284,6 +412,7 @@ mod tests {
             seq: 1,
             label: label.into(),
             n: 1,
+            kind: "heap".into(),
             taken_unix: 0,
             snapshot: ObjectsSnapshot {
                 hero_byte: Some(hero),
@@ -292,6 +421,7 @@ mod tests {
                     address: 0x6283288,
                     expected: 0x100,
                     bytes,
+                    key: None,
                 }],
                 notes: vec![],
             },
@@ -396,5 +526,76 @@ mod tests {
         assert!(r.objects[0].notes[0].contains("missing"));
         assert!(diff(&[], &[&b], &Hints::default()).objects.is_empty());
         assert!(diff(&[&a], &[], &Hints::default()).objects.is_empty());
+    }
+
+    fn stack_cap(label: &str, keys: &[&str], flag: u32) -> CaptureRecord {
+        let mut c = cap(label, 4, |_| {});
+        c.snapshot.objects.clear();
+        for k in keys {
+            let mut bytes = vec![0u8; 0x40];
+            bytes[0x10..0x14].copy_from_slice(&flag.to_le_bytes());
+            c.snapshot.objects.push(CapturedObject {
+                class: "AntiqueEquipDialog".into(),
+                // Addresses move between captures; keys do not.
+                address: 0x7ffe_0000_0000 + u64::from(flag) * 0x1000 + bytes.len() as u64,
+                expected: 0x40,
+                bytes,
+                key: Some(format!("{k}#obj")),
+            });
+        }
+        c
+    }
+
+    #[test]
+    fn presence_matrix_shows_where_each_stack_object_was_seen() {
+        let key = "stack:AntiqueEquipDialog:t5:+0x1060";
+        let other = "stack:AntiqueStandViewItemList:t5:+0x2000";
+        let caps = [
+            stack_cap("hold", &[], 0),
+            stack_cap("hold", &[other], 0),
+            stack_cap("equip", &[key, other], 1),
+            stack_cap("equip", &[key], 1),
+        ];
+        let refs: Vec<&CaptureRecord> = caps.iter().collect();
+        let p = presence(&refs);
+        assert_eq!(p.labels, ["hold", "equip"]);
+        assert_eq!(p.rows.len(), 2);
+        // Rows are in order of first appearance: `other` first (in the second
+        // hold capture).
+        assert_eq!(p.rows[0].key, other);
+        assert_eq!(p.rows[0].seen_in, "every label");
+        assert_eq!(p.rows[1].key, key);
+        assert_eq!(p.rows[1].seen_in, "equip");
+        assert_eq!((p.rows[1].cells[0].present, p.rows[1].cells[0].of), (0, 2));
+        assert_eq!((p.rows[1].cells[1].present, p.rows[1].cells[1].of), (2, 2));
+        assert_eq!(p.table[1], format!("{key}: hold 0/2, equip 2/2"));
+        // Heap objects (no key) are not part of the matrix.
+        let heap = cap("x", 1, |_| {});
+        assert!(presence(&[&heap]).rows.is_empty());
+    }
+
+    #[test]
+    fn stack_objects_are_aligned_by_key_not_by_address() {
+        let key = "stack:AntiqueEquipDialog:t5:+0x1060";
+        let a = [
+            stack_cap("duchess", &[key], 4),
+            stack_cap("duchess", &[key], 4),
+        ];
+        let b = [stack_cap("ironeye", &[key], 3)];
+        // Duchess captures sit at the same address; Ironeye's moved.
+        let r = diff(&[&a[0], &a[1]], &[&b[0]], &Hints::default());
+        let o = &r.objects[0];
+        assert_eq!(o.key.as_deref(), Some(format!("{key}#obj").as_str()));
+        assert_eq!(o.candidates[0].offset, "0x10");
+        assert_eq!((o.candidates[0].a, o.candidates[0].b), (4, 3));
+        // An object that exists in one set only is reported as missing.
+        let c = stack_cap("hold", &[], 0);
+        let r = diff(&[&c], &[&b[0]], &Hints::default());
+        assert!(
+            r.objects.is_empty(),
+            "nothing to align from the first capture"
+        );
+        let r = diff(&[&b[0]], &[&c], &Hints::default());
+        assert!(r.objects[0].notes[0].contains("missing"));
     }
 }

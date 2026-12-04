@@ -773,6 +773,8 @@ pub struct Requests {
     pub screen: Option<(u64, bool)>,
     /// An object capture was requested: (request id, max bytes per object).
     pub objects: Option<(u64, u32)>,
+    /// A fast stack-only scan was requested (request id).
+    pub stack: Option<u64>,
 }
 
 /// Link side of the probe: connection state, incoming requests, outgoing
@@ -862,6 +864,9 @@ impl<R: crate::screen::AddressSpace, T: Transport> Driver<R, T> {
         if let (true, Some((id, max))) = (connected, requests.objects) {
             self.objects_capture(id, max);
         }
+        if let (true, Some(id)) = (connected, requests.stack) {
+            self.stack_request(id);
+        }
     }
 
     fn run_probe(&mut self, now: Instant) {
@@ -899,15 +904,22 @@ impl<R: crate::screen::AddressSpace, T: Transport> Driver<R, T> {
     }
 
     /// One heap scan; remembers the heap objects it found for later captures.
-    fn run_scan(&mut self) -> Option<(Vec<crate::screen::Target>, crate::screen::ScanResult)> {
+    #[allow(clippy::type_complexity)]
+    fn run_scan(
+        &mut self,
+    ) -> Option<(
+        Vec<crate::screen::Target>,
+        crate::screen::ScanResult,
+        Vec<crate::screen::ThreadStack>,
+    )> {
         use crate::screen;
         let targets = screen::targets(self.base);
-        let mut excluded = vec![screen::own_stack_window()];
-        excluded.dedup();
+        let excluded = [screen::own_stack_window()];
         let stacks = self.reader.thread_stacks();
+        let ranges = screen::stack_ranges(&stacks);
         let mut pace = screen::RealPace::new();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            screen::scan(&self.reader, &targets, &excluded, &stacks, &mut pace)
+            screen::scan(&self.reader, &targets, &excluded, &ranges, &mut pace)
         }))
         .ok()?;
         self.last_objects = result
@@ -916,27 +928,39 @@ impl<R: crate::screen::AddressSpace, T: Transport> Driver<R, T> {
             .enumerate()
             .flat_map(|(ci, h)| h.addresses.iter().map(move |&a| (ci, a)))
             .collect();
-        Some((targets, result))
+        Some((targets, result, stacks))
     }
 
     /// Runs one relic-screen scan for the app (read-only, bounded, see
     /// [`crate::screen`]) and sends its snapshot. A count never decides
     /// whether the relic list is open, so no `Screen` state is published.
     fn screen_scan(&mut self, request_id: u64, dump: bool) {
-        let Some((targets, result)) = self.run_scan() else {
+        let Some((targets, result, stacks)) = self.run_scan() else {
             (self.log)("screen: scan panicked");
             return;
         };
-        let snapshot =
-            crate::screen::snapshot(&self.reader, &targets, &result, dump, self.hero_byte());
+        let snapshot = crate::screen::snapshot(
+            &self.reader,
+            &targets,
+            &result,
+            &stacks,
+            dump,
+            self.hero_byte(),
+        );
         let counts: Vec<String> = snapshot
             .classes
             .iter()
             .map(|c| format!("{}={}+{}stack", c.class, c.count, c.stack_hits))
             .collect();
+        let keys: Vec<&String> = snapshot
+            .classes
+            .iter()
+            .flat_map(|c| c.stack_keys.iter())
+            .collect();
         (self.log)(&format!(
-            "screen: {} hero_byte={:?} {} MiB in {} ms complete={} {:?}",
+            "screen: {} stack_keys={:?} hero_byte={:?} {} MiB in {} ms complete={} {:?}",
             counts.join(" "),
+            keys,
             snapshot.hero_byte,
             snapshot.scan.bytes_scanned >> 20,
             snapshot.scan.duration_ms,
@@ -949,8 +973,60 @@ impl<R: crate::screen::AddressSpace, T: Transport> Driver<R, T> {
         }]);
     }
 
+    /// The fast stack-only scan: stack-resident dialog objects with their
+    /// memory, notes describing every thread, the hits logged.
+    fn stack_capture(&mut self) -> nr_proto::ObjectsSnapshot {
+        use crate::screen;
+        let started = Instant::now();
+        let targets = screen::targets(self.base);
+        let excluded = [screen::own_stack_window()];
+        let stacks = self.reader.thread_stacks();
+        let scan = screen::scan_stacks(&self.reader, &targets, &stacks, &excluded);
+        let (objects, mut notes) = screen::stack_objects(&self.reader, &targets, &scan, &stacks);
+        let micros = started.elapsed().as_micros();
+        let mut lines = vec![format!(
+            "stack scan: {} threads, {} KiB read, {} hits, {} us",
+            scan.stacks_scanned,
+            scan.bytes_scanned >> 10,
+            scan.hits.len(),
+            micros
+        )];
+        for t in &stacks {
+            let start = if t.start_address >= self.base && t.start_address - self.base < 0x800_0000
+            {
+                format!("rva {:#x}", t.start_address - self.base)
+            } else {
+                format!("{:#x}", t.start_address)
+            };
+            let hits: Vec<String> = scan
+                .hits
+                .iter()
+                .filter(|h| h.thread_id == t.thread_id)
+                .map(|h| format!("{}+{:#x}", targets[h.target].class, t.high - h.address))
+                .collect();
+            lines.push(format!(
+                "thread {} start {} stack {:#x}-{:#x} hits {:?}",
+                t.thread_id, start, t.low, t.high, hits
+            ));
+        }
+        (self.log)(&format!("stack: {}", lines.join("; ")));
+        lines.append(&mut notes);
+        nr_proto::ObjectsSnapshot {
+            hero_byte: self.hero_byte(),
+            objects,
+            notes: lines,
+        }
+    }
+
+    /// Answers a stack request with the keyed stack objects.
+    fn stack_request(&mut self, request_id: u64) {
+        let snap = self.stack_capture();
+        self.transport.send_messages(snap.to_messages(request_id));
+    }
+
     /// Reads the persistent dialog objects found by the last scan (scanning
-    /// first when there is none) and sends them as capture fragments.
+    /// first when there is none), plus the stack-resident ones, and sends them
+    /// as capture fragments.
     fn objects_capture(&mut self, request_id: u64, max_per_object: u32) {
         let mut notes = Vec::new();
         if self.last_objects.is_empty() {
@@ -969,6 +1045,9 @@ impl<R: crate::screen::AddressSpace, T: Transport> Driver<R, T> {
             self.hero_byte(),
         );
         notes.append(&mut snap.notes);
+        let mut stack = self.stack_capture();
+        snap.objects.append(&mut stack.objects);
+        notes.append(&mut stack.notes);
         snap.notes = notes;
         (self.log)(&format!(
             "capture: {} objects, {} bytes, hero_byte={:?} {:?}",
@@ -2000,7 +2079,34 @@ mod tests {
         assert_eq!(snapshot.hero_byte, Some(4));
         assert_eq!(snapshot.relic_list_open, None);
         assert!(snapshot.scan.complete);
-        assert_eq!(snapshot.classes.len(), 5);
+        assert_eq!(snapshot.classes.len(), 14);
+    }
+
+    #[test]
+    fn driver_answers_a_stack_request_with_thread_notes() {
+        let (m, slot, _) = world();
+        let t = FakeTransport::new();
+        let mut d = Driver::with_slot(m, &t, slot, GBASE, 0, |_| {});
+        let t0 = Instant::now();
+        d.tick(t0);
+        t.request.set(Requests {
+            stack: Some(11),
+            ..Requests::default()
+        });
+        d.tick(t0 + Duration::from_secs(1));
+        let mut asm = nr_proto::ObjectsAssembler::default();
+        let (id, snap) = t.screens.borrow()[0]
+            .iter()
+            .find_map(|m| asm.push(m))
+            .unwrap();
+        assert_eq!(id, 11);
+        assert!(snap.objects.is_empty());
+        assert!(
+            snap.notes[0].starts_with("stack scan: 0 threads"),
+            "{:?}",
+            snap.notes
+        );
+        assert_eq!(snap.hero_byte, Some(4));
     }
 
     #[test]
@@ -2082,6 +2188,7 @@ mod tests {
             relics: false,
             screen: None,
             objects: None,
+            stack: None,
         });
         d.tick(t0 + Duration::from_secs(6));
         assert_eq!(t.sent.borrow().len(), 2);
@@ -2111,6 +2218,7 @@ mod tests {
             relics: true,
             screen: None,
             objects: None,
+            stack: None,
         });
         d.tick(t0 + Duration::from_millis(10_200));
         assert_eq!(t.relics.borrow().len(), 2);
@@ -2119,6 +2227,7 @@ mod tests {
             relics: true,
             screen: None,
             objects: None,
+            stack: None,
         });
         d.tick(t0 + Duration::from_millis(10_400));
         assert_eq!(t.relics.borrow().len(), 2, "within one second of the last");
@@ -2140,6 +2249,7 @@ mod tests {
             relics: true,
             screen: None,
             objects: None,
+            stack: None,
         });
         let mut d = Driver::new(Mem::new(), &t, 0x1_4000_0000, |_| {});
         d.tick(Instant::now());

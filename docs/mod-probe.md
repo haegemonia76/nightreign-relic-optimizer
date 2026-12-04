@@ -149,3 +149,55 @@ What the outcomes mean:
 * only pointer-like candidates: the state is behind a pointer, and the pointed-to object has to be captured next (tell me the candidate offsets);
 * no candidates and low noise: the state is not in these objects (pooled dialogs may keep state elsewhere); high noise everywhere means the objects hold live animation data, so more captures per label (up to 5) help;
 * objects missing from captures (`not compared`): the pooled objects moved; repeat from a clean scan (`/api/mod/screen?label=x` re-scans).
+
+### Second round: the pooled objects are inert; the live objects may be on stacks
+
+The labelled captures after a game restart (13 pooled objects, two captures per label, titre, hold, equip_duchess, equip_ironeye, equip_guardian, vessels_duchess, all_presets, save_preset_name, hold_again) gave no candidates in either diff: the pooled instances do not change with the screen. Reading the capture files offline:
+
+* every pooled object is identical across all labels except one `AntiqueEquipDialog` (`0x3ae63f8`, 67 words) and one `AntiqueDialogBase` (`0x6ca8190`, 2 words), and **all of those differ only between `titre` and the later labels**, never between hold and an open screen;
+* in the equip dialog the 67 words are at `+0x5b48`/`+0x5b4c` (`0x7ff00000`, `0x9ff00000`, `0xfff00000` at titre, hold and after, `0xd` then `0xf`) and in a block `+0x6058..+0x6294` that holds ASCII text at the title (`std::_Func_impl_no_alloc<...`, `https`, `Expect: `) and pointers or zeros later. That is leftover string and function-object storage being reused as the game loads, not a counter or timestamp and not tied to the relic screen. The base object's two words are a pointer and a small count that also change once, at load.
+
+So the pooled instances are prototypes or inert pool entries. The first run (before the restart) saw extra vtable hits only while an Antique screen was open, all at thread-stack addresses. The next step reads exactly that, without a heap scan.
+
+#### Stack scan (`GET /api/mod/screen/stack?label=<x>`)
+
+A fast, repeatable mode: the mod walks **only the thread stacks** (the reservation of every thread, TEB `StackBase` down to `DeallocationStack`, committed `PAGE_READWRITE` regions only: the guard page and the uncommitted part are never read), a few MiB in total, and looks for the vtables of 14 classes: the five core ones plus every other `Antique*` class with a vtable (`AntiqueFilterDialog`, `AntiqueSortDialog`, `AntiqueSortFilterTopDialog`, `AntiqueListStatusViewParts`, `AntiqueStandViewItem`, `AntiqueStandViewParts`, `AntiqueStatusViewParts`, `AntiqueViewModel`, `AntiqueStandSlotStatusData`; their RVAs are checked against the real exe by an ignored test). In Proton a 1 MB stack scans in well under a millisecond; on the real game it should stay far below the 50 ms target, and the `stack:` line in `nr-mod.log` records the microseconds.
+
+Each hit is captured twice, read-only:
+
+* `#win`: 0x100 bytes on each side of the hit (clamped to the committed region and the stack);
+* `#obj`: from the hit on, as if the hit were the object base, up to the class size (equip dialog `0x13fe8`, preset dialog `0x3580`, others `0x4000`), clamped to the committed stack.
+
+Identity key: `stack:<class>:t<thread id>:+<offset of the hit from the stack base>` plus `#win` or `#obj`. It does not change when the stack sits at another address, so captures of different moments align by key. The log line and the response list every thread (id, start address as a module RVA when it lies in the game, stack range, hits). The thread's name is not read (`GetThreadDescription` is not used); the start address tells the game's threads apart.
+
+Stack captures are stored under the label like the heap captures (kind `stack`), saved as `capture-<label>-<n>.bin` (the object header line carries the key), and the response carries `stack_hits`, `stack_keys`, `thread_notes` and the **presence matrix** of everything stored so far. The full capture (`/api/mod/screen/capture`) now also includes the stack hits, and every `screen` scan response lists `stack_keys` per class. `/api/mod/screen/diff` starts its summary with the presence matrix and aligns stack objects by key in the word diffs (so Duchess against Ironeye is compared on the same stack object although its address moved).
+
+#### Intended rule (not published yet)
+
+`Screen{relic_list_open}` stays unpublished. Once the maintainer's presence matrix is consistent, the rule will be: the equip screen is open iff a stack hit of `AntiqueEquipDialog` with the live-object marker exists. Consistent means: a key that is present in every capture of the open labels and absent in every capture of titre, hold and hold_again.
+
+#### Unverified
+
+* that the live screen objects (or objects holding the vtable pointer) are on a thread stack at all (the first run's extra hits are the only evidence, and the first dump at one of them was not an object);
+* that a thread-stack hit stays at the same offset from the stack base from one open screen to the next (the keys depend on it; a moving frame shows up as different keys in the matrix);
+* the sizes `0x4000` for classes whose allocation size is unknown.
+
+#### Maintainer session
+
+Same labels as before, with the fast endpoint: for each label call `http://127.0.0.1:7878/api/mod/screen/stack?label=<x>` **three times** (it is instant), then once `http://127.0.0.1:7878/api/mod/screen/capture?label=<x>`. Leave the selected hero unchanged unless a label says otherwise.
+
+1. `titre`  2. `hold`  3. `equip_duchess` (Relic Rites, 6 slots of one vessel, Duchess)  4. `equip_ironeye` (switch hero inside the screen)  5. `equip_hero3` (a third hero, say which)  6. `vessels_duchess` (Change vessels)  7. `all_presets`  8. `save_preset_name`  9. `hold_again`
+
+Then:
+
+* `http://127.0.0.1:7878/api/mod/screen/diff?closed=titre,hold,hold_again&open=equip_duchess,equip_ironeye,equip_hero3,vessels_duchess,all_presets,save_preset_name`
+* `http://127.0.0.1:7878/api/mod/screen/diff?hero_a=equip_duchess&hero_b=equip_ironeye&ha=4&hb=3` (add `&va=<vessel id>&vb=<vessel id>` from the save)
+
+Send back both JSONs (the `presence_table` lines are the key result), the last stack response of a few labels, the `capture-*.bin` files and `nr-mod.log`.
+
+What the outcomes mean:
+
+* **a key present only in open labels** (for example `stack:AntiqueEquipDialog:t<id>:+0x...` seen in equip_duchess, equip_ironeye, equip_hero3 and nowhere in titre, hold, hold_again): the live object exists only while the screen is open; the rule above becomes publishable, and the hero diff over its `#obj` bytes (same key, two heroes) is where the displayed hero is;
+* **which labels** a key appears in tells what it is: a key in the equip labels only is the equip screen, one also in vessels_duchess is shared by the vessel chooser, one in all_presets only belongs to that screen;
+* **a key present in every label**, or in none of the closed ones and all of the open ones but with a different key per capture (the offset moves): static or moving frame data, not a usable signal; send the `thread_notes` to compare threads;
+* **no stack hit in any open label**: the object is not on stacks either; the next options are a heap scan during an open screen with stack hits ignored (`/api/mod/screen`), or reading the `CSMenuManImp` object itself.

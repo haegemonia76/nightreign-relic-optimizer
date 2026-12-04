@@ -279,6 +279,10 @@ pub struct ScreenClass {
     /// Addresses of the first few stack hits (hex strings; at most 8).
     #[serde(default)]
     pub stack_addresses: Vec<String>,
+    /// Stable identity keys of those stack hits (`stack:<class>:t<thread>:+<offset
+    /// from the stack base>`), the same order as `stack_addresses`.
+    #[serde(default)]
+    pub stack_keys: Vec<String>,
     /// With `dump`: hex of the first 0x40 bytes of the first instance.
     #[serde(default)]
     pub dump: Option<String>,
@@ -349,6 +353,9 @@ pub struct ObjectFragment {
     pub offset: u32,
     /// The bytes as lower-case hex.
     pub hex: String,
+    /// Stable identity of a stack-resident object (see [`CapturedObject::key`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
 }
 
 /// One object of a capture.
@@ -362,6 +369,13 @@ pub struct CapturedObject {
     pub expected: u32,
     /// The bytes that could be read (a prefix when the tail was unreadable).
     pub bytes: Vec<u8>,
+    /// Stable identity of a stack-resident object, independent of its address:
+    /// `stack:<class>:t<thread id>:+<offset from the stack base>` followed by
+    /// `#obj` (the bytes from the hit on, up to the class size) or `#win` (a
+    /// window around the hit). `None` for the pooled heap objects, which are
+    /// identified by class and address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
 }
 
 /// The persistent dialog objects read at one moment, reassembled from
@@ -415,6 +429,7 @@ impl ObjectsSnapshot {
                     expected: o.expected,
                     offset: 0,
                     hex: String::new(),
+                    key: o.key.clone(),
                 });
             }
             for (i, piece) in o.bytes.chunks(FRAGMENT_BYTES).enumerate() {
@@ -424,6 +439,7 @@ impl ObjectsSnapshot {
                     expected: o.expected,
                     offset: (i * FRAGMENT_BYTES) as u32,
                     hex: to_hex(piece),
+                    key: o.key.clone(),
                 });
             }
         }
@@ -488,17 +504,17 @@ impl ObjectsAssembler {
                 *self = Self::default();
                 return None;
             };
-            let same = self
-                .acc
-                .objects
-                .last()
-                .is_some_and(|o| o.class == f.class && o.address == f.address);
+            let same =
+                self.acc.objects.last().is_some_and(|o| {
+                    o.class == f.class && o.address == f.address && o.key == f.key
+                });
             if f.offset == 0 && !same || bytes.is_empty() && !same {
                 self.acc.objects.push(CapturedObject {
                     class: f.class.clone(),
                     address: f.address,
                     expected: f.expected,
                     bytes,
+                    key: f.key.clone(),
                 });
             } else if let Some(o) = self.acc.objects.last_mut()
                 && same
@@ -652,6 +668,13 @@ pub enum AppMessage {
     ProbeRequest,
     /// Ask the mod for a fresh relic inventory ([`ModMessage::Relics`]).
     RelicsRequest,
+    /// Ask the mod for a fast scan of the thread stacks only: stack-resident
+    /// dialog objects, answered as [`ModMessage::ObjectsCapture`] with keyed
+    /// objects (see [`CapturedObject::key`]) and per-thread notes.
+    StackRequest {
+        /// Echoed in the [`ModMessage::ObjectsCapture`] answer.
+        request_id: u64,
+    },
     /// Ask the mod to read the dialog objects found by its last scan (it scans
     /// first when it has none) and send them as [`ModMessage::ObjectsCapture`].
     ObjectsRequest {
@@ -698,6 +721,7 @@ const APP_TYPES: &[&str] = &[
     "relics_request",
     "screen_request",
     "objects_request",
+    "stack_request",
 ];
 
 fn decode<T: DeserializeOwned>(line: &[u8], known: &[&str]) -> Result<T, ProtoError> {
@@ -916,18 +940,21 @@ mod tests {
                     address: 0x6283288,
                     expected: 0x13fe8,
                     bytes: (0..0x13fe8u32).map(|i| (i % 251) as u8).collect(),
+                    key: None,
                 },
                 CapturedObject {
                     class: "AntiqueStandPresetDialog".into(),
                     address: 0x3a4c6b8,
                     expected: 0x3580,
                     bytes: vec![],
+                    key: Some("stack:AntiqueStandPresetDialog:t7:+0x1060#obj".into()),
                 },
                 CapturedObject {
                     class: "AntiqueDialogBase".into(),
                     address: 0x6283a28,
                     expected: 0x4000,
                     bytes: vec![0xab; 10],
+                    key: None,
                 },
             ],
             notes: vec!["tail unreadable".into()],
@@ -949,6 +976,10 @@ mod tests {
         assert_eq!(msgs.len(), 1);
         assert_eq!(ObjectsAssembler::default().push(&msgs[0]), Some((1, empty)));
         assert_eq!(
+            decode_app(&encode(&AppMessage::StackRequest { request_id: 4 }).unwrap()).unwrap(),
+            AppMessage::StackRequest { request_id: 4 }
+        );
+        assert_eq!(
             decode_app(br#"{"type":"objects_request","request_id":3}"#).unwrap(),
             AppMessage::ObjectsRequest {
                 request_id: 3,
@@ -966,6 +997,7 @@ mod tests {
                 address: 1,
                 expected: 3 * FRAGMENT_BYTES as u32,
                 bytes: vec![1; 3 * FRAGMENT_BYTES],
+                key: None,
             }],
             notes: vec![],
         };
@@ -997,6 +1029,7 @@ mod tests {
                 addresses: vec!["0x1000".into()],
                 stack_hits: 1,
                 stack_addresses: vec!["0x7ffe00001060".into()],
+                stack_keys: vec!["stack:AntiqueEquipDialog:t7:+0x1060".into()],
                 dump: Some("00".repeat(0x40)),
                 words: vec![ScreenWord {
                     offset: 0x295C,

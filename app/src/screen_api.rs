@@ -21,6 +21,9 @@ pub mod diff;
 /// How long a capture call waits (the mod scans first when it has no addresses).
 const CAPTURE_WAIT: Duration = Duration::from_secs(40);
 
+/// How long a stack scan call waits (the scan itself takes milliseconds).
+const STACK_WAIT: Duration = Duration::from_secs(10);
+
 /// How long a call waits for the mod's scan.
 const SCAN_WAIT: Duration = Duration::from_secs(20);
 
@@ -146,14 +149,15 @@ fn file_label(label: &str) -> String {
 /// naming the label, number and hero byte.
 pub fn encode_capture_bin(rec: &CaptureRecord) -> Vec<u8> {
     let mut out = format!(
-        "NRCAP1 label={} n={} hero_byte={:?}\n",
-        rec.label, rec.n, rec.snapshot.hero_byte
+        "NRCAP1 label={} n={} kind={} hero_byte={:?}\n",
+        rec.label, rec.n, rec.kind, rec.snapshot.hero_byte
     )
     .into_bytes();
     for o in &rec.snapshot.objects {
+        let key = o.key.as_deref().map_or(String::new(), |k| format!(" {k}"));
         out.extend_from_slice(
             format!(
-                "{} {:#x} {} {}\n",
+                "{} {:#x} {} {}{key}\n",
                 o.class,
                 o.address,
                 o.expected,
@@ -179,17 +183,35 @@ fn capture_json(c: &CaptureRecord, raw: bool) -> Value {
         "seq": c.seq,
         "label": c.label,
         "n": c.n,
+        "kind": c.kind,
         "taken_unix": c.taken_unix,
+        "stack_keys": stack_keys(c),
         "hero_byte": c.snapshot.hero_byte,
         "notes": c.snapshot.notes,
         "objects": c.snapshot.objects.iter().map(|o| json!({
             "class": o.class,
             "address": format!("{:#x}", o.address),
+            "key": o.key,
             "expected": o.expected,
             "read": o.bytes.len(),
             "hex": raw.then(|| nr_proto::to_hex(&o.bytes)),
         })).collect::<Vec<_>>(),
     })
+}
+
+/// The keys of the stack-resident hits of a capture (without the `#obj` /
+/// `#win` suffix), in order.
+fn stack_keys(c: &CaptureRecord) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    for o in &c.snapshot.objects {
+        if let Some(k) = &o.key {
+            let k = k.rsplit_once('#').map_or(k.as_str(), |(b, _)| b).to_owned();
+            if !keys.contains(&k) {
+                keys.push(k);
+            }
+        }
+    }
+    keys
 }
 
 fn labels(query: &str, key: &str) -> Vec<String> {
@@ -250,13 +272,52 @@ impl AppState {
                 .collect();
             return Ok(json!({"status": "raw", "captures": rows}));
         }
-        let Some(id) = link.request_objects() else {
+        self.take_capture(&label, "heap")
+    }
+
+    /// `GET /api/mod/screen/stack?label=<x>`: the fast mode. Asks the mod for a
+    /// scan of the thread stacks only (a few MiB, well under 50 ms in the
+    /// mod), stores the result as a capture of kind `stack` under `label`
+    /// (the keyed stack-resident objects with their memory), saves it like
+    /// [`AppState::mod_screen_capture`] and returns the hit keys, the per-thread
+    /// notes and the presence matrix of all stored captures.
+    pub fn mod_screen_stack(&self, query: &str) -> Result<Value, ApiError> {
+        let label = param(query, "label").unwrap_or_default();
+        if label.chars().count() > 64 {
+            return Err(ApiError::bad("`label` must be at most 64 characters"));
+        }
+        if self.modlink.link.is_none() {
+            return Ok(json!({
+                "status": "no_link",
+                "message": "the app did not start the mod link (see /api/state, `mod`)",
+            }));
+        }
+        self.take_capture(&label, "stack")
+    }
+
+    /// Requests a capture of `kind` from the mod, waits for it, stores and
+    /// saves it. `heap` is the full capture, `stack` the fast stack scan.
+    fn take_capture(&self, label: &str, kind: &str) -> Result<Value, ApiError> {
+        let Some(link) = self.modlink.link.as_ref() else {
+            return Ok(json!({"status": "no_link"}));
+        };
+        let requested = if kind == "stack" {
+            link.request_stack()
+        } else {
+            link.request_objects()
+        };
+        let Some(id) = requested else {
             return Ok(json!({
                 "status": "mod_not_connected",
                 "message": "the in-game mod is not connected",
             }));
         };
-        let Some(snapshot) = link.wait_objects(id, CAPTURE_WAIT) else {
+        let wait = if kind == "stack" {
+            STACK_WAIT
+        } else {
+            CAPTURE_WAIT
+        };
+        let Some(snapshot) = link.wait_objects(id, wait) else {
             return Ok(json!({
                 "status": "timeout",
                 "message": "the mod did not answer the capture in time (still connected? see nr-mod.log)",
@@ -265,16 +326,23 @@ impl AppState {
         let label = if label.is_empty() {
             "unlabelled"
         } else {
-            &label
+            label
         };
-        let rec = link.record_capture(label, snapshot);
+        let rec = link.record_capture(label, kind, snapshot);
         let saved = match self.modlink.link_file.as_deref().and_then(Path::parent) {
             Some(dir) => save_capture(dir, &rec).map(|p| p.display().to_string()),
             None => Err("no link file directory known".to_owned()),
         };
         let all = link.captures();
+        let refs: Vec<&CaptureRecord> = all.iter().collect();
+        let presence = diff::presence(&refs);
         Ok(json!({
             "status": "ok",
+            "stack_hits": stack_keys(&rec).len(),
+            "stack_keys": stack_keys(&rec),
+            "thread_notes": rec.snapshot.notes,
+            "presence": presence,
+            "presence_table": presence.table,
             "capture": capture_json(&rec, false),
             "saved": saved.as_ref().ok(),
             "save_error": saved.as_ref().err(),
@@ -324,6 +392,13 @@ impl AppState {
         let hero = (!hero_a.is_empty() && !hero_b.is_empty())
             .then(|| diff::diff(&pick(&all, &hero_a), &pick(&all, &hero_b), &hints));
         let mut summary = Vec::new();
+        let used: Vec<String> = [&closed[..], &open[..], &hero_a[..], &hero_b[..]].concat();
+        let used_caps = pick(&all, &used);
+        let presence = diff::presence(&used_caps);
+        if !presence.rows.is_empty() {
+            summary.push("stack objects, captures where seen (key: label present/of):".to_owned());
+            summary.extend(presence.table.iter().map(|l| format!("  {l}")));
+        }
         if let Some(r) = &state {
             summary.push(format!(
                 "open vs closed ({} vs {} captures): {}",
@@ -353,6 +428,8 @@ impl AppState {
         Ok(json!({
             "status": "ok",
             "stored": all.len(),
+            "presence": presence,
+            "presence_table": presence.table,
             "summary": summary,
             "state_diff": state,
             "hero_diff": hero,
@@ -427,6 +504,7 @@ mod tests {
             addresses: vec![],
             stack_hits: 0,
             stack_addresses: vec![],
+            stack_keys: vec![],
             dump: None,
             words: vec![],
         };
@@ -663,6 +741,7 @@ mod tests {
                             address: 0x6283288,
                             expected: 0x40,
                             bytes,
+                            key: None,
                         }],
                         notes: vec![],
                     };
@@ -736,6 +815,107 @@ mod tests {
                     .len(),
                 0
             );
+        }
+
+        #[test]
+        fn stack_mode_stores_keyed_captures_and_reports_the_presence_matrix() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut st = app();
+            assert_eq!(st.mod_screen_stack("label=a").unwrap()["status"], "no_link");
+            let path = dir.path().join(LINK_FILE_NAME);
+            let link = ModLink::start(ModLinkConfig::new(&path, "app-test")).unwrap();
+            let (port, token) = (link.port(), link.token().to_owned());
+            st.modlink.attach(link, path);
+            assert_eq!(
+                st.mod_screen_stack("label=a").unwrap()["status"],
+                "mod_not_connected"
+            );
+            let s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut w = s.try_clone().unwrap();
+            let mut r = BufReader::new(s);
+            let send = |w: &mut TcpStream, m: &ModMessage| {
+                w.write_all(&nr_proto::encode(m).unwrap()).unwrap();
+            };
+            send(
+                &mut w,
+                &ModMessage::Hello {
+                    protocol: PROTOCOL_VERSION,
+                    mod_version: "m".into(),
+                    game_version: "g".into(),
+                    build_hash: "h".into(),
+                    token,
+                },
+            );
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            let t0 = Instant::now();
+            while !st.modlink.link.as_ref().unwrap().state().connected {
+                assert!(t0.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let key = "stack:AntiqueEquipDialog:t5:+0x1060";
+            // First answer: nothing on the stacks (hold); then the object (open).
+            let answers = std::thread::spawn(move || {
+                for open in [false, true] {
+                    let mut l = String::new();
+                    r.read_line(&mut l).unwrap();
+                    let AppMessage::StackRequest { request_id } =
+                        nr_proto::decode_app(l.as_bytes()).unwrap()
+                    else {
+                        panic!("not a stack request")
+                    };
+                    let objects = if open {
+                        vec![nr_proto::CapturedObject {
+                            class: "AntiqueEquipDialog".into(),
+                            address: 0x7ffe_0000_1000,
+                            expected: 0x200,
+                            bytes: vec![0; 0x200],
+                            key: Some(format!("{key}#win")),
+                        }]
+                    } else {
+                        vec![]
+                    };
+                    let snap = nr_proto::ObjectsSnapshot {
+                        hero_byte: Some(4),
+                        objects,
+                        notes: vec!["stack scan: 1 threads, 0 KiB read".into()],
+                    };
+                    for m in snap.to_messages(request_id) {
+                        send(&mut w, &m);
+                    }
+                }
+            });
+            let v = st.mod_screen_stack("label=hold").unwrap();
+            assert_eq!(v["status"], "ok");
+            assert_eq!(v["stack_hits"], 0);
+            assert_eq!(v["capture"]["kind"], "stack");
+            assert_eq!(v["presence"]["rows"].as_array().unwrap().len(), 0);
+            let v = st.mod_screen_stack("label=equip_duchess").unwrap();
+            answers.join().unwrap();
+            assert_eq!(v["stack_keys"][0], key);
+            assert_eq!(v["thread_notes"][0], "stack scan: 1 threads, 0 KiB read");
+            assert_eq!(v["presence"]["rows"][0]["seen_in"], "equip_duchess");
+            assert_eq!(
+                v["presence_table"][0],
+                format!("{key}: hold 0/1, equip_duchess 1/1")
+            );
+            // The capture file carries the key in the object header line.
+            let bin = std::fs::read(dir.path().join("capture-equip_duchess-1.bin")).unwrap();
+            assert!(bin.starts_with(b"NRCAP1 label=equip_duchess n=1 kind=stack"));
+            let hdr = format!("AntiqueEquipDialog 0x7ffe00001000 512 512 {key}#win\n");
+            assert!(bin.windows(hdr.len()).any(|w| w == hdr.as_bytes()));
+            // The diff response leads with the matrix.
+            let v = st
+                .mod_screen_diff("closed=hold&open=equip_duchess")
+                .unwrap();
+            assert!(
+                v["summary"][0]
+                    .as_str()
+                    .unwrap()
+                    .contains("captures where seen")
+            );
+            assert!(v["summary"][1].as_str().unwrap().contains(key));
         }
     }
 }

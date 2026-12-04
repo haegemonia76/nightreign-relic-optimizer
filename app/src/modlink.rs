@@ -145,6 +145,9 @@ pub struct CaptureRecord {
     pub label: String,
     /// Which capture of this label this is, from 1.
     pub n: u32,
+    /// `heap` (the pooled objects plus the stack hits) or `stack` (the fast
+    /// stack-only scan).
+    pub kind: String,
     /// Unix seconds when the capture arrived.
     pub taken_unix: u64,
     /// The objects.
@@ -363,6 +366,22 @@ impl ModLink {
         Some(request_id)
     }
 
+    /// Asks the connected mod for a fast scan of the thread stacks only (the
+    /// answer is an object capture); returns the request id, `None` when no mod
+    /// is connected.
+    pub fn request_stack(&self) -> Option<u64> {
+        let mut inner = self.shared.lock();
+        if !inner.state.connected {
+            return None;
+        }
+        inner.next_id += 1;
+        let request_id = inner.next_id;
+        inner
+            .outgoing
+            .push_back(AppMessage::StackRequest { request_id });
+        Some(request_id)
+    }
+
     /// Waits up to `timeout` for the capture of `request_id` and takes it.
     /// `None` on timeout or when the mod disconnects.
     pub fn wait_objects(&self, request_id: u64, timeout: Duration) -> Option<ObjectsSnapshot> {
@@ -386,7 +405,12 @@ impl ModLink {
     }
 
     /// Stores a labelled capture (oldest dropped beyond a cap) and returns it.
-    pub fn record_capture(&self, label: &str, snapshot: ObjectsSnapshot) -> CaptureRecord {
+    pub fn record_capture(
+        &self,
+        label: &str,
+        kind: &str,
+        snapshot: ObjectsSnapshot,
+    ) -> CaptureRecord {
         let mut inner = self.shared.lock();
         inner.obs_seq += 1;
         let n = inner.captures.iter().filter(|c| c.label == label).count() as u32 + 1;
@@ -394,6 +418,7 @@ impl ModLink {
             seq: inner.obs_seq,
             label: label.to_owned(),
             n,
+            kind: kind.to_owned(),
             taken_unix: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs()),
@@ -1015,6 +1040,7 @@ mod tests {
                 address: 0x6283288,
                 expected: 40_000,
                 bytes: (0..40_000u32).map(|i| (i % 251) as u8).collect(),
+                key: None,
             }],
             notes: vec!["n".into()],
         };
@@ -1030,11 +1056,14 @@ mod tests {
             None,
             "taken once"
         );
-        let a = link.record_capture("hold", snap.clone());
-        let b = link.record_capture("hold", snap.clone());
-        let c = link.record_capture("relic_list", snap);
+        let a = link.record_capture("hold", "heap", snap.clone());
+        let b = link.record_capture("hold", "heap", snap.clone());
+        let c = link.record_capture("relic_list", "heap", snap);
         assert_eq!((a.n, b.n, c.n), (1, 2, 1));
         assert_eq!(link.captures().len(), 3);
+        assert_eq!(link.captures()[0].kind, "heap");
+        assert_eq!(link.request_stack().map(|_| ()), Some(()));
+        assert!(matches!(f.recv(), Some(AppMessage::StackRequest { .. })));
         link.clear_captures();
         assert!(link.captures().is_empty());
     }

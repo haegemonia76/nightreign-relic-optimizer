@@ -114,15 +114,41 @@ impl RegionInfo {
     }
 }
 
+/// The stack of one thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThreadStack {
+    /// Thread id.
+    pub thread_id: u32,
+    /// Low end of the reservation (`DeallocationStack`).
+    pub low: u64,
+    /// High end (`StackBase`).
+    pub high: u64,
+    /// Win32 start address of the thread (`0` when unknown), to tell the game's
+    /// threads apart.
+    pub start_address: u64,
+}
+
+impl ThreadStack {
+    /// The `(low, high)` range.
+    pub fn range(&self) -> (u64, u64) {
+        (self.low, self.high)
+    }
+}
+
+/// The ranges of `stacks`.
+pub fn stack_ranges(stacks: &[ThreadStack]) -> Vec<(u64, u64)> {
+    stacks.iter().map(ThreadStack::range).collect()
+}
+
 /// An address space that can be walked region by region.
 pub trait AddressSpace: MemoryReader {
     /// The region containing `addr`, or the next one above it; `None` past the
     /// end of the address space.
     fn region_at(&self, addr: u64) -> Option<RegionInfo>;
 
-    /// Address ranges `(low, high)` of the stacks of all threads of the
-    /// process; empty when they cannot be determined.
-    fn thread_stacks(&self) -> Vec<(u64, u64)> {
+    /// The stacks of all threads of the process; empty when they cannot be
+    /// determined.
+    fn thread_stacks(&self) -> Vec<ThreadStack> {
         Vec::new()
     }
 }
@@ -188,16 +214,41 @@ impl Target {
     }
 }
 
-/// The five targets for the module at `base`, from the pinned vtable RVAs of
-/// [`VTABLES`]. Classes whose RVA is not pinned are left out.
+/// More `Antique*` classes of the relic screen (every RTTI class with
+/// `Antique` in its name that has a vtable), pinned here because
+/// `signatures.rs` does not list them: (class, RVA of its vtable). Verified
+/// against the real exe by an ignored test.
+pub const EXTRA_CLASSES: [(&str, u32); 9] = [
+    ("AntiqueFilterDialog", 0x2c4_c358),
+    ("AntiqueSortDialog", 0x2c4_ce50),
+    ("AntiqueSortFilterTopDialog", 0x2c4_d150),
+    ("AntiqueListStatusViewParts", 0x2c4_c9a8),
+    ("AntiqueStandViewItem", 0x2c4_6c50),
+    ("AntiqueStandViewParts", 0x2c4_dd70),
+    ("AntiqueStatusViewParts", 0x2c4_dde8),
+    ("AntiqueViewModel", 0x2c4_6bd0),
+    ("AntiqueStandSlotStatusData", 0x2c4_6c00),
+];
+
+/// The targets for the module at `base`: the five core classes (pinned vtable
+/// RVAs of [`VTABLES`]) followed by [`EXTRA_CLASSES`]. Classes whose RVA is
+/// not pinned are left out.
 pub fn targets(base: u64) -> Vec<Target> {
-    CLASS_NAMES
+    let core = CLASS_NAMES.iter().filter_map(|name| {
+        let rva = VTABLES.iter().find(|v| v.name == *name)?.expected_rva?;
+        Some(Target::new(name, base, u64::from(rva)))
+    });
+    let extra = EXTRA_CLASSES
         .iter()
-        .filter_map(|name| {
-            let rva = VTABLES.iter().find(|v| v.name == *name)?.expected_rva?;
-            Some(Target::new(name, base, u64::from(rva)))
-        })
-        .collect()
+        .map(|&(name, rva)| Target::new(name, base, u64::from(rva)));
+    core.chain(extra).collect()
+}
+
+/// The upper 32 bits shared by all encoded targets, for a one-compare reject
+/// of almost every word; `None` when they differ.
+fn common_hi(targets: &[Target]) -> Option<u64> {
+    let hi = targets.first()?.encoded >> 32;
+    targets.iter().all(|t| t.encoded >> 32 == hi).then_some(hi)
 }
 
 /// Hits of one class.
@@ -307,10 +358,13 @@ fn scan_chunk(
     stacks: &[(u64, u64)],
     own: (u64, u64),
 ) {
+    let hi = common_hi(targets);
     for (i, w) in chunk.chunks_exact(8).enumerate() {
         let v = u64::from_le_bytes(w.try_into().expect("8 bytes")) ^ KEY;
-        // Cheap reject: every target shares the module's upper bits, so the
-        // encoded value of a hit must equal one of the few encoded targets.
+        // Cheap reject: every target shares the module's upper bits.
+        if hi.is_some_and(|h| v >> 32 != h) {
+            continue;
+        }
         let Some(t) = targets.iter().position(|t| t.encoded == v) else {
             continue;
         };
@@ -344,6 +398,7 @@ pub fn snapshot<R: MemoryReader>(
     reader: &R,
     targets: &[Target],
     result: &ScanResult,
+    stacks: &[ThreadStack],
     dump: bool,
     hero_byte: Option<u8>,
 ) -> ScreenSnapshot {
@@ -361,6 +416,11 @@ pub fn snapshot<R: MemoryReader>(
                     .stack_addresses
                     .iter()
                     .map(|a| format!("{a:#x}"))
+                    .collect(),
+                stack_keys: h
+                    .stack_addresses
+                    .iter()
+                    .map(|&a| stack_key(t.class, a, stacks))
                     .collect(),
                 dump: None,
                 words: Vec::new(),
@@ -487,9 +547,173 @@ pub fn capture<R: MemoryReader>(
             address: addr,
             expected,
             bytes,
+            key: None,
         });
     }
     snap
+}
+
+/// Stable identity of a stack-resident hit: class, owning thread and the
+/// offset of the hit from the stack base, so it can be matched across captures
+/// although the addresses move. `t?` when no known stack contains `addr`.
+pub fn stack_key(class: &str, addr: u64, stacks: &[ThreadStack]) -> String {
+    match stacks.iter().find(|t| (t.low..t.high).contains(&addr)) {
+        Some(t) => format!("stack:{class}:t{}:+{:#x}", t.thread_id, t.high - addr),
+        None => format!("stack:{class}:t?:{addr:#x}"),
+    }
+}
+
+/// A hit of a stack scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StackHit {
+    /// Index into the targets.
+    pub target: usize,
+    /// Owning thread.
+    pub thread_id: u32,
+    /// Address of the vtable word.
+    pub address: u64,
+}
+
+/// Result of [`scan_stacks`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StackScan {
+    /// All hits, in stack then address order.
+    pub hits: Vec<StackHit>,
+    /// Bytes of stack read.
+    pub bytes_scanned: u64,
+    /// Stacks examined.
+    pub stacks_scanned: u32,
+}
+
+/// Scans only the committed, readable part of the given thread stacks for the
+/// vtables of `targets`: the regions inside each reservation with exactly
+/// `PAGE_READWRITE` (the guard page and the uncommitted part below it are
+/// never read). `exclude` lists windows to ignore (the scanning thread's own
+/// stack); the scan buffer is excluded too. A few MiB in total, fast enough to
+/// repeat.
+pub fn scan_stacks<S: AddressSpace>(
+    space: &S,
+    targets: &[Target],
+    stacks: &[ThreadStack],
+    exclude: &[(u64, u64)],
+) -> StackScan {
+    let mut buf = vec![0u8; CHUNK];
+    let own = (buf.as_ptr() as u64, buf.as_ptr() as u64 + CHUNK as u64);
+    let mut out = StackScan::default();
+    let hi = common_hi(targets);
+    for st in stacks {
+        out.stacks_scanned += 1;
+        let mut addr = st.low;
+        while addr < st.high {
+            let Some(region) = space.region_at(addr) else {
+                break;
+            };
+            let end = region.base.saturating_add(region.size).min(st.high);
+            if end <= addr {
+                break;
+            }
+            if region.scannable() {
+                let mut at = region.base.max(addr);
+                while at < end {
+                    let n = ((end - at) as usize).min(CHUNK) & !7;
+                    if n == 0 {
+                        break;
+                    }
+                    if space.read(at, &mut buf[..n]) {
+                        out.bytes_scanned += n as u64;
+                        for (i, w) in buf[..n].chunks_exact(8).enumerate() {
+                            let v = u64::from_le_bytes(w.try_into().expect("8 bytes")) ^ KEY;
+                            if hi.is_some_and(|h| v >> 32 != h) {
+                                continue;
+                            }
+                            let Some(t) = targets.iter().position(|t| t.encoded == v) else {
+                                continue;
+                            };
+                            let a = at + (i as u64) * 8;
+                            if (own.0..own.1).contains(&a)
+                                || exclude.iter().any(|&(s, e)| (s..e).contains(&a))
+                            {
+                                continue;
+                            }
+                            out.hits.push(StackHit {
+                                target: t,
+                                thread_id: st.thread_id,
+                                address: a,
+                            });
+                        }
+                    }
+                    at += n as u64;
+                }
+            }
+            addr = end;
+        }
+    }
+    out
+}
+
+/// Bytes captured on each side of a stack hit.
+pub const WINDOW_HALF: u64 = 0x100;
+
+/// Reads the memory of each stack hit: the `#win` window of
+/// [`WINDOW_HALF`] bytes on each side (clamped to the committed region and the
+/// stack range) and the `#obj` bytes from the hit on, as if it were the object
+/// base, up to [`class_size`] (clamped the same way). Keys are
+/// [`stack_key`] plus the suffix. The total is capped at [`CAPTURE_TOTAL`].
+pub fn stack_objects<S: AddressSpace>(
+    space: &S,
+    targets: &[Target],
+    scan: &StackScan,
+    stacks: &[ThreadStack],
+) -> (Vec<CapturedObject>, Vec<String>) {
+    let mut objects = Vec::new();
+    let mut notes = Vec::new();
+    let mut total = 0usize;
+    for hit in &scan.hits {
+        let Some(t) = targets.get(hit.target) else {
+            continue;
+        };
+        let Some(st) = stacks.iter().find(|s| s.thread_id == hit.thread_id) else {
+            continue;
+        };
+        let Some(region) = space.region_at(hit.address) else {
+            continue;
+        };
+        let (rlo, rhi) = (
+            region.base.max(st.low),
+            region.base.saturating_add(region.size).min(st.high),
+        );
+        let key = stack_key(t.class, hit.address, stacks);
+        let win_lo = hit.address.saturating_sub(WINDOW_HALF).max(rlo);
+        let win_hi = (hit.address + WINDOW_HALF).min(rhi);
+        let obj_hi = (hit.address + u64::from(class_size(t.class))).min(rhi);
+        for (suffix, lo, hi, expected) in [
+            ("#win", win_lo, win_hi, (2 * WINDOW_HALF) as u32),
+            ("#obj", hit.address, obj_hi, class_size(t.class)),
+        ] {
+            if hi <= lo {
+                continue;
+            }
+            let len = (hi - lo) as usize;
+            if total + len > CAPTURE_TOTAL {
+                notes.push(format!("{key}{suffix} skipped: capture cap"));
+                continue;
+            }
+            let mut bytes = vec![0u8; len];
+            if !space.read(lo, &mut bytes) {
+                notes.push(format!("{key}{suffix}: {lo:#x}+{len:#x} not readable"));
+                continue;
+            }
+            total += len;
+            objects.push(CapturedObject {
+                class: t.class.to_owned(),
+                address: lo,
+                expected,
+                bytes,
+                key: Some(format!("{key}{suffix}")),
+            });
+        }
+    }
+    (objects, notes)
 }
 
 /// The reserved stack range of a thread from its TEB fields: `base` is
@@ -511,7 +735,7 @@ pub fn stack_range(base: u64, limit: u64, dealloc: u64) -> Option<(u64, u64)> {
 
 #[cfg(windows)]
 impl AddressSpace for crate::probe::ProcessReader {
-    fn thread_stacks(&self) -> Vec<(u64, u64)> {
+    fn thread_stacks(&self) -> Vec<ThreadStack> {
         use std::ffi::c_void;
         use std::mem::{size_of, transmute, zeroed};
         use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -570,8 +794,26 @@ impl AddressSpace for crate::probe::ProcessReader {
                                 }
                             };
                             let (base, limit, dealloc) = (get(8), get(0x10), get(0x1478));
-                            if let Some(r) = stack_range(base, limit, dealloc) {
-                                out.push(r);
+                            if let Some((low, high)) = stack_range(base, limit, dealloc) {
+                                // ThreadQuerySetWin32StartAddress.
+                                let mut start = 0u64;
+                                let th2 = OpenThread(QUERY_LIMITED, 0, e.th32ThreadID);
+                                if !th2.is_null() {
+                                    let _ = query(
+                                        th2,
+                                        9,
+                                        (&raw mut start).cast(),
+                                        8,
+                                        std::ptr::null_mut(),
+                                    );
+                                    CloseHandle(th2);
+                                }
+                                out.push(ThreadStack {
+                                    thread_id: e.th32ThreadID,
+                                    low,
+                                    high,
+                                    start_address: start,
+                                });
                             }
                         }
                     }
@@ -738,10 +980,11 @@ mod tests {
         put(&mut s, 0x2010_0000, vt("AntiqueEquipDialog") + 8); // near miss
         put(&mut s, 0x5000_0FF8, vt("AntiqueStandViewItemList"));
         let t = targets(BASE);
-        assert_eq!(t.len(), 5);
+        assert_eq!(t.len(), 14);
         let r = scan(&s, &t, &[], &[], &mut pace());
         let counts: Vec<u32> = r.hits.iter().map(|h| h.count).collect();
-        assert_eq!(counts, [2, 1, 0, 0, 1]);
+        assert_eq!(counts[..5], [2, 1, 0, 0, 1]);
+        assert!(counts[5..].iter().all(|&c| c == 0));
         assert_eq!(r.hits[0].addresses, [0x2000_0100, 0x2010_0008]);
         assert!(r.info.complete);
         assert_eq!(r.info.regions_scanned, 2);
@@ -836,7 +1079,7 @@ mod tests {
         s.regions[0].1[at..at + 4].copy_from_slice(&3u32.to_le_bytes());
         let t = targets(BASE);
         let r = scan(&s, &t, &[], &[], &mut pace());
-        let snap = snapshot(&s, &t, &r, true, Some(3));
+        let snap = snapshot(&s, &t, &r, &[], true, Some(3));
         let preset = snap
             .classes
             .iter()
@@ -855,7 +1098,7 @@ mod tests {
         assert_eq!(snap.hero_type, None);
         assert_eq!(snap.relic_list_open, None);
         // Without dump: counts and addresses only.
-        let plain = snapshot(&s, &t, &r, false, None);
+        let plain = snapshot(&s, &t, &r, &[], false, None);
         assert!(
             plain
                 .classes
@@ -872,7 +1115,7 @@ mod tests {
         let mut r = scan(&s, &t, &[], &[], &mut pace());
         r.info.complete = false;
         r.info.stopped_by = Some("time_budget".into());
-        let snap = snapshot(&s, &t, &r, false, None);
+        let snap = snapshot(&s, &t, &r, &[], false, None);
         assert_eq!(snap.relic_list_open, None);
         assert!(snap.notes.iter().any(|n| n.contains("prove nothing")));
     }
@@ -885,9 +1128,29 @@ mod tests {
     }
 
     #[test]
-    fn all_five_vtable_rvas_are_pinned() {
-        // The five classes all have a pinned RVA, so none is silently dropped.
-        assert_eq!(targets(BASE).len(), CLASS_NAMES.len());
+    fn every_class_has_a_pinned_vtable_rva() {
+        // None is silently dropped: the five core classes, then the extras.
+        let t = targets(BASE);
+        assert_eq!(t.len(), CLASS_NAMES.len() + EXTRA_CLASSES.len());
+        assert_eq!(t[0].class, "AntiqueEquipDialog");
+        assert_eq!(t[5].class, "AntiqueFilterDialog");
+        assert!(common_hi(&t).is_some());
+        assert_eq!(common_hi(&[]), None);
+    }
+
+    /// Needs the real game: `NR_GAME_DIR=... cargo test -p nr-mod -- --ignored real_exe`.
+    #[test]
+    #[ignore = "needs NR_GAME_DIR with the game executable"]
+    fn real_exe_extra_class_vtables_match_their_rtti() {
+        use crate::signatures::{Image, find_vtable};
+        let dir = std::env::var("NR_GAME_DIR").expect("NR_GAME_DIR");
+        let file = std::fs::read(std::path::Path::new(&dir).join("nightreign.exe")).unwrap();
+        let img = Image::from_file(&file).unwrap();
+        for (name, rva) in EXTRA_CLASSES {
+            let found =
+                find_vtable(&img, &format!("{name}@CS")).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(found, rva, "{name}");
+        }
     }
 
     #[test]
@@ -906,9 +1169,22 @@ mod tests {
             r.hits[0].stack_addresses,
             [0x7ffe_9000_0060, 0x7ffe_9000_0068]
         );
-        let snap = snapshot(&s, &t, &r, false, None);
+        let ts = [ThreadStack {
+            thread_id: 77,
+            low: 0x7ffe_8fff_0000,
+            high: 0x7ffe_9000_0800,
+            start_address: 0,
+        }];
+        let snap = snapshot(&s, &t, &r, &ts, false, None);
         assert_eq!(snap.classes[0].count, 1);
         assert_eq!(snap.classes[0].stack_hits, 2);
+        assert_eq!(
+            snap.classes[0].stack_keys,
+            [
+                "stack:AntiqueEquipDialog:t77:+0x7a0",
+                "stack:AntiqueEquipDialog:t77:+0x798"
+            ]
+        );
         assert_eq!(snap.relic_list_open, None, "a count never decides");
         // Without known stacks the same hits count as objects.
         let r = scan(&s, &t, &[], &[], &mut pace());
@@ -997,5 +1273,98 @@ mod tests {
         assert_eq!(class_size("AntiqueEquipDialog"), 0x13fe8);
         assert_eq!(class_size("AntiqueStandPresetDialog"), 0x3580);
         assert_eq!(class_size("AntiqueStandViewItemList"), 0x4000);
+    }
+
+    fn stack_space() -> (Space, Vec<ThreadStack>) {
+        // Thread 5: reserved 0x7ffe_9000_0000..0x7ffe_9010_0000; only the top
+        // 0x2000 are committed read/write, a guard page and reserved memory below.
+        let high = 0x7ffe_9010_0000u64;
+        let mut s = space(vec![
+            (
+                region(high - 0x2000, 0x2000, PAGE_READWRITE, true, true),
+                vec![0; 0x2000],
+            ),
+            (
+                region(high - 0x3000, 0x1000, 0x104, true, true),
+                vec![0xFF; 0x1000],
+            ),
+            (
+                region(high - 0x10_0000, 0x10_0000 - 0x3000, 0x01, true, false),
+                vec![],
+            ),
+            rw(0x2000_0000, 0x1000),
+        ]);
+        put(&mut s, high - 0x1060, vt("AntiqueEquipDialog"));
+        put(&mut s, high - 0x1ff8, vt("AntiqueStandViewItemList"));
+        // A heap object is not a stack hit.
+        put(&mut s, 0x2000_0100, vt("AntiqueEquipDialog"));
+        // The guard page holds a vtable word too, but is never read.
+        s.regions[1].1[0..8].copy_from_slice(&vt("AntiqueEquipDialog").to_le_bytes());
+        (
+            s,
+            vec![ThreadStack {
+                thread_id: 5,
+                low: high - 0x10_0000,
+                high,
+                start_address: 0x1234,
+            }],
+        )
+    }
+
+    #[test]
+    fn stack_scan_reads_only_the_committed_part_and_keys_hits_by_offset() {
+        let (s, stacks) = stack_space();
+        let t = targets(BASE);
+        let r = scan_stacks(&s, &t, &stacks, &[]);
+        assert_eq!(r.stacks_scanned, 1);
+        assert_eq!(r.bytes_scanned, 0x2000, "guard and reserved are never read");
+        let hits: Vec<_> = r.hits.iter().map(|h| (h.target, h.thread_id)).collect();
+        assert_eq!(hits, [(4, 5), (0, 5)]);
+        assert_eq!(
+            stack_key("AntiqueEquipDialog", r.hits[1].address, &stacks),
+            "stack:AntiqueEquipDialog:t5:+0x1060"
+        );
+        // The key does not change when the whole stack sits elsewhere.
+        let moved = [ThreadStack {
+            low: stacks[0].low + 0x10_0000,
+            high: stacks[0].high + 0x10_0000,
+            ..stacks[0]
+        }];
+        assert_eq!(
+            stack_key("AntiqueEquipDialog", r.hits[1].address + 0x10_0000, &moved),
+            "stack:AntiqueEquipDialog:t5:+0x1060"
+        );
+        assert_eq!(stack_key("X", 0x10, &stacks), "stack:X:t?:0x10");
+        // Excluded windows (the scanner's own stack) are ignored.
+        let own = (r.hits[0].address, r.hits[0].address + 8);
+        assert_eq!(scan_stacks(&s, &t, &stacks, &[own]).hits.len(), 1);
+        // No stacks, no hits.
+        assert!(scan_stacks(&s, &t, &[], &[]).hits.is_empty());
+    }
+
+    #[test]
+    fn stack_hits_are_captured_as_window_and_object_with_stable_keys() {
+        let (mut s, stacks) = stack_space();
+        let t = targets(BASE);
+        let hit = stacks[0].high - 0x1060;
+        // Mark the word after the vtable pointer.
+        put(&mut s, hit + 8, 0xABCD);
+        let r = scan_stacks(&s, &t, &stacks, &[]);
+        let (objs, notes) = stack_objects(&s, &t, &r, &stacks);
+        assert!(notes.is_empty(), "{notes:?}");
+        let by = |k: &str| objs.iter().find(|o| o.key.as_deref() == Some(k)).unwrap();
+        let obj = by("stack:AntiqueEquipDialog:t5:+0x1060#obj");
+        // Equip is 0x13fe8 bytes but the stack ends 0x1060 above the hit.
+        assert_eq!((obj.address, obj.bytes.len()), (hit, 0x1060));
+        assert_eq!(obj.expected, 0x13fe8);
+        assert_eq!(&obj.bytes[8..16], &0xABCDu64.to_le_bytes());
+        let win = by("stack:AntiqueEquipDialog:t5:+0x1060#win");
+        assert_eq!((win.address, win.bytes.len()), (hit - 0x100, 0x200));
+        // The second hit sits 8 bytes above the committed bottom: the window
+        // is clamped to the region, not extended into the guard page.
+        let low_win = by("stack:AntiqueStandViewItemList:t5:+0x1ff8#win");
+        assert_eq!(low_win.address, stacks[0].high - 0x2000);
+        assert_eq!(low_win.bytes.len(), 8 + 0x100);
+        assert_eq!(objs.len(), 4);
     }
 }

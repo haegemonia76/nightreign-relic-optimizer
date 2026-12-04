@@ -169,6 +169,9 @@ mod entry {
                 match m {
                     crate::link::AppMessage::ProbeRequest => out.probe = true,
                     crate::link::AppMessage::RelicsRequest => out.relics = true,
+                    crate::link::AppMessage::StackRequest { request_id } => {
+                        out.stack = Some(request_id)
+                    }
                     crate::link::AppMessage::ObjectsRequest {
                         request_id,
                         max_per_object,
