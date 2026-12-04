@@ -1,0 +1,3 @@
+[target.x86_64-pc-windows-msvc]
+# Static CRT: the mod DLL must not depend on a VC++ runtime DLL inside the game process.
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/ignore:4099"]

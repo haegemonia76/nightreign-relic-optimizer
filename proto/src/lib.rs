@@ -1,0 +1,521 @@
+//! Wire protocol between the in-game mod and the local app (ADR 0007, slice "local link").
+//!
+//! Transport: TCP on `127.0.0.1`. Framing: one JSON object per line (`\n`
+//! terminated, optional `\r` tolerated), at most [`MAX_LINE_BYTES`] bytes per
+//! line including the terminator. Every object has a `"type"` discriminator in
+//! `snake_case`. Unknown fields are ignored (forward compatible); an unknown
+//! `type` is reported as [`ProtoError::UnknownType`] so the receiver can answer
+//! with [`AppMessage::Refuse`]. Oversize lines are dropped and reported without
+//! buffering them.
+//!
+//! Handshake: the mod opens the connection and sends [`ModMessage::Hello`]
+//! (carrying the protocol version and the per-run token from the link file);
+//! the app answers [`AppMessage::Welcome`] or [`AppMessage::Refuse`] and closes.
+//! After that either side may send any message of its direction.
+//!
+//! Link file: the app writes [`LINK_FILE_NAME`] next to the mod DLL
+//! (`{"port": 1234, "token": "..."}`), see [`LinkFile`].
+
+use std::collections::VecDeque;
+use std::io::{self, Read};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+/// Protocol version. Bumped on any incompatible change of the messages below.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Maximum size of one framed line in bytes, terminator included.
+pub const MAX_LINE_BYTES: usize = 64 * 1024;
+
+/// File name of the link file the app writes next to the mod DLL.
+pub const LINK_FILE_NAME: &str = "nr-link.json";
+
+/// Maximum size accepted when reading a link file.
+pub const MAX_LINK_FILE_BYTES: u64 = 4 * 1024;
+
+/// Errors of this crate.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum ProtoError {
+    /// A line exceeded [`MAX_LINE_BYTES`].
+    #[error("line exceeds {MAX_LINE_BYTES} bytes")]
+    Oversize,
+    /// The line is not valid JSON, lacks a `type`, or does not match its type.
+    #[error("invalid message: {0}")]
+    Invalid(String),
+    /// Well-formed JSON whose `type` is not a message of this direction.
+    #[error("unknown message type {0:?}")]
+    UnknownType(String),
+    /// The link file is malformed.
+    #[error("invalid link file: {0}")]
+    BadLinkFile(String),
+    /// The link file names an address other than `127.0.0.1`.
+    #[error("link file address {0:?} is not 127.0.0.1")]
+    NonLoopback(String),
+}
+
+/// Messages sent by the mod to the app.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ModMessage {
+    /// First message of a connection.
+    Hello {
+        /// Protocol version the mod speaks ([`PROTOCOL_VERSION`]).
+        protocol: u32,
+        /// Mod version string.
+        mod_version: String,
+        /// Game version the mod runs in (for example `1.03.3.0`).
+        game_version: String,
+        /// Build hash (SHA-256 hex) of the game executable.
+        build_hash: String,
+        /// Per-run token read from the link file. A guard against other local
+        /// processes, not strong authentication.
+        token: String,
+    },
+    /// Liveness probe; the app answers [`AppMessage::Pong`].
+    Ping,
+    /// Current hero (`hero_type` 1-10, `None` when unknown).
+    Hero {
+        /// Hero type read from the game.
+        hero_type: Option<u8>,
+    },
+    /// Relic screen state.
+    Screen {
+        /// Whether the relic list is open.
+        relic_list_open: bool,
+        /// Hero shown, when known.
+        hero_type: Option<u8>,
+    },
+    /// Outcome of an [`AppMessage::Apply`].
+    ApplyResult {
+        /// Id of the request this answers.
+        request_id: u64,
+        /// Whether the apply (or dry run) succeeded.
+        ok: bool,
+        /// Failure description when `ok` is false.
+        #[serde(default)]
+        error: Option<String>,
+    },
+}
+
+/// Messages sent by the app to the mod.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AppMessage {
+    /// Accepts the mod's hello.
+    Welcome {
+        /// Protocol version the app speaks.
+        protocol: u32,
+        /// App version string.
+        app_version: String,
+    },
+    /// Answer to [`ModMessage::Ping`].
+    Pong,
+    /// Apply a build to the current hero.
+    Apply {
+        /// Id echoed in the [`ModMessage::ApplyResult`].
+        request_id: u64,
+        /// Hero the build is for.
+        hero_type: u8,
+        /// Vessel id.
+        vessel_id: u32,
+        /// Relic handles, three normal slots then three deep slots.
+        relics: [u32; 6],
+        /// Validate and log only, do not write.
+        dry_run: bool,
+    },
+    /// The app refuses the peer or a message (protocol mismatch, bad token,
+    /// unknown message type).
+    Refuse {
+        /// Human readable reason.
+        reason: String,
+    },
+}
+
+const MOD_TYPES: &[&str] = &["hello", "ping", "hero", "screen", "apply_result"];
+const APP_TYPES: &[&str] = &["welcome", "pong", "apply", "refuse"];
+
+fn decode<T: DeserializeOwned>(line: &[u8], known: &[&str]) -> Result<T, ProtoError> {
+    if line.len() > MAX_LINE_BYTES {
+        return Err(ProtoError::Oversize);
+    }
+    let value: serde_json::Value =
+        serde_json::from_slice(line).map_err(|e| ProtoError::Invalid(e.to_string()))?;
+    let ty = value
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| ProtoError::Invalid("missing string field \"type\"".into()))?;
+    if !known.contains(&ty) {
+        return Err(ProtoError::UnknownType(ty.to_owned()));
+    }
+    serde_json::from_value(value).map_err(|e| ProtoError::Invalid(e.to_string()))
+}
+
+/// Decodes one line (without or with its terminator) sent by the mod.
+pub fn decode_mod(line: &[u8]) -> Result<ModMessage, ProtoError> {
+    decode(line, MOD_TYPES)
+}
+
+/// Decodes one line (without or with its terminator) sent by the app.
+pub fn decode_app(line: &[u8]) -> Result<AppMessage, ProtoError> {
+    decode(line, APP_TYPES)
+}
+
+/// Encodes a message as one `\n` terminated line.
+pub fn encode<T: Serialize>(message: &T) -> Result<Vec<u8>, ProtoError> {
+    let mut out = serde_json::to_vec(message).map_err(|e| ProtoError::Invalid(e.to_string()))?;
+    out.push(b'\n');
+    if out.len() > MAX_LINE_BYTES {
+        return Err(ProtoError::Oversize);
+    }
+    Ok(out)
+}
+
+/// One framing result of [`FrameReader`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Frame {
+    /// A complete line, terminator and trailing `\r` stripped.
+    Line(Vec<u8>),
+    /// A line longer than [`MAX_LINE_BYTES`] was dropped (reported once).
+    Oversize,
+}
+
+/// Strict line framer over a [`Read`]. Never buffers more than
+/// [`MAX_LINE_BYTES`] plus one read chunk, and keeps partial data across read
+/// timeouts so it can be used with sockets that have a read timeout.
+pub struct FrameReader<R> {
+    inner: R,
+    buf: Vec<u8>,
+    discarding: bool,
+    ready: VecDeque<Frame>,
+}
+
+impl<R: Read> FrameReader<R> {
+    /// Wraps a reader.
+    pub fn new(inner: R) -> Self {
+        Self {
+            inner,
+            buf: Vec::new(),
+            discarding: false,
+            ready: VecDeque::new(),
+        }
+    }
+
+    /// The wrapped reader.
+    pub fn get_ref(&self) -> &R {
+        &self.inner
+    }
+
+    /// Next frame. `Ok(None)` is end of stream (a trailing partial line is
+    /// dropped). A read timeout surfaces as an error for which
+    /// [`is_timeout`] is true; calling again resumes without losing data.
+    pub fn next_frame(&mut self) -> io::Result<Option<Frame>> {
+        loop {
+            if let Some(frame) = self.ready.pop_front() {
+                return Ok(Some(frame));
+            }
+            self.extract();
+            if let Some(frame) = self.ready.pop_front() {
+                return Ok(Some(frame));
+            }
+            let mut chunk = [0u8; 4096];
+            match self.inner.read(&mut chunk) {
+                Ok(0) => return Ok(None),
+                Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn extract(&mut self) {
+        let mut start = 0;
+        while let Some(rel) = self.buf[start..].iter().position(|&b| b == b'\n') {
+            let end = start + rel;
+            if self.discarding {
+                self.discarding = false;
+            } else if end - start + 1 > MAX_LINE_BYTES {
+                self.ready.push_back(Frame::Oversize);
+            } else {
+                let mut line = self.buf[start..end].to_vec();
+                if line.last() == Some(&b'\r') {
+                    line.pop();
+                }
+                self.ready.push_back(Frame::Line(line));
+            }
+            start = end + 1;
+        }
+        self.buf.drain(..start);
+        if self.buf.len() >= MAX_LINE_BYTES && !self.discarding {
+            self.buf.clear();
+            self.discarding = true;
+            self.ready.push_back(Frame::Oversize);
+        } else if self.discarding {
+            self.buf.clear();
+        }
+    }
+}
+
+/// True when an I/O error is a socket read timeout (platform dependent kind).
+pub fn is_timeout(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
+}
+
+/// Content of the link file the app writes next to the mod DLL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkFile {
+    /// Address; defaults to and must be `127.0.0.1`.
+    #[serde(default = "default_host")]
+    pub host: String,
+    /// TCP port the app listens on.
+    pub port: u16,
+    /// Random per-run token (guard against other local processes only).
+    pub token: String,
+}
+
+fn default_host() -> String {
+    Ipv4Addr::LOCALHOST.to_string()
+}
+
+impl LinkFile {
+    /// Parses a link file, rejecting malformed content and port 0.
+    pub fn parse(bytes: &[u8]) -> Result<Self, ProtoError> {
+        if bytes.len() as u64 > MAX_LINK_FILE_BYTES {
+            return Err(ProtoError::BadLinkFile("file too large".into()));
+        }
+        let file: Self =
+            serde_json::from_slice(bytes).map_err(|e| ProtoError::BadLinkFile(e.to_string()))?;
+        if file.port == 0 {
+            return Err(ProtoError::BadLinkFile("port 0".into()));
+        }
+        if file.token.is_empty() {
+            return Err(ProtoError::BadLinkFile("empty token".into()));
+        }
+        Ok(file)
+    }
+
+    /// The socket address to connect to; only `127.0.0.1` is accepted.
+    pub fn socket_addr(&self) -> Result<SocketAddr, ProtoError> {
+        match self.host.parse::<IpAddr>() {
+            Ok(IpAddr::V4(ip)) if ip == Ipv4Addr::LOCALHOST => {
+                Ok(SocketAddr::new(ip.into(), self.port))
+            }
+            _ => Err(ProtoError::NonLoopback(self.host.clone())),
+        }
+    }
+}
+
+/// Compares two tokens without early exit on the first differing byte.
+pub fn token_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let mut diff = a.len() ^ b.len();
+    for i in 0..a.len().max(b.len()) {
+        diff |= usize::from(a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0));
+    }
+    diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hello() -> ModMessage {
+        ModMessage::Hello {
+            protocol: PROTOCOL_VERSION,
+            mod_version: "0.1.0".into(),
+            game_version: "1.0".into(),
+            build_hash: "ab".into(),
+            token: "t".into(),
+        }
+    }
+
+    #[test]
+    fn mod_messages_round_trip() {
+        let all = [
+            hello(),
+            ModMessage::Ping,
+            ModMessage::Hero { hero_type: Some(3) },
+            ModMessage::Hero { hero_type: None },
+            ModMessage::Screen {
+                relic_list_open: true,
+                hero_type: Some(10),
+            },
+            ModMessage::ApplyResult {
+                request_id: u64::MAX,
+                ok: false,
+                error: Some("x\ny".into()),
+            },
+        ];
+        for m in all {
+            let line = encode(&m).unwrap();
+            assert_eq!(line.iter().filter(|&&b| b == b'\n').count(), 1);
+            assert_eq!(decode_mod(&line).unwrap(), m);
+        }
+    }
+
+    #[test]
+    fn app_messages_round_trip() {
+        let all = [
+            AppMessage::Welcome {
+                protocol: 1,
+                app_version: "9".into(),
+            },
+            AppMessage::Pong,
+            AppMessage::Apply {
+                request_id: 7,
+                hero_type: 2,
+                vessel_id: 1000,
+                relics: [1, 2, 3, 4, 5, 6],
+                dry_run: true,
+            },
+            AppMessage::Refuse {
+                reason: "no".into(),
+            },
+        ];
+        for m in all {
+            assert_eq!(decode_app(&encode(&m).unwrap()).unwrap(), m);
+        }
+    }
+
+    #[test]
+    fn unknown_fields_ignored_unknown_types_reported() {
+        let m = decode_mod(br#"{"type":"hero","hero_type":4,"extra":[1,2]}"#).unwrap();
+        assert_eq!(m, ModMessage::Hero { hero_type: Some(4) });
+        let m = decode_mod(br#"{"type":"apply_result","request_id":1,"ok":true}"#).unwrap();
+        assert!(matches!(m, ModMessage::ApplyResult { error: None, .. }));
+        assert_eq!(
+            decode_mod(br#"{"type":"teleport"}"#),
+            Err(ProtoError::UnknownType("teleport".into()))
+        );
+        // A message of the other direction is unknown here.
+        assert!(matches!(
+            decode_mod(br#"{"type":"pong"}"#),
+            Err(ProtoError::UnknownType(_))
+        ));
+        assert!(matches!(
+            decode_app(br#"{"type":"ping"}"#),
+            Err(ProtoError::UnknownType(_))
+        ));
+    }
+
+    #[test]
+    fn malformed_input_is_rejected_not_panicking() {
+        for bad in [
+            &b""[..],
+            b"not json",
+            b"[]",
+            b"{}",
+            b"{\"type\":5}",
+            b"{\"type\":\"hero\",\"hero_type\":\"x\"}",
+            b"{\"type\":\"hero\",\"hero_type\":300}",
+            b"\xff\xfe",
+        ] {
+            assert!(
+                matches!(decode_mod(bad), Err(ProtoError::Invalid(_))),
+                "{bad:?}"
+            );
+        }
+        let deep = format!("{}{}", "[".repeat(10_000), "]".repeat(10_000));
+        assert!(decode_mod(deep.as_bytes()).is_err());
+        let big = vec![b' '; MAX_LINE_BYTES + 1];
+        assert_eq!(decode_mod(&big), Err(ProtoError::Oversize));
+    }
+
+    #[test]
+    fn framer_splits_lines_and_survives_chunking() {
+        struct OneByte<'a>(&'a [u8]);
+        impl Read for OneByte<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.0.is_empty() {
+                    return Ok(0);
+                }
+                buf[0] = self.0[0];
+                self.0 = &self.0[1..];
+                Ok(1)
+            }
+        }
+        let mut r = FrameReader::new(OneByte(b"a\r\nbc\n\nlast"));
+        assert_eq!(r.next_frame().unwrap(), Some(Frame::Line(b"a".to_vec())));
+        assert_eq!(r.next_frame().unwrap(), Some(Frame::Line(b"bc".to_vec())));
+        assert_eq!(r.next_frame().unwrap(), Some(Frame::Line(Vec::new())));
+        assert_eq!(r.next_frame().unwrap(), None);
+    }
+
+    #[test]
+    fn framer_drops_oversize_and_recovers() {
+        let mut data = vec![b'x'; MAX_LINE_BYTES * 3];
+        data.push(b'\n');
+        data.extend_from_slice(b"ok\n");
+        let mut exact = vec![b'y'; MAX_LINE_BYTES]; // terminator makes it too long
+        exact.push(b'\n');
+        data.extend_from_slice(&exact);
+        data.extend_from_slice(b"fine\n");
+        let mut r = FrameReader::new(&data[..]);
+        assert_eq!(r.next_frame().unwrap(), Some(Frame::Oversize));
+        assert_eq!(r.next_frame().unwrap(), Some(Frame::Line(b"ok".to_vec())));
+        assert_eq!(r.next_frame().unwrap(), Some(Frame::Oversize));
+        assert_eq!(r.next_frame().unwrap(), Some(Frame::Line(b"fine".to_vec())));
+        assert_eq!(r.next_frame().unwrap(), None);
+    }
+
+    #[test]
+    fn framer_oversize_without_newline_keeps_memory_bounded() {
+        struct Endless(usize);
+        impl Read for Endless {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.0 == 0 {
+                    return Ok(0);
+                }
+                let n = buf.len().min(self.0);
+                buf[..n].fill(b'z');
+                self.0 -= n;
+                Ok(n)
+            }
+        }
+        let mut r = FrameReader::new(Endless(MAX_LINE_BYTES * 10));
+        assert_eq!(r.next_frame().unwrap(), Some(Frame::Oversize));
+        assert!(r.buf.len() < MAX_LINE_BYTES + 4096);
+        assert_eq!(r.next_frame().unwrap(), None);
+    }
+
+    #[test]
+    fn link_file_accepts_only_ipv4_loopback() {
+        let ok = LinkFile::parse(br#"{"port":4000,"token":"abc"}"#).unwrap();
+        assert_eq!(ok.socket_addr().unwrap(), "127.0.0.1:4000".parse().unwrap());
+        for host in [
+            "192.168.1.2",
+            "0.0.0.0",
+            "::1",
+            "localhost",
+            "127.0.0.2",
+            "example.com",
+            "",
+        ] {
+            let f = LinkFile {
+                host: host.into(),
+                port: 1,
+                token: "t".into(),
+            };
+            assert!(
+                matches!(f.socket_addr(), Err(ProtoError::NonLoopback(_))),
+                "{host}"
+            );
+        }
+        assert!(LinkFile::parse(br#"{"port":0,"token":"abc"}"#).is_err());
+        assert!(LinkFile::parse(br#"{"port":1,"token":""}"#).is_err());
+        assert!(LinkFile::parse(b"junk").is_err());
+        assert!(LinkFile::parse(&vec![b' '; 5000]).is_err());
+    }
+
+    #[test]
+    fn token_comparison() {
+        assert!(token_eq("abc", "abc"));
+        assert!(!token_eq("abc", "abd"));
+        assert!(!token_eq("abc", "abcd"));
+        assert!(!token_eq("", "a"));
+    }
+}

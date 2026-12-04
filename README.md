@@ -11,6 +11,10 @@ Proposes relic builds for Elden Ring Nightreign from the relics you own, for the
 
 See `CONTEXT.md` and `docs/adr/`.
 
+## In-game mod (phase 2, experimental)
+
+A Rust DLL loaded by me3 as a native; for now it only logs that it loaded. Build and profile setup: `docs/mod-build.md`.
+
 ## Tuning the weights
 
 Builds are ranked by weights: a number per effect (or per category of effects), per hero and objective. The shipped base values are a first guess. Change them in the app (the "Tune weights" panel under the builds, which edits the file below) or by hand.

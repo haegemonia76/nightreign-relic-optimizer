@@ -8,5 +8,7 @@
 
 pub mod api;
 pub mod cli;
+pub mod eac;
+pub mod modlink;
 pub mod server;
 pub mod weights_api;
