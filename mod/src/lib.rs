@@ -253,14 +253,7 @@ mod entry {
                 // SAFETY: `init_thread` has the required signature and takes
                 // the module handle by value.
                 let handle = unsafe {
-                    CreateThread(
-                        ptr::null(),
-                        0,
-                        Some(init_thread),
-                        hinst as *mut c_void,
-                        0,
-                        ptr::null_mut(),
-                    )
+                    CreateThread(ptr::null(), 0, Some(init_thread), hinst, 0, ptr::null_mut())
                 };
                 if !handle.is_null() {
                     // SAFETY: handle was just returned by CreateThread; the

@@ -453,6 +453,14 @@ function planView(r, hero, build) {
   ]);
 }
 
+// "Changed: a; b." from the server's plain-language list (empty -> "").
+function changesSentence(r, label) {
+  const list = r && Array.isArray(r.changes) ? r.changes : [];
+  if (!list.length) return "";
+  const text = list.join("; ");
+  return ` ${label} ${text.charAt(0).toUpperCase()}${text.slice(1)}.`;
+}
+
 async function applyInGame(build, hero, btn, out) {
   const dry = $("dry-run").checked;
   if (!dry && !window.confirm(
@@ -483,8 +491,8 @@ async function applyInGame(build, hero, btn, out) {
     const warn = r.warnings && r.warnings.length ? ` ${r.warnings.join(" ")}` : "";
     if (r.ok) {
       say("ok", (dry
-        ? "Dry run succeeded: nothing was written. The mod would change:"
-        : "Applied in the running game. Open the Relic Rites screen to check it. Changed:") + warn + tail,
+        ? "Dry run succeeded: nothing was written." + changesSentence(r, "The mod would change:")
+        : "Applied in the running game. Open the Relic Rites screen to check it." + changesSentence(r, "Changed:")) + warn + tail,
       planView(r, hero, build));
     } else {
       say("error", `The mod refused or failed: ${r.error || "unknown"}. ${dry ? "" : "Nothing was applied unless stated above."}${warn}${tail}`);
@@ -507,7 +515,7 @@ async function undoInGame() {
   try {
     const r = await api("/api/mod/undo", {});
     out.className = `game-result ${r.ok ? "ok" : "error"}`;
-    out.textContent = r.ok ? "Restored the previous relics in the game." : `Undo refused or failed: ${r.error || "unknown"}.`;
+    out.textContent = r.ok ? `Restored the previous relics in the game.${changesSentence(r, "Restored:")} The save file (.sl2 or .co2) was not modified.` : `Undo refused or failed: ${r.error || "unknown"}.`;
   } catch (e) {
     out.className = "game-result error";
     out.textContent = `${e.message} Nothing was changed.`;

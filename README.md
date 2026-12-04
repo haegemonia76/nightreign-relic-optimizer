@@ -13,7 +13,9 @@ See `CONTEXT.md` and `docs/adr/`.
 
 ## In-game mod (phase 2, experimental)
 
-A Rust DLL loaded by me3 as a native; for now it only logs that it loaded. Build and profile setup: `docs/mod-build.md`.
+A Rust DLL loaded by me3 as a native. With the app it can apply a build to a vessel in the running game's memory (dry run by default, undo available, nothing written to `.sl2`).
+
+**Offline, Seamless Co-op or private servers only. Never with Easy Anti-Cheat, never via `start_protected_game.exe`; ban safety cannot be guaranteed.** Install, me3 profile, opt-in, troubleshooting: `docs/mod-install.md`. Build: `docs/mod-build.md`. After a game update: `docs/mod-updates.md`.
 
 ### Connecting the app and the mod
 
@@ -28,8 +30,8 @@ Without `--link-dir` the file goes to `nr-optimizer/mod/` in your config directo
 With the mod connected:
 
 - **Hero:** the picker takes the hero the game shows once, when the mod first connects, and labels it "(from game)". After that the selection is yours; **Use game hero** reads it again on demand.
-- **Apply in game** (next to **Add preset to save** on every build) sends the build to the mod. It is enabled only while the mod is connected, the relic list is open in the game for the same hero, and no Easy Anti-Cheat process is detected. **Dry run** makes the mod check the build and change nothing. The result states that the game path was used and that no save file was modified; `.sl2` is never modified by the app.
-- The in-game apply itself ships with a later mod release. Until then the mod answers with an error or not at all; the UI reports exactly that (a timeout reads "the mod did not answer") and never shows success.
+- **Apply in game** (next to **Add preset to save** on every build) sends the build to the mod. It is enabled only while the mod is connected and no Easy Anti-Cheat process is detected; the hero is the one chosen in the app, and you apply from the Hold with the Relic Rites screen closed (the mod does not detect screens, ADR 0008). **Dry run** makes the mod check the build and change nothing. The result states that the game path was used and that no save file was modified; `.sl2` is never modified by the app.
+- A real apply needs `allow_apply = true` in `nr-mod.toml` next to the DLL (`docs/mod-install.md`); otherwise the mod refuses and the UI says so. A timeout reads "the mod did not answer"; the UI never shows success it did not get.
 
 `POST /api/mod/apply` takes `{profile, hero, vessel_id, relics: [6], dry_run}` for the loaded profile, and `GET /api/state` has a `mod` object with the connection, versions, latest hero and screen, and the Easy Anti-Cheat scan.
 

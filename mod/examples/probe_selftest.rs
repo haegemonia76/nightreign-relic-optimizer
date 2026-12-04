@@ -290,7 +290,7 @@ fn main() {
             "stack scan reads only a small committed part",
             sres.bytes_scanned > 0 && sres.bytes_scanned < 64 << 20,
         );
-        drop(on_stack);
+        std::hint::black_box(on_stack);
         object[0x100] = 0;
         let again = scan(&r, &targets, &[stack], &ranges, &mut RealPace::new());
         check(

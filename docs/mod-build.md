@@ -20,6 +20,16 @@ target/x86_64-pc-windows-msvc/release/nr_mod.dll
 
 The host build is unaffected: `cargo check -p nr-mod` and `cargo test -p nr-mod` run on Linux.
 
+## Lint the Windows code
+
+The `#[cfg(windows)]` code (DllMain, the ProcessWriter, the spawn path, the guard's process readers, the probe/screen/gaitem/apply readers) is not compiled on the host, so the host clippy does not see it. Lint it with the Windows target:
+
+```sh
+cargo xwin clippy --target x86_64-pc-windows-msvc --offline -p nr-mod --all-targets -- -D warnings
+```
+
+This is expected to finish with no warnings (VERIFIED with `cargo xwin clippy` on the maintainer's machine). Run it together with the host `cargo clippy -p nr-mod --all-targets -- -D warnings` before changing `mod/`.
+
 ## Add it to an me3 profile
 
 Copy `nr_mod.dll` to a folder of your choice and add a `[[natives]]` entry to a copy of your me3 profile (single quotes avoid escaping backslashes; relative paths are relative to the profile):

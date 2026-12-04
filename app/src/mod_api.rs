@@ -217,6 +217,31 @@ impl AppState {
             .collect()
     }
 
+    /// Plain-language list of what the plan changes, from the plan itself
+    /// (empty without a plan). Slots whose handle is unchanged do not count.
+    fn plan_changes(plan: &ApplyPlan) -> Vec<String> {
+        let changed = (0..6)
+            .filter(|&i| plan.old_relics[i] != plan.new_relics[i])
+            .count();
+        let mut out = vec![if changed == 0 {
+            format!(
+                "vessel {} loadout unchanged (already identical)",
+                plan.vessel_id
+            )
+        } else {
+            format!(
+                "vessel {} loadout replaced ({changed} of 6 slots changed)",
+                plan.vessel_id
+            )
+        }];
+        if plan.old_current_vessel == Some(plan.new_current_vessel) {
+            out.push(format!("current vessel stays {}", plan.new_current_vessel));
+        } else {
+            out.push(format!("current vessel set to {}", plan.new_current_vessel));
+        }
+        out
+    }
+
     fn outcome_json(&self, outcome: &ApplyOutcome, request_id: u64) -> Value {
         let inventory = self.modlink.link.as_ref().and_then(|l| l.state().relics);
         json!({
@@ -226,6 +251,7 @@ impl AppState {
             "undo_available": outcome.undo_available,
             "plan": outcome.plan,
             "slots": outcome.plan.as_ref().map(|p| self.plan_slots(p, inventory.as_ref())),
+            "changes": outcome.plan.as_ref().map_or_else(Vec::new, Self::plan_changes),
             "path": "game",
             "save_modified": false,
             "request_id": request_id,
@@ -860,6 +886,14 @@ mod tests {
         assert_eq!(slot0["new"]["name"], "Relic #100");
         assert_eq!(r["slots"][1]["new"]["empty"], true);
         assert_eq!(r["slots"][3]["deep"], true);
+        // Plain-language changes computed from the plan (2 slots differ).
+        assert_eq!(
+            r["changes"],
+            json!([
+                "vessel 1000 loadout replaced (2 of 6 slots changed)",
+                "current vessel set to 1000"
+            ])
+        );
         // A real apply, with replace.
         let mut real = body(3, 1000, [R1, 0, 0, R2, 0, 0], false);
         real["replace"] = json!(true);
@@ -969,6 +1003,27 @@ mod tests {
                 .iter()
                 .all(|m| !matches!(m, AppMessage::Apply { .. })),
             "the mod was never asked"
+        );
+    }
+
+    #[test]
+    fn plan_changes_describe_the_plan_without_game_text() {
+        let mut p = plan(3, 3006, [G1, G2, 0, 0, 0, 0]);
+        assert_eq!(
+            AppState::plan_changes(&p),
+            vec![
+                "vessel 3006 loadout replaced (2 of 6 slots changed)",
+                "current vessel set to 3006"
+            ]
+        );
+        p.new_relics = p.old_relics;
+        p.old_current_vessel = Some(3006);
+        assert_eq!(
+            AppState::plan_changes(&p),
+            vec![
+                "vessel 3006 loadout unchanged (already identical)",
+                "current vessel stays 3006"
+            ]
         );
     }
 

@@ -266,7 +266,10 @@ mod win {
     }
 
     /// `(pid, (parent pid, image name))` for every process.
-    pub fn processes() -> Result<Vec<(u32, (u32, String))>, String> {
+    pub type ProcessEntry = (u32, (u32, String));
+
+    /// Every process in the system snapshot.
+    pub fn processes() -> Result<Vec<ProcessEntry>, String> {
         let h = snapshot(TH32CS_SNAPPROCESS, 0)?;
         let mut out = Vec::new();
         let mut e: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
