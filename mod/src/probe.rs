@@ -771,6 +771,8 @@ pub struct Requests {
     pub relics: bool,
     /// A relic-screen scan was requested: (request id, include dumps).
     pub screen: Option<(u64, bool)>,
+    /// An object capture was requested: (request id, max bytes per object).
+    pub objects: Option<(u64, u32)>,
 }
 
 /// Link side of the probe: connection state, incoming requests, outgoing
@@ -804,6 +806,7 @@ pub struct Driver<R, T> {
     last_relics: Option<Instant>,
     relics_generation: u32,
     last_relics_key: Option<String>,
+    last_objects: Vec<(usize, u64)>,
 }
 
 impl<R: crate::screen::AddressSpace, T: Transport> Driver<R, T> {
@@ -824,6 +827,7 @@ impl<R: crate::screen::AddressSpace, T: Transport> Driver<R, T> {
             last_relics: None,
             relics_generation: 0,
             last_relics_key: None,
+            last_objects: Vec::new(),
         }
     }
 
@@ -855,55 +859,9 @@ impl<R: crate::screen::AddressSpace, T: Transport> Driver<R, T> {
         if let (true, Some((id, dump))) = (connected, requests.screen) {
             self.screen_scan(id, dump);
         }
-    }
-
-    /// Runs one relic-screen scan for the app (read-only, bounded, see
-    /// [`crate::screen`]) and sends its snapshot; when the evidence rule gives
-    /// an answer, also the `Screen` state the app already understands.
-    fn screen_scan(&mut self, request_id: u64, dump: bool) {
-        use crate::screen;
-        let targets = screen::targets(self.base);
-        let stack = screen::own_stack_window();
-        let mut pace = screen::RealPace::new();
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            screen::scan(&self.reader, &targets, &[stack], &mut pace)
-        }));
-        let Ok(result) = result else {
-            (self.log)("screen: scan panicked");
-            return;
-        };
-        let hero_byte = match &self.slot {
-            Some(Ok(slot)) => probe(&self.reader, *slot).hero_type,
-            _ => None,
-        };
-        let snapshot = screen::snapshot(&self.reader, &targets, &result, dump, hero_byte);
-        let counts: Vec<String> = snapshot
-            .classes
-            .iter()
-            .map(|c| format!("{}={}", c.class, c.count))
-            .collect();
-        (self.log)(&format!(
-            "screen: {} open={:?} hero_byte={:?} {} MiB in {} ms complete={} {:?}",
-            counts.join(" "),
-            snapshot.relic_list_open,
-            snapshot.hero_byte,
-            snapshot.scan.bytes_scanned >> 20,
-            snapshot.scan.duration_ms,
-            snapshot.scan.complete,
-            snapshot.notes,
-        ));
-        let mut out = Vec::new();
-        if let Some(open) = snapshot.relic_list_open {
-            out.push(ModMessage::Screen {
-                relic_list_open: open,
-                hero_type: snapshot.hero_type,
-            });
+        if let (true, Some((id, max))) = (connected, requests.objects) {
+            self.objects_capture(id, max);
         }
-        out.push(ModMessage::ScreenScan {
-            request_id,
-            snapshot,
-        });
-        self.transport.send_messages(out);
     }
 
     fn run_probe(&mut self, now: Instant) {
@@ -930,6 +888,96 @@ impl<R: crate::screen::AddressSpace, T: Transport> Driver<R, T> {
         if outcome.send {
             self.transport.send(fit_for_wire(snapshot));
         }
+    }
+
+    /// The probe chain's hero byte, for the screen diagnostics.
+    fn hero_byte(&self) -> Option<u8> {
+        match &self.slot {
+            Some(Ok(slot)) => probe(&self.reader, *slot).hero_type,
+            _ => None,
+        }
+    }
+
+    /// One heap scan; remembers the heap objects it found for later captures.
+    fn run_scan(&mut self) -> Option<(Vec<crate::screen::Target>, crate::screen::ScanResult)> {
+        use crate::screen;
+        let targets = screen::targets(self.base);
+        let mut excluded = vec![screen::own_stack_window()];
+        excluded.dedup();
+        let stacks = self.reader.thread_stacks();
+        let mut pace = screen::RealPace::new();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            screen::scan(&self.reader, &targets, &excluded, &stacks, &mut pace)
+        }))
+        .ok()?;
+        self.last_objects = result
+            .hits
+            .iter()
+            .enumerate()
+            .flat_map(|(ci, h)| h.addresses.iter().map(move |&a| (ci, a)))
+            .collect();
+        Some((targets, result))
+    }
+
+    /// Runs one relic-screen scan for the app (read-only, bounded, see
+    /// [`crate::screen`]) and sends its snapshot. A count never decides
+    /// whether the relic list is open, so no `Screen` state is published.
+    fn screen_scan(&mut self, request_id: u64, dump: bool) {
+        let Some((targets, result)) = self.run_scan() else {
+            (self.log)("screen: scan panicked");
+            return;
+        };
+        let snapshot =
+            crate::screen::snapshot(&self.reader, &targets, &result, dump, self.hero_byte());
+        let counts: Vec<String> = snapshot
+            .classes
+            .iter()
+            .map(|c| format!("{}={}+{}stack", c.class, c.count, c.stack_hits))
+            .collect();
+        (self.log)(&format!(
+            "screen: {} hero_byte={:?} {} MiB in {} ms complete={} {:?}",
+            counts.join(" "),
+            snapshot.hero_byte,
+            snapshot.scan.bytes_scanned >> 20,
+            snapshot.scan.duration_ms,
+            snapshot.scan.complete,
+            snapshot.notes,
+        ));
+        self.transport.send_messages(vec![ModMessage::ScreenScan {
+            request_id,
+            snapshot,
+        }]);
+    }
+
+    /// Reads the persistent dialog objects found by the last scan (scanning
+    /// first when there is none) and sends them as capture fragments.
+    fn objects_capture(&mut self, request_id: u64, max_per_object: u32) {
+        let mut notes = Vec::new();
+        if self.last_objects.is_empty() {
+            notes.push("no earlier scan: scanned first".to_owned());
+            if self.run_scan().is_none() {
+                (self.log)("screen: scan panicked");
+                return;
+            }
+        }
+        let targets = crate::screen::targets(self.base);
+        let mut snap = crate::screen::capture(
+            &self.reader,
+            &targets,
+            &self.last_objects,
+            max_per_object,
+            self.hero_byte(),
+        );
+        notes.append(&mut snap.notes);
+        snap.notes = notes;
+        (self.log)(&format!(
+            "capture: {} objects, {} bytes, hero_byte={:?} {:?}",
+            snap.objects.len(),
+            snap.objects.iter().map(|o| o.bytes.len()).sum::<usize>(),
+            snap.hero_byte,
+            snap.notes
+        ));
+        self.transport.send_messages(snap.to_messages(request_id));
     }
 
     /// Scans the relic inventory on request and once after each character
@@ -1904,10 +1952,12 @@ mod tests {
         }
         fn send_messages(&self, messages: Vec<ModMessage>) {
             // Screen scans are kept apart from relic chunks.
-            if messages
-                .iter()
-                .any(|m| matches!(m, ModMessage::ScreenScan { .. }))
-            {
+            if messages.iter().any(|m| {
+                matches!(
+                    m,
+                    ModMessage::ScreenScan { .. } | ModMessage::ObjectsCapture { .. }
+                )
+            }) {
                 self.screens.borrow_mut().push(messages);
             } else {
                 self.relics.borrow_mut().push(messages);
@@ -1922,7 +1972,7 @@ mod tests {
     }
 
     #[test]
-    fn driver_answers_a_screen_request_with_a_snapshot_and_the_screen_state() {
+    fn driver_answers_a_screen_request_with_a_snapshot_and_no_screen_state() {
         let (m, slot, _) = world();
         let t = FakeTransport::new();
         let mut d = Driver::with_slot(m, &t, slot, 0, 0, |_| {});
@@ -1936,27 +1986,66 @@ mod tests {
         d.tick(t0 + Duration::from_secs(1));
         let sent = t.screens.borrow();
         assert_eq!(sent.len(), 1);
-        // The synthetic space has no scannable memory: a complete scan with no
-        // hits means "not open", published as the Screen state, plus the
-        // snapshot with the hero byte of the probe chain.
-        assert_eq!(
-            sent[0][0],
-            ModMessage::Screen {
-                relic_list_open: false,
-                hero_type: None
-            }
-        );
+        // A count never decides: only the snapshot goes out, no Screen state,
+        // with the hero byte of the probe chain.
+        assert_eq!(sent[0].len(), 1);
         let ModMessage::ScreenScan {
             request_id,
             snapshot,
-        } = &sent[0][1]
+        } = &sent[0][0]
         else {
             panic!("no snapshot")
         };
         assert_eq!(*request_id, 42);
         assert_eq!(snapshot.hero_byte, Some(4));
+        assert_eq!(snapshot.relic_list_open, None);
         assert!(snapshot.scan.complete);
         assert_eq!(snapshot.classes.len(), 5);
+    }
+
+    #[test]
+    fn driver_captures_the_objects_of_the_last_scan_and_scans_first_when_none() {
+        let (mut m, slot, _) = world();
+        let obj = m.alloc(0x14000);
+        m.put_u64(obj, GBASE + 0x2c4_b078); // AntiqueEquipDialog vtable
+        m.put_u32(obj + 0x40, 9);
+        let t = FakeTransport::new();
+        let mut d = Driver::with_slot(m, &t, slot, GBASE, 0, |_| {});
+        let t0 = Instant::now();
+        d.tick(t0);
+        // No earlier scan and nothing scannable: scans first, captures nothing.
+        t.request.set(Requests {
+            objects: Some((1, 0)),
+            ..Requests::default()
+        });
+        d.tick(t0 + Duration::from_secs(1));
+        let mut asm = nr_proto::ObjectsAssembler::default();
+        let first = t.screens.borrow()[0]
+            .iter()
+            .find_map(|m| asm.push(m))
+            .unwrap();
+        assert_eq!(first.0, 1);
+        assert!(first.1.objects.is_empty());
+        assert!(first.1.notes[0].contains("scanned first"));
+        assert_eq!(first.1.hero_byte, Some(4));
+        // With a remembered object: the vtable is re-checked and bytes read.
+        d.last_objects = vec![(0, obj), (0, obj + 8)];
+        t.request.set(Requests {
+            objects: Some((2, 0x80)),
+            ..Requests::default()
+        });
+        d.tick(t0 + Duration::from_secs(2));
+        let mut asm = nr_proto::ObjectsAssembler::default();
+        let (id, snap) = t.screens.borrow()[1]
+            .iter()
+            .find_map(|m| asm.push(m))
+            .unwrap();
+        assert_eq!(id, 2);
+        assert_eq!(snap.objects.len(), 1);
+        assert_eq!(snap.objects[0].address, obj);
+        assert_eq!(snap.objects[0].bytes.len(), 0x80);
+        assert_eq!(&snap.objects[0].bytes[0x40..0x44], &9u32.to_le_bytes());
+        assert!(snap.notes.iter().any(|n| n.contains("stale")));
     }
 
     const GBASE: u64 = 0x7ff7_0000_0000;
@@ -1992,6 +2081,7 @@ mod tests {
             probe: true,
             relics: false,
             screen: None,
+            objects: None,
         });
         d.tick(t0 + Duration::from_secs(6));
         assert_eq!(t.sent.borrow().len(), 2);
@@ -2020,6 +2110,7 @@ mod tests {
             probe: false,
             relics: true,
             screen: None,
+            objects: None,
         });
         d.tick(t0 + Duration::from_millis(10_200));
         assert_eq!(t.relics.borrow().len(), 2);
@@ -2027,6 +2118,7 @@ mod tests {
             probe: false,
             relics: true,
             screen: None,
+            objects: None,
         });
         d.tick(t0 + Duration::from_millis(10_400));
         assert_eq!(t.relics.borrow().len(), 2, "within one second of the last");
@@ -2047,6 +2139,7 @@ mod tests {
             probe: false,
             relics: true,
             screen: None,
+            objects: None,
         });
         let mut d = Driver::new(Mem::new(), &t, 0x1_4000_0000, |_| {});
         d.tick(Instant::now());

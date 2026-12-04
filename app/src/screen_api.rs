@@ -7,13 +7,19 @@
 //! instance counts of every dialog class across them. The scan takes a few
 //! seconds (see `docs/mod-probe.md`); the call waits for it.
 
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::api::{ApiError, AppState};
-use crate::modlink::ScreenObservation;
+use crate::modlink::{CaptureRecord, ScreenObservation};
+
+pub mod diff;
+
+/// How long a capture call waits (the mod scans first when it has no addresses).
+const CAPTURE_WAIT: Duration = Duration::from_secs(40);
 
 /// How long a call waits for the mod's scan.
 const SCAN_WAIT: Duration = Duration::from_secs(20);
@@ -120,7 +126,239 @@ fn flag(query: &str, key: &str) -> bool {
     matches!(param(query, key).as_deref(), Some("1" | "true"))
 }
 
+/// A label as a file name part: letters, digits, `-` and `_` only.
+fn file_label(label: &str) -> String {
+    let l: String = label
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if l.is_empty() { "unlabelled".into() } else { l }
+}
+
+/// The capture as a file: a text header per object (`class address expected
+/// length`) followed by that many raw bytes and a newline, after a first line
+/// naming the label, number and hero byte.
+pub fn encode_capture_bin(rec: &CaptureRecord) -> Vec<u8> {
+    let mut out = format!(
+        "NRCAP1 label={} n={} hero_byte={:?}\n",
+        rec.label, rec.n, rec.snapshot.hero_byte
+    )
+    .into_bytes();
+    for o in &rec.snapshot.objects {
+        out.extend_from_slice(
+            format!(
+                "{} {:#x} {} {}\n",
+                o.class,
+                o.address,
+                o.expected,
+                o.bytes.len()
+            )
+            .as_bytes(),
+        );
+        out.extend_from_slice(&o.bytes);
+        out.push(b'\n');
+    }
+    out
+}
+
+fn save_capture(dir: &Path, rec: &CaptureRecord) -> Result<PathBuf, String> {
+    let path = dir.join(format!("capture-{}-{}.bin", file_label(&rec.label), rec.n));
+    std::fs::write(&path, encode_capture_bin(rec))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(path)
+}
+
+fn capture_json(c: &CaptureRecord, raw: bool) -> Value {
+    json!({
+        "seq": c.seq,
+        "label": c.label,
+        "n": c.n,
+        "taken_unix": c.taken_unix,
+        "hero_byte": c.snapshot.hero_byte,
+        "notes": c.snapshot.notes,
+        "objects": c.snapshot.objects.iter().map(|o| json!({
+            "class": o.class,
+            "address": format!("{:#x}", o.address),
+            "expected": o.expected,
+            "read": o.bytes.len(),
+            "hex": raw.then(|| nr_proto::to_hex(&o.bytes)),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+fn labels(query: &str, key: &str) -> Vec<String> {
+    param(query, key)
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn pick<'a>(all: &'a [CaptureRecord], wanted: &[String]) -> Vec<&'a CaptureRecord> {
+    all.iter().filter(|c| wanted.contains(&c.label)).collect()
+}
+
+fn opt_num<T: std::str::FromStr>(query: &str, key: &str) -> Result<Option<T>, ApiError> {
+    match param(query, key) {
+        None => Ok(None),
+        Some(s) if s.is_empty() => Ok(None),
+        Some(s) => s
+            .parse()
+            .map(Some)
+            .map_err(|_| ApiError::bad(format!("`{key}` must be a number"))),
+    }
+}
+
 impl AppState {
+    /// `GET /api/mod/screen/capture?label=<x>[&raw=1&n=<k>&clear=1]`: reads the
+    /// dialog objects found by the mod's last scan (it scans first when it has
+    /// none), stores the capture under `label` (several per label are fine),
+    /// writes `capture-<label>-<n>.bin` next to the link file and returns a
+    /// summary. With `raw=1` nothing is captured: the stored captures of
+    /// `label` (or capture number `n` of it) are returned with their bytes as
+    /// hex. With `clear=1` all stored captures are dropped.
+    pub fn mod_screen_capture(&self, query: &str) -> Result<Value, ApiError> {
+        let label = param(query, "label").unwrap_or_default();
+        if label.chars().count() > 64 {
+            return Err(ApiError::bad("`label` must be at most 64 characters"));
+        }
+        let Some(link) = self.modlink.link.as_ref() else {
+            return Ok(json!({
+                "status": "no_link",
+                "message": "the app did not start the mod link (see /api/state, `mod`)",
+            }));
+        };
+        if flag(query, "clear") {
+            link.clear_captures();
+            return Ok(json!({"status": "cleared", "captures": []}));
+        }
+        if flag(query, "raw") {
+            let n: Option<u32> = opt_num(query, "n")?;
+            let all = link.captures();
+            let rows: Vec<Value> = all
+                .iter()
+                .filter(|c| (label.is_empty() || c.label == label) && n.is_none_or(|n| c.n == n))
+                .map(|c| capture_json(c, true))
+                .collect();
+            return Ok(json!({"status": "raw", "captures": rows}));
+        }
+        let Some(id) = link.request_objects() else {
+            return Ok(json!({
+                "status": "mod_not_connected",
+                "message": "the in-game mod is not connected",
+            }));
+        };
+        let Some(snapshot) = link.wait_objects(id, CAPTURE_WAIT) else {
+            return Ok(json!({
+                "status": "timeout",
+                "message": "the mod did not answer the capture in time (still connected? see nr-mod.log)",
+            }));
+        };
+        let label = if label.is_empty() {
+            "unlabelled"
+        } else {
+            &label
+        };
+        let rec = link.record_capture(label, snapshot);
+        let saved = match self.modlink.link_file.as_deref().and_then(Path::parent) {
+            Some(dir) => save_capture(dir, &rec).map(|p| p.display().to_string()),
+            None => Err("no link file directory known".to_owned()),
+        };
+        let all = link.captures();
+        Ok(json!({
+            "status": "ok",
+            "capture": capture_json(&rec, false),
+            "saved": saved.as_ref().ok(),
+            "save_error": saved.as_ref().err(),
+            "stored": all.iter().map(|c| json!({
+                "seq": c.seq, "label": c.label, "n": c.n,
+                "objects": c.snapshot.objects.len(),
+                "bytes": c.snapshot.objects.iter().map(|o| o.bytes.len()).sum::<usize>(),
+            })).collect::<Vec<_>>(),
+        }))
+    }
+
+    /// `GET /api/mod/screen/diff?closed=<labels>&open=<labels>[&hero_a=<label>
+    /// &hero_b=<label>&ha=<n>&hb=<n>&va=<vessel>&vb=<vessel>]`: finds words
+    /// constant within the closed set and within the open set but different
+    /// between them (state flag candidates), and, with `hero_a`/`hero_b`, words
+    /// constant within each of two labelled relic-screen sets that differ
+    /// between them (candidates for the displayed hero; `ha`/`hb` are the hero
+    /// numbers, `va`/`vb` their current vessel ids, all optional hints).
+    pub fn mod_screen_diff(&self, query: &str) -> Result<Value, ApiError> {
+        let Some(link) = self.modlink.link.as_ref() else {
+            return Ok(json!({
+                "status": "no_link",
+                "message": "the app did not start the mod link (see /api/state, `mod`)",
+            }));
+        };
+        let all = link.captures();
+        let (closed, open) = (labels(query, "closed"), labels(query, "open"));
+        let (hero_a, hero_b) = (labels(query, "hero_a"), labels(query, "hero_b"));
+        if (closed.is_empty() || open.is_empty()) && (hero_a.is_empty() || hero_b.is_empty()) {
+            return Err(ApiError::bad(
+                "give `closed` and `open` label lists, and/or `hero_a` and `hero_b`",
+            ));
+        }
+        let state = (!closed.is_empty() && !open.is_empty()).then(|| {
+            diff::diff(
+                &pick(&all, &closed),
+                &pick(&all, &open),
+                &diff::Hints::default(),
+            )
+        });
+        let hints = diff::Hints {
+            hero_a: opt_num(query, "ha")?,
+            hero_b: opt_num(query, "hb")?,
+            vessel_a: opt_num(query, "va")?,
+            vessel_b: opt_num(query, "vb")?,
+        };
+        let hero = (!hero_a.is_empty() && !hero_b.is_empty())
+            .then(|| diff::diff(&pick(&all, &hero_a), &pick(&all, &hero_b), &hints));
+        let mut summary = Vec::new();
+        if let Some(r) = &state {
+            summary.push(format!(
+                "open vs closed ({} vs {} captures): {}",
+                r.captures_b,
+                r.captures_a,
+                if r.summary.is_empty() {
+                    "no candidates".to_owned()
+                } else {
+                    String::new()
+                }
+            ));
+            summary.extend(r.summary.iter().map(|l| format!("  {l}")));
+        }
+        if let Some(r) = &hero {
+            summary.push(format!(
+                "hero shown ({} vs {} captures): {}",
+                r.captures_a,
+                r.captures_b,
+                if r.summary.is_empty() {
+                    "no candidates".to_owned()
+                } else {
+                    String::new()
+                }
+            ));
+            summary.extend(r.summary.iter().map(|l| format!("  {l}")));
+        }
+        Ok(json!({
+            "status": "ok",
+            "stored": all.len(),
+            "summary": summary,
+            "state_diff": state,
+            "hero_diff": hero,
+        }))
+    }
+
     /// `GET /api/mod/screen`. See the module docs for the parameters.
     pub fn mod_screen(&self, query: &str) -> Result<Value, ApiError> {
         let label = param(query, "label").unwrap_or_default();
@@ -187,6 +425,8 @@ mod tests {
             class: name.into(),
             count,
             addresses: vec![],
+            stack_hits: 0,
+            stack_addresses: vec![],
             dump: None,
             words: vec![],
         };
@@ -358,6 +598,144 @@ mod tests {
             );
             let v = st.mod_screen("clear=1").unwrap();
             assert_eq!(v["observations"].as_array().unwrap().len(), 0);
+        }
+
+        #[test]
+        fn captures_are_stored_saved_diffed_and_returned_raw() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut st = app();
+            assert_eq!(
+                st.mod_screen_capture("label=a").unwrap()["status"],
+                "no_link"
+            );
+            assert_eq!(st.mod_screen_diff("closed=a").unwrap()["status"], "no_link");
+            let path = dir.path().join(LINK_FILE_NAME);
+            let link = ModLink::start(ModLinkConfig::new(&path, "app-test")).unwrap();
+            let (port, token) = (link.port(), link.token().to_owned());
+            st.modlink.attach(link, path);
+            assert_eq!(
+                st.mod_screen_capture("label=a").unwrap()["status"],
+                "mod_not_connected"
+            );
+            assert_eq!(st.mod_screen_diff("").unwrap_err().status, 400);
+
+            let s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut w = s.try_clone().unwrap();
+            let mut r = BufReader::new(s);
+            let send = |w: &mut TcpStream, m: &ModMessage| {
+                w.write_all(&nr_proto::encode(m).unwrap()).unwrap();
+            };
+            send(
+                &mut w,
+                &ModMessage::Hello {
+                    protocol: PROTOCOL_VERSION,
+                    mod_version: "m".into(),
+                    game_version: "g".into(),
+                    build_hash: "h".into(),
+                    token,
+                },
+            );
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            let t0 = Instant::now();
+            while !st.modlink.link.as_ref().unwrap().state().connected {
+                assert!(t0.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Flag word at offset 0x10: 0 while closed, 1 while open.
+            let flags = [0u32, 0, 1, 1];
+            let answers = std::thread::spawn(move || {
+                for flag in flags {
+                    let mut l = String::new();
+                    r.read_line(&mut l).unwrap();
+                    let AppMessage::ObjectsRequest { request_id, .. } =
+                        nr_proto::decode_app(l.as_bytes()).unwrap()
+                    else {
+                        panic!("not an objects request")
+                    };
+                    let mut bytes = vec![0u8; 0x40];
+                    bytes[0x10..0x14].copy_from_slice(&flag.to_le_bytes());
+                    let snap = nr_proto::ObjectsSnapshot {
+                        hero_byte: Some(4),
+                        objects: vec![nr_proto::CapturedObject {
+                            class: "AntiqueEquipDialog".into(),
+                            address: 0x6283288,
+                            expected: 0x40,
+                            bytes,
+                        }],
+                        notes: vec![],
+                    };
+                    for m in snap.to_messages(request_id) {
+                        send(&mut w, &m);
+                    }
+                }
+            });
+            for label in ["hold", "hold", "relic list", "relic list"] {
+                let v = st
+                    .mod_screen_capture(&format!("label={}", label.replace(' ', "%20")))
+                    .unwrap();
+                assert_eq!(v["status"], "ok", "{v}");
+            }
+            answers.join().unwrap();
+            // Files: the label is made file safe, the number counts per label.
+            for f in [
+                "capture-hold-1.bin",
+                "capture-hold-2.bin",
+                "capture-relic_list-1.bin",
+                "capture-relic_list-2.bin",
+            ] {
+                let bin = std::fs::read(dir.path().join(f)).unwrap();
+                assert!(bin.starts_with(b"NRCAP1 label="), "{f}");
+                assert!(bin.windows(3).any(|w| w == b"\n\x00\x00"));
+            }
+            let bin = std::fs::read(dir.path().join("capture-relic_list-1.bin")).unwrap();
+            let header = b"AntiqueEquipDialog 0x6283288 64 64\n";
+            let at = bin.windows(header.len()).position(|w| w == header).unwrap() + header.len();
+            assert_eq!(&bin[at + 0x10..at + 0x14], &1u32.to_le_bytes());
+
+            let v = st.mod_screen_diff("closed=hold&open=relic%20list").unwrap();
+            assert_eq!(v["stored"], 4);
+            let d = &v["state_diff"]["objects"][0];
+            assert_eq!(d["candidates"][0]["offset"], "0x10");
+            assert_eq!(d["candidates"][0]["score"], 100);
+            assert!(
+                v["summary"][1]
+                    .as_str()
+                    .unwrap()
+                    .contains("best +0x10: 0 -> 1")
+            );
+            assert_eq!(v["hero_diff"], Value::Null);
+            // Hero mode needs both label lists.
+            let v = st
+                .mod_screen_diff("hero_a=hold&hero_b=relic%20list&ha=4&hb=x")
+                .unwrap_err();
+            assert_eq!(v.status, 400);
+            let v = st
+                .mod_screen_diff("hero_a=hold&hero_b=relic%20list&ha=0&hb=1")
+                .unwrap();
+            assert_eq!(
+                v["hero_diff"]["objects"][0]["candidates"][0]["offset"],
+                "0x10"
+            );
+
+            // Raw retrieval and clearing.
+            let v = st
+                .mod_screen_capture("raw=1&label=relic%20list&n=2")
+                .unwrap();
+            let caps = v["captures"].as_array().unwrap();
+            assert_eq!(caps.len(), 1);
+            assert_eq!(caps[0]["objects"][0]["read"], 64);
+            assert_eq!(caps[0]["objects"][0]["hex"].as_str().unwrap().len(), 128);
+            let v = st.mod_screen_capture("clear=1").unwrap();
+            assert_eq!(v["status"], "cleared");
+            assert_eq!(
+                st.mod_screen_diff("closed=hold&open=x").unwrap()["state_diff"]["objects"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                0
+            );
         }
     }
 }

@@ -169,6 +169,10 @@ mod entry {
                 match m {
                     crate::link::AppMessage::ProbeRequest => out.probe = true,
                     crate::link::AppMessage::RelicsRequest => out.relics = true,
+                    crate::link::AppMessage::ObjectsRequest {
+                        request_id,
+                        max_per_object,
+                    } => out.objects = Some((request_id, max_per_object)),
                     crate::link::AppMessage::ScreenRequest { request_id, dump } => {
                         out.screen = Some((request_id, dump))
                     }

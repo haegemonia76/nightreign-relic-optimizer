@@ -169,14 +169,27 @@ fn main() {
     // Heap scan (issue #28): plant a fake object whose first word is a
     // made-up vtable value and look for exactly that one.
     {
-        use nr_mod::screen::{RealPace, Target, scan};
+        use nr_mod::screen::{AddressSpace, RealPace, Target, scan};
         let fake_base = 0x7ff6_1234_0000u64;
         let mut object = vec![0u64; 0x2000];
         object[0x100] = fake_base + 0x40;
         let targets = [Target::new("Planted", fake_base, 0x40)];
         let stack = nr_mod::screen::own_stack_window();
-        let found = scan(&r, &targets, &[stack], &mut RealPace::new());
-        say(&format!("heap scan: {:?}", found.info));
+        let stacks = r.thread_stacks();
+        say(&format!("thread stacks: {stacks:x?}"));
+        let here = &stack as *const _ as u64;
+        check(
+            "own stack is among the thread stacks",
+            stacks.iter().any(|&(lo, hi)| (lo..hi).contains(&here)),
+        );
+        let found = scan(&r, &targets, &[stack], &stacks, &mut RealPace::new());
+        say(&format!(
+            "heap scan: {:?} object at {:#x} here {:#x} hits {:x?}",
+            found.info,
+            object.as_ptr() as u64,
+            here,
+            found.hits[0]
+        ));
         check(
             "heap scan finds exactly the planted object",
             found.hits[0].count == 1,
@@ -190,7 +203,7 @@ fn main() {
             found.info.complete && found.info.bytes_scanned > 0,
         );
         object[0x100] = 0;
-        let again = scan(&r, &targets, &[stack], &mut RealPace::new());
+        let again = scan(&r, &targets, &[stack], &stacks, &mut RealPace::new());
         check(
             "scan after clearing finds nothing",
             again.hits[0].count == 0,

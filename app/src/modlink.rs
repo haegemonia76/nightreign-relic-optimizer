@@ -34,8 +34,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use nr_proto::{
-    AppMessage, Frame, FrameReader, LINK_FILE_NAME, LinkFile, ModMessage, PROTOCOL_VERSION,
-    ProbeSnapshot, ProtoError, RelicsAssembler, RelicsSnapshot, ScreenSnapshot,
+    AppMessage, Frame, FrameReader, LINK_FILE_NAME, LinkFile, ModMessage, ObjectsAssembler,
+    ObjectsSnapshot, PROTOCOL_VERSION, ProbeSnapshot, ProtoError, RelicsAssembler, RelicsSnapshot,
+    ScreenSnapshot,
 };
 use serde::Serialize;
 
@@ -135,6 +136,24 @@ pub struct ScreenObservation {
     pub snapshot: ScreenSnapshot,
 }
 
+/// One labelled capture of the dialog objects.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CaptureRecord {
+    /// Running number over the whole session, from 1.
+    pub seq: u64,
+    /// The label given with the request.
+    pub label: String,
+    /// Which capture of this label this is, from 1.
+    pub n: u32,
+    /// Unix seconds when the capture arrived.
+    pub taken_unix: u64,
+    /// The objects.
+    pub snapshot: ObjectsSnapshot,
+}
+
+/// Most labelled captures kept (each is up to about 0.5 MiB).
+const MAX_CAPTURES: usize = 60;
+
 /// Most labelled observations kept.
 const MAX_OBSERVATIONS: usize = 100;
 /// Most unclaimed scan results kept.
@@ -186,6 +205,9 @@ struct Inner {
     screens: HashMap<u64, ScreenSnapshot>,
     observations: Vec<ScreenObservation>,
     obs_seq: u64,
+    objects_asm: ObjectsAssembler,
+    objects: HashMap<u64, ObjectsSnapshot>,
+    captures: Vec<CaptureRecord>,
 }
 
 struct Shared {
@@ -323,6 +345,75 @@ impl ModLink {
                 .unwrap_or_else(|p| p.into_inner())
                 .0;
         }
+    }
+
+    /// Asks the connected mod to capture the dialog objects of its last scan;
+    /// returns the request id, `None` when no mod is connected.
+    pub fn request_objects(&self) -> Option<u64> {
+        let mut inner = self.shared.lock();
+        if !inner.state.connected {
+            return None;
+        }
+        inner.next_id += 1;
+        let request_id = inner.next_id;
+        inner.outgoing.push_back(AppMessage::ObjectsRequest {
+            request_id,
+            max_per_object: 0,
+        });
+        Some(request_id)
+    }
+
+    /// Waits up to `timeout` for the capture of `request_id` and takes it.
+    /// `None` on timeout or when the mod disconnects.
+    pub fn wait_objects(&self, request_id: u64, timeout: Duration) -> Option<ObjectsSnapshot> {
+        let deadline = Instant::now() + timeout;
+        let mut inner = self.shared.lock();
+        loop {
+            if let Some(s) = inner.objects.remove(&request_id) {
+                return Some(s);
+            }
+            if !inner.state.connected {
+                return None;
+            }
+            let left = deadline.checked_duration_since(Instant::now())?;
+            inner = self
+                .shared
+                .results
+                .wait_timeout(inner, left)
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
+    }
+
+    /// Stores a labelled capture (oldest dropped beyond a cap) and returns it.
+    pub fn record_capture(&self, label: &str, snapshot: ObjectsSnapshot) -> CaptureRecord {
+        let mut inner = self.shared.lock();
+        inner.obs_seq += 1;
+        let n = inner.captures.iter().filter(|c| c.label == label).count() as u32 + 1;
+        let rec = CaptureRecord {
+            seq: inner.obs_seq,
+            label: label.to_owned(),
+            n,
+            taken_unix: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
+            snapshot,
+        };
+        if inner.captures.len() >= MAX_CAPTURES {
+            inner.captures.remove(0);
+        }
+        inner.captures.push(rec.clone());
+        rec
+    }
+
+    /// All labelled captures of this session, oldest first.
+    pub fn captures(&self) -> Vec<CaptureRecord> {
+        self.shared.lock().captures.clone()
+    }
+
+    /// Forgets all labelled captures.
+    pub fn clear_captures(&self) {
+        self.shared.lock().captures.clear();
     }
 
     /// Appends a labelled observation (oldest dropped beyond a cap) and
@@ -492,6 +583,8 @@ impl Server {
         inner.state = ModState::default();
         inner.relics_asm = RelicsAssembler::default();
         inner.screens.clear();
+        inner.objects.clear();
+        inner.objects_asm = ObjectsAssembler::default();
         inner.outgoing.clear();
         let pending: Vec<u64> = inner.pending.drain().collect();
         for id in pending {
@@ -641,6 +734,19 @@ impl Server {
                 inner.screens.insert(request_id, snapshot);
                 drop(inner);
                 self.shared.results.notify_all();
+            }
+            m @ ModMessage::ObjectsCapture { .. } => {
+                let mut inner = self.shared.lock();
+                if let Some((id, done)) = inner.objects_asm.push(&m) {
+                    if inner.objects.len() >= MAX_SCREENS
+                        && let Some(&oldest) = inner.objects.keys().min()
+                    {
+                        inner.objects.remove(&oldest);
+                    }
+                    inner.objects.insert(id, done);
+                    drop(inner);
+                    self.shared.results.notify_all();
+                }
             }
             m @ ModMessage::Relics { .. } => {
                 let mut inner = self.shared.lock();
@@ -885,6 +991,52 @@ mod tests {
         assert_eq!(labels, ["title", "hold"]);
         link.clear_observations();
         assert!(link.observations().is_empty());
+    }
+
+    #[test]
+    fn object_captures_are_assembled_and_stored_by_label() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = start(dir.path());
+        assert_eq!(link.request_objects(), None, "no mod connected yet");
+        let mut f = welcomed(&link);
+        assert!(until(|| link.state().connected));
+        let id = link.request_objects().unwrap();
+        assert_eq!(
+            f.recv(),
+            Some(AppMessage::ObjectsRequest {
+                request_id: id,
+                max_per_object: 0
+            })
+        );
+        let snap = ObjectsSnapshot {
+            hero_byte: Some(4),
+            objects: vec![nr_proto::CapturedObject {
+                class: "AntiqueEquipDialog".into(),
+                address: 0x6283288,
+                expected: 40_000,
+                bytes: (0..40_000u32).map(|i| (i % 251) as u8).collect(),
+            }],
+            notes: vec!["n".into()],
+        };
+        for m in snap.to_messages(id) {
+            f.send(&m);
+        }
+        assert_eq!(
+            link.wait_objects(id, Duration::from_secs(5)),
+            Some(snap.clone())
+        );
+        assert_eq!(
+            link.wait_objects(id, Duration::from_millis(50)),
+            None,
+            "taken once"
+        );
+        let a = link.record_capture("hold", snap.clone());
+        let b = link.record_capture("hold", snap.clone());
+        let c = link.record_capture("relic_list", snap);
+        assert_eq!((a.n, b.n, c.n), (1, 2, 1));
+        assert_eq!(link.captures().len(), 3);
+        link.clear_captures();
+        assert!(link.captures().is_empty());
     }
 
     #[test]

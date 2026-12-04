@@ -267,11 +267,18 @@ pub struct ScreenWord {
 pub struct ScreenClass {
     /// RTTI class name, for example `AntiqueEquipDialog`.
     pub class: String,
-    /// Number of objects whose first word is this class's vtable.
+    /// Number of heap objects whose first word is this class's vtable (hits
+    /// inside a thread stack are not objects and are counted separately).
     pub count: u32,
-    /// Addresses of the first few (hex strings; at most 8).
+    /// Addresses of the first few heap hits (hex strings; at most 8).
     #[serde(default)]
     pub addresses: Vec<String>,
+    /// Hits inside a thread stack (stale copies of the pointer, not objects).
+    #[serde(default)]
+    pub stack_hits: u32,
+    /// Addresses of the first few stack hits (hex strings; at most 8).
+    #[serde(default)]
+    pub stack_addresses: Vec<String>,
     /// With `dump`: hex of the first 0x40 bytes of the first instance.
     #[serde(default)]
     pub dump: Option<String>,
@@ -324,6 +331,194 @@ pub struct ScreenSnapshot {
     /// Remarks.
     #[serde(default)]
     pub notes: Vec<String>,
+}
+
+/// Most bytes in one [`ObjectFragment`].
+pub const FRAGMENT_BYTES: usize = 16 * 1024;
+
+/// Bytes of one object read from game memory, as one wire fragment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjectFragment {
+    /// RTTI class name of the object.
+    pub class: String,
+    /// Object address.
+    pub address: u64,
+    /// Bytes the mod meant to read (the class's allocation size, or a cap).
+    pub expected: u32,
+    /// Offset of this fragment in the object.
+    pub offset: u32,
+    /// The bytes as lower-case hex.
+    pub hex: String,
+}
+
+/// One object of a capture.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapturedObject {
+    /// RTTI class name.
+    pub class: String,
+    /// Address.
+    pub address: u64,
+    /// Bytes the mod meant to read.
+    pub expected: u32,
+    /// The bytes that could be read (a prefix when the tail was unreadable).
+    pub bytes: Vec<u8>,
+}
+
+/// The persistent dialog objects read at one moment, reassembled from
+/// [`ModMessage::ObjectsCapture`] messages.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjectsSnapshot {
+    /// The hero byte at capture time.
+    pub hero_byte: Option<u8>,
+    /// The objects.
+    pub objects: Vec<CapturedObject>,
+    /// Remarks (stale addresses, unreadable tails, caps).
+    pub notes: Vec<String>,
+}
+
+/// Lower-case hex of `bytes`.
+pub fn to_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        })
+}
+
+/// Decodes [`to_hex`] output; `None` on odd length or a non-hex character.
+pub fn from_hex(text: &str) -> Option<Vec<u8>> {
+    let t = text.as_bytes();
+    if !t.len().is_multiple_of(2) {
+        return None;
+    }
+    t.chunks_exact(2)
+        .map(|p| {
+            let hi = (p[0] as char).to_digit(16)?;
+            let lo = (p[1] as char).to_digit(16)?;
+            Some((hi * 16 + lo) as u8)
+        })
+        .collect()
+}
+
+impl ObjectsSnapshot {
+    /// Splits the capture into one message per fragment of at most
+    /// [`FRAGMENT_BYTES`]; an empty capture is one message without fragment.
+    pub fn to_messages(&self, request_id: u64) -> Vec<ModMessage> {
+        let mut fragments = Vec::new();
+        for o in &self.objects {
+            if o.bytes.is_empty() {
+                fragments.push(ObjectFragment {
+                    class: o.class.clone(),
+                    address: o.address,
+                    expected: o.expected,
+                    offset: 0,
+                    hex: String::new(),
+                });
+            }
+            for (i, piece) in o.bytes.chunks(FRAGMENT_BYTES).enumerate() {
+                fragments.push(ObjectFragment {
+                    class: o.class.clone(),
+                    address: o.address,
+                    expected: o.expected,
+                    offset: (i * FRAGMENT_BYTES) as u32,
+                    hex: to_hex(piece),
+                });
+            }
+        }
+        let parts = fragments.len().max(1) as u32;
+        let mut it = fragments.into_iter();
+        (0..parts)
+            .map(|part| ModMessage::ObjectsCapture {
+                request_id,
+                part,
+                parts,
+                fragment: it.next(),
+                hero_byte: self.hero_byte,
+                notes: if part == 0 {
+                    self.notes.clone()
+                } else {
+                    Vec::new()
+                },
+            })
+            .collect()
+    }
+}
+
+/// Reassembles [`ModMessage::ObjectsCapture`] messages. Out-of-order or
+/// foreign messages drop what was collected.
+#[derive(Debug, Default)]
+pub struct ObjectsAssembler {
+    request_id: Option<u64>,
+    next_part: u32,
+    acc: ObjectsSnapshot,
+}
+
+impl ObjectsAssembler {
+    /// Feeds one message; returns the request id and the complete capture with
+    /// the last one. Other messages are ignored.
+    pub fn push(&mut self, message: &ModMessage) -> Option<(u64, ObjectsSnapshot)> {
+        let ModMessage::ObjectsCapture {
+            request_id,
+            part,
+            parts,
+            fragment,
+            hero_byte,
+            notes,
+        } = message
+        else {
+            return None;
+        };
+        if *part == 0 {
+            *self = Self::default();
+            self.request_id = Some(*request_id);
+            self.acc.hero_byte = *hero_byte;
+        } else if self.request_id != Some(*request_id) || self.next_part != *part {
+            *self = Self::default();
+            return None;
+        }
+        if *parts == 0 || *part >= *parts {
+            *self = Self::default();
+            return None;
+        }
+        self.acc.notes.extend(notes.iter().cloned());
+        if let Some(f) = fragment {
+            let Some(bytes) = from_hex(&f.hex) else {
+                *self = Self::default();
+                return None;
+            };
+            let same = self
+                .acc
+                .objects
+                .last()
+                .is_some_and(|o| o.class == f.class && o.address == f.address);
+            if f.offset == 0 && !same || bytes.is_empty() && !same {
+                self.acc.objects.push(CapturedObject {
+                    class: f.class.clone(),
+                    address: f.address,
+                    expected: f.expected,
+                    bytes,
+                });
+            } else if let Some(o) = self.acc.objects.last_mut()
+                && same
+                && o.bytes.len() == f.offset as usize
+            {
+                o.bytes.extend_from_slice(&bytes);
+            } else {
+                *self = Self::default();
+                return None;
+            }
+        }
+        self.next_part = part + 1;
+        if self.next_part == *parts {
+            let done = std::mem::take(&mut self.acc);
+            let id = *request_id;
+            *self = Self::default();
+            return Some((id, done));
+        }
+        None
+    }
 }
 
 /// Messages sent by the mod to the app.
@@ -382,6 +577,26 @@ pub enum ModMessage {
         /// What the scan found.
         snapshot: ScreenSnapshot,
     },
+    /// One fragment of a capture of the dialog objects, answering
+    /// [`AppMessage::ObjectsRequest`]. Messages of one `request_id` arrive in
+    /// order, `part` counts from 0.
+    ObjectsCapture {
+        /// The id of the request this answers.
+        request_id: u64,
+        /// Index of this message.
+        part: u32,
+        /// Number of messages of this capture.
+        parts: u32,
+        /// The bytes of (part of) one object, if any.
+        #[serde(default)]
+        fragment: Option<ObjectFragment>,
+        /// The hero byte at capture time (same in every message).
+        #[serde(default)]
+        hero_byte: Option<u8>,
+        /// Remarks (first message only).
+        #[serde(default)]
+        notes: Vec<String>,
+    },
     /// One chunk of the relic inventory (answer to
     /// [`AppMessage::RelicsRequest`], also sent after a character loads).
     /// Chunks of one `generation` arrive in order, `part` counts from 0.
@@ -437,6 +652,15 @@ pub enum AppMessage {
     ProbeRequest,
     /// Ask the mod for a fresh relic inventory ([`ModMessage::Relics`]).
     RelicsRequest,
+    /// Ask the mod to read the dialog objects found by its last scan (it scans
+    /// first when it has none) and send them as [`ModMessage::ObjectsCapture`].
+    ObjectsRequest {
+        /// Echoed in [`ModMessage::ObjectsCapture`].
+        request_id: u64,
+        /// Most bytes read per object; `0` means the mod's per-class sizes.
+        #[serde(default)]
+        max_per_object: u32,
+    },
     /// Ask the mod to scan for the relic screen's dialog objects now (costly,
     /// a few seconds of background reads; never automatic).
     ScreenRequest {
@@ -463,6 +687,7 @@ const MOD_TYPES: &[&str] = &[
     "probe",
     "relics",
     "screen_scan",
+    "objects_capture",
 ];
 const APP_TYPES: &[&str] = &[
     "welcome",
@@ -472,6 +697,7 @@ const APP_TYPES: &[&str] = &[
     "probe_request",
     "relics_request",
     "screen_request",
+    "objects_request",
 ];
 
 fn decode<T: DeserializeOwned>(line: &[u8], known: &[&str]) -> Result<T, ProtoError> {
@@ -681,12 +907,96 @@ mod tests {
     }
 
     #[test]
+    fn objects_capture_round_trips_in_fragments_that_fit_a_line() {
+        let snap = ObjectsSnapshot {
+            hero_byte: Some(4),
+            objects: vec![
+                CapturedObject {
+                    class: "AntiqueEquipDialog".into(),
+                    address: 0x6283288,
+                    expected: 0x13fe8,
+                    bytes: (0..0x13fe8u32).map(|i| (i % 251) as u8).collect(),
+                },
+                CapturedObject {
+                    class: "AntiqueStandPresetDialog".into(),
+                    address: 0x3a4c6b8,
+                    expected: 0x3580,
+                    bytes: vec![],
+                },
+                CapturedObject {
+                    class: "AntiqueDialogBase".into(),
+                    address: 0x6283a28,
+                    expected: 0x4000,
+                    bytes: vec![0xab; 10],
+                },
+            ],
+            notes: vec!["tail unreadable".into()],
+        };
+        let msgs = snap.to_messages(5);
+        assert_eq!(msgs.len(), 0x13fe8usize.div_ceil(FRAGMENT_BYTES) + 2);
+        let mut asm = ObjectsAssembler::default();
+        let mut done = None;
+        for m in &msgs {
+            let line = encode(m).expect("fragment fits one line");
+            let back = decode_mod(&line).unwrap();
+            assert_eq!(&back, m);
+            done = asm.push(&back);
+        }
+        assert_eq!(done, Some((5, snap)));
+        // Empty capture: one message.
+        let empty = ObjectsSnapshot::default();
+        let msgs = empty.to_messages(1);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(ObjectsAssembler::default().push(&msgs[0]), Some((1, empty)));
+        assert_eq!(
+            decode_app(br#"{"type":"objects_request","request_id":3}"#).unwrap(),
+            AppMessage::ObjectsRequest {
+                request_id: 3,
+                max_per_object: 0
+            }
+        );
+    }
+
+    #[test]
+    fn objects_assembler_rejects_gaps_and_bad_hex() {
+        let snap = ObjectsSnapshot {
+            hero_byte: None,
+            objects: vec![CapturedObject {
+                class: "X".into(),
+                address: 1,
+                expected: 3 * FRAGMENT_BYTES as u32,
+                bytes: vec![1; 3 * FRAGMENT_BYTES],
+            }],
+            notes: vec![],
+        };
+        let msgs = snap.to_messages(9);
+        assert_eq!(msgs.len(), 3);
+        let mut asm = ObjectsAssembler::default();
+        assert_eq!(asm.push(&msgs[0]), None);
+        assert_eq!(asm.push(&msgs[2]), None, "fragment 1 missing");
+        assert_eq!(asm.push(&msgs[1]), None, "state was dropped");
+        let mut bad = msgs[0].clone();
+        if let ModMessage::ObjectsCapture {
+            fragment: Some(f), ..
+        } = &mut bad
+        {
+            f.hex = "zz".into();
+        }
+        assert_eq!(asm.push(&bad), None);
+        assert_eq!(from_hex("abc"), None);
+        assert_eq!(from_hex("0aFf"), Some(vec![10, 255]));
+        assert_eq!(to_hex(&[0, 255, 16]), "00ff10");
+    }
+
+    #[test]
     fn screen_messages_round_trip() {
         let snap = ScreenSnapshot {
             classes: vec![ScreenClass {
                 class: "AntiqueEquipDialog".into(),
                 count: 1,
                 addresses: vec!["0x1000".into()],
+                stack_hits: 1,
+                stack_addresses: vec!["0x7ffe00001060".into()],
                 dump: Some("00".repeat(0x40)),
                 words: vec![ScreenWord {
                     offset: 0x295C,

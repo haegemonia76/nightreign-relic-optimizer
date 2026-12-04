@@ -33,21 +33,28 @@
 //! * **Read-only.** No write, no protection change, no hook, no game call;
 //!   reads use the validated [`MemoryReader`].
 //!
-//! # Evidence rule
+//! # Evidence rule: a count never decides
 //!
-//! `relic_list_open` is `Some(true)` when a complete or partial scan found at
-//! least one `AntiqueEquipDialog`; `Some(false)` when a complete scan found
-//! none of `AntiqueEquipDialog`, `AntiqueStandPresetDialog` and
-//! `AntiquePresetNameEditDialog`; otherwise `None` (incomplete scan without a
-//! hit, or only preset/name dialogs, which do not prove the list). It is
-//! unverified until the maintainer's labelled session shows the counts follow
-//! the screens (a pooled or cached dialog that outlives the screen would make
-//! "open" wrong). `hero_type` is always `None`: no dialog field that shows the
-//! hero has been verified; raw words are available with `dump`.
+//! The first real run showed the equip dialogs are pooled: two
+//! `AntiqueEquipDialog` objects exist from the title screen on, at the same
+//! addresses in every observation, so the number of instances does not follow
+//! the screen. Extra hits that appear while a screen is open lie in thread
+//! stacks (stale copies of the pointer), which are not objects. Therefore:
+//!
+//! * `count` is the number of **heap** hits; hits inside a thread stack (the
+//!   TEB `StackBase`/`DeallocationStack` range of every thread of the process)
+//!   are reported separately as `stack_hits`;
+//! * `relic_list_open` is always `None` and no `Screen` message is published
+//!   until a validated discriminator exists. The only candidate is a state
+//!   field inside the persistent objects, which the capture mode
+//!   ([`capture`]) lets the maintainer find by differential analysis;
+//! * `hero_type` is always `None` for the same reason.
 
 use std::time::{Duration, Instant};
 
-use nr_proto::{ScreenClass, ScreenScanInfo, ScreenSnapshot, ScreenWord};
+use nr_proto::{
+    CapturedObject, ObjectsSnapshot, ScreenClass, ScreenScanInfo, ScreenSnapshot, ScreenWord,
+};
 
 use crate::probe::{MemoryReader, plausible_pointer};
 use crate::signatures::VTABLES;
@@ -112,6 +119,12 @@ pub trait AddressSpace: MemoryReader {
     /// The region containing `addr`, or the next one above it; `None` past the
     /// end of the address space.
     fn region_at(&self, addr: u64) -> Option<RegionInfo>;
+
+    /// Address ranges `(low, high)` of the stacks of all threads of the
+    /// process; empty when they cannot be determined.
+    fn thread_stacks(&self) -> Vec<(u64, u64)> {
+        Vec::new()
+    }
 }
 
 /// Time source and throttle of a scan; injectable for tests.
@@ -160,6 +173,11 @@ pub struct Target {
 }
 
 impl Target {
+    /// Whether `word` (a value read from memory) is this class's vtable.
+    pub fn matches(&self, word: u64) -> bool {
+        word ^ KEY == self.encoded
+    }
+
     /// Target for `class` whose vtable is at `base + rva`; the address is
     /// stored XOR-encoded so it never sits in memory as a plain word.
     pub fn new(class: &'static str, base: u64, rva: u64) -> Self {
@@ -185,10 +203,14 @@ pub fn targets(base: u64) -> Vec<Target> {
 /// Hits of one class.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClassHits {
-    /// Number of instances.
+    /// Number of heap hits (objects).
     pub count: u32,
-    /// The first few addresses.
+    /// The first few heap addresses.
     pub addresses: Vec<u64>,
+    /// Number of hits inside a thread stack (not objects).
+    pub stack_count: u32,
+    /// The first few stack addresses.
+    pub stack_addresses: Vec<u64>,
 }
 
 /// Raw result of a scan.
@@ -203,10 +225,13 @@ pub struct ScanResult {
 /// Scans the address space for objects whose first word is one of the
 /// `targets`' vtables. `exclude` lists address ranges (start, end) whose hits
 /// are ignored (the caller's own stack); the scan's buffer is excluded too.
+/// Hits inside one of `stacks` (thread stacks) are counted apart from heap
+/// hits.
 pub fn scan<S: AddressSpace>(
     space: &S,
     targets: &[Target],
     exclude: &[(u64, u64)],
+    stacks: &[(u64, u64)],
     pace: &mut dyn Pace,
 ) -> ScanResult {
     let mut buf = vec![0u8; CHUNK];
@@ -246,7 +271,15 @@ pub fn scan<S: AddressSpace>(
                 }
                 if space.read(at, &mut buf[..n]) {
                     result.info.bytes_scanned += n as u64;
-                    scan_chunk(&buf[..n], at, targets, &mut result.hits, exclude, own);
+                    scan_chunk(
+                        &buf[..n],
+                        at,
+                        targets,
+                        &mut result.hits,
+                        exclude,
+                        stacks,
+                        own,
+                    );
                 } else {
                     result.info.chunks_unreadable += 1;
                 }
@@ -271,6 +304,7 @@ fn scan_chunk(
     targets: &[Target],
     hits: &mut [ClassHits],
     exclude: &[(u64, u64)],
+    stacks: &[(u64, u64)],
     own: (u64, u64),
 ) {
     for (i, w) in chunk.chunks_exact(8).enumerate() {
@@ -285,30 +319,17 @@ fn scan_chunk(
             continue;
         }
         let h = &mut hits[t];
-        h.count += 1;
-        if h.addresses.len() < MAX_ADDRESSES {
-            h.addresses.push(a);
+        if stacks.iter().any(|&(s, e)| (s..e).contains(&a)) {
+            h.stack_count += 1;
+            if h.stack_addresses.len() < MAX_ADDRESSES {
+                h.stack_addresses.push(a);
+            }
+        } else {
+            h.count += 1;
+            if h.addresses.len() < MAX_ADDRESSES {
+                h.addresses.push(a);
+            }
         }
-    }
-}
-
-/// Applies the documented evidence rule to the counts.
-pub fn classify(classes: &[ScreenClass], complete: bool) -> Option<bool> {
-    let count = |name: &str| {
-        classes
-            .iter()
-            .find(|c| c.class == name)
-            .map_or(0, |c| c.count)
-    };
-    if count("AntiqueEquipDialog") > 0 {
-        Some(true)
-    } else if complete
-        && count("AntiqueStandPresetDialog") == 0
-        && count("AntiquePresetNameEditDialog") == 0
-    {
-        Some(false)
-    } else {
-        None
     }
 }
 
@@ -335,6 +356,12 @@ pub fn snapshot<R: MemoryReader>(
                 class: t.class.to_owned(),
                 count: h.count,
                 addresses: h.addresses.iter().map(|a| format!("{a:#x}")).collect(),
+                stack_hits: h.stack_count,
+                stack_addresses: h
+                    .stack_addresses
+                    .iter()
+                    .map(|a| format!("{a:#x}"))
+                    .collect(),
                 dump: None,
                 words: Vec::new(),
             };
@@ -373,7 +400,7 @@ pub fn snapshot<R: MemoryReader>(
         ));
     }
     ScreenSnapshot {
-        relic_list_open: classify(&classes, result.info.complete),
+        relic_list_open: None,
         classes,
         scan: result.info.clone(),
         hero_byte,
@@ -382,8 +409,180 @@ pub fn snapshot<R: MemoryReader>(
     }
 }
 
+/// Bytes captured per object of `class`: the creator's allocation size where
+/// it was found statically (`AntiqueEquipDialog`: `0x13fe8` at `0x91d2d0`;
+/// `AntiqueStandPresetDialog`: `0x3580`, ADR 0007), `0x4000` otherwise (the
+/// creators of the other classes hide their size behind Arxan junk).
+pub fn class_size(class: &str) -> u32 {
+    match class {
+        "AntiqueEquipDialog" => 0x13fe8,
+        "AntiqueStandPresetDialog" => 0x3580,
+        _ => 0x4000,
+    }
+}
+
+/// Most bytes in one capture.
+pub const CAPTURE_TOTAL: usize = 512 << 10;
+/// Read granularity of a capture; a failing piece ends the object's bytes.
+const CAPTURE_PIECE: usize = 0x1000;
+
+/// Reads the persistent dialog objects at `objects` (target index, address),
+/// typically the heap hits of the last scan. Each object's first word is
+/// re-checked against its class vtable first; a mismatch (freed or reused
+/// memory) is noted and the object skipped. Bytes are read piecewise; an
+/// unreadable piece ends the object's bytes (the prefix is kept). The total is
+/// capped at [`CAPTURE_TOTAL`]. `max_per_object` (0 = per-class sizes) lowers
+/// the per-object size.
+pub fn capture<R: MemoryReader>(
+    reader: &R,
+    targets: &[Target],
+    objects: &[(usize, u64)],
+    max_per_object: u32,
+    hero_byte: Option<u8>,
+) -> ObjectsSnapshot {
+    let mut snap = ObjectsSnapshot {
+        hero_byte,
+        ..ObjectsSnapshot::default()
+    };
+    let mut total = 0usize;
+    for &(ci, addr) in objects {
+        let Some(t) = targets.get(ci) else { continue };
+        let mut first = [0u8; 8];
+        if !plausible_pointer(addr)
+            || !reader.read(addr, &mut first)
+            || !t.matches(u64::from_le_bytes(first))
+        {
+            snap.notes
+                .push(format!("{} at {addr:#x} is stale, skipped", t.class));
+            continue;
+        }
+        let mut expected = class_size(t.class);
+        if max_per_object > 0 {
+            expected = expected.min(max_per_object);
+        }
+        if total + expected as usize > CAPTURE_TOTAL {
+            snap.notes.push(format!(
+                "{} at {addr:#x} skipped: capture cap of {CAPTURE_TOTAL} bytes",
+                t.class
+            ));
+            continue;
+        }
+        let mut bytes = Vec::with_capacity(expected as usize);
+        while bytes.len() < expected as usize {
+            let n = CAPTURE_PIECE.min(expected as usize - bytes.len());
+            let mut piece = vec![0u8; n];
+            if !reader.read(addr + bytes.len() as u64, &mut piece) {
+                snap.notes.push(format!(
+                    "{} at {addr:#x}: unreadable from offset {:#x}",
+                    t.class,
+                    bytes.len()
+                ));
+                break;
+            }
+            bytes.extend_from_slice(&piece);
+        }
+        total += bytes.len();
+        snap.objects.push(CapturedObject {
+            class: t.class.to_owned(),
+            address: addr,
+            expected,
+            bytes,
+        });
+    }
+    snap
+}
+
+/// The reserved stack range of a thread from its TEB fields: `base` is
+/// `StackBase` (high end), `limit` the current `StackLimit` and `dealloc`
+/// `DeallocationStack` (the low end of the reservation, `0` when unknown).
+/// `None` when the values are not a plausible stack of at most 256 MiB.
+pub fn stack_range(base: u64, limit: u64, dealloc: u64) -> Option<(u64, u64)> {
+    let low = if dealloc != 0 && dealloc <= limit {
+        dealloc
+    } else {
+        limit
+    };
+    (plausible_pointer(low & !7)
+        && low < base
+        && base - low <= 256 << 20
+        && plausible_pointer(base & !7))
+    .then_some((low, base))
+}
+
 #[cfg(windows)]
 impl AddressSpace for crate::probe::ProcessReader {
+    fn thread_stacks(&self) -> Vec<(u64, u64)> {
+        use std::ffi::c_void;
+        use std::mem::{size_of, transmute, zeroed};
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+        };
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        use windows_sys::Win32::System::Threading::{GetCurrentProcessId, OpenThread};
+
+        /// `THREAD_QUERY_LIMITED_INFORMATION`.
+        const QUERY_LIMITED: u32 = 0x800;
+        type NtQueryInformationThread =
+            unsafe extern "system" fn(HANDLE, u32, *mut c_void, u32, *mut u32) -> i32;
+
+        let wide: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
+        // SAFETY: ntdll is always loaded; the name is NUL terminated.
+        let proc = unsafe {
+            let m = GetModuleHandleW(wide.as_ptr());
+            if m.is_null() {
+                return Vec::new();
+            }
+            GetProcAddress(m, c"NtQueryInformationThread".as_ptr().cast())
+        };
+        let Some(proc) = proc else {
+            return Vec::new();
+        };
+        // SAFETY: the export has exactly this signature.
+        let query: NtQueryInformationThread = unsafe { transmute(proc) };
+        let mut out = Vec::new();
+        // SAFETY: plain Toolhelp enumeration; every handle opened is closed.
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if snap.is_null() || snap as isize == -1 {
+                return out;
+            }
+            let pid = GetCurrentProcessId();
+            let mut e: THREADENTRY32 = zeroed();
+            e.dwSize = size_of::<THREADENTRY32>() as u32;
+            let mut more = Thread32First(snap, &mut e) != 0;
+            while more {
+                if e.th32OwnerProcessID == pid {
+                    let th = OpenThread(QUERY_LIMITED, 0, e.th32ThreadID);
+                    if !th.is_null() {
+                        // THREAD_BASIC_INFORMATION: TebBaseAddress at +8.
+                        let mut info = [0u64; 6];
+                        let st = query(th, 0, info.as_mut_ptr().cast(), 48, std::ptr::null_mut());
+                        CloseHandle(th);
+                        if st >= 0 {
+                            let teb = info[1];
+                            let mut w = [0u8; 8];
+                            let mut get = |off: u64| {
+                                if self.read(teb + off, &mut w) {
+                                    u64::from_le_bytes(w)
+                                } else {
+                                    0
+                                }
+                            };
+                            let (base, limit, dealloc) = (get(8), get(0x10), get(0x1478));
+                            if let Some(r) = stack_range(base, limit, dealloc) {
+                                out.push(r);
+                            }
+                        }
+                    }
+                }
+                more = Thread32Next(snap, &mut e) != 0;
+            }
+            CloseHandle(snap);
+        }
+        out
+    }
+
     fn region_at(&self, addr: u64) -> Option<RegionInfo> {
         use std::ffi::c_void;
         use std::mem::{size_of, zeroed};
@@ -540,7 +739,7 @@ mod tests {
         put(&mut s, 0x5000_0FF8, vt("AntiqueStandViewItemList"));
         let t = targets(BASE);
         assert_eq!(t.len(), 5);
-        let r = scan(&s, &t, &[], &mut pace());
+        let r = scan(&s, &t, &[], &[], &mut pace());
         let counts: Vec<u32> = r.hits.iter().map(|h| h.count).collect();
         assert_eq!(counts, [2, 1, 0, 0, 1]);
         assert_eq!(r.hits[0].addresses, [0x2000_0100, 0x2010_0008]);
@@ -558,7 +757,7 @@ mod tests {
                 vec![0; 0x1000],
             )]);
             put(&mut s, base, vt("AntiqueEquipDialog"));
-            let r = scan(&s, &targets(BASE), &[], &mut pace());
+            let r = scan(&s, &targets(BASE), &[], &[], &mut pace());
             (r.hits[0].count, s.reads.get())
         };
         assert_eq!(mk(PAGE_READWRITE, true, true, 0x1000_0000), (1, 1));
@@ -582,6 +781,7 @@ mod tests {
             &s,
             &targets(BASE),
             &[(0x2000_0000, 0x2000_0008)],
+            &[],
             &mut pace(),
         );
         assert_eq!(
@@ -599,7 +799,7 @@ mod tests {
         let mut s = space(vec![rw(0x4000_0000, 0x1000), rw(0x1000_0000, 0x1000)]);
         put(&mut s, 0x1000_0000, vt("AntiqueDialogBase"));
         put(&mut s, 0x4000_0000, vt("AntiqueDialogBase"));
-        let r = scan(&s, &targets(BASE), &[], &mut pace());
+        let r = scan(&s, &targets(BASE), &[], &[], &mut pace());
         assert_eq!(r.hits[3].addresses, [0x1000_0000, 0x4000_0000]);
     }
 
@@ -614,56 +814,16 @@ mod tests {
             step: 6_000,
             pauses: 0,
         };
-        let r = scan(&s, &targets(BASE), &[], &mut p);
+        let r = scan(&s, &targets(BASE), &[], &[], &mut p);
         assert!(!r.info.complete);
         assert_eq!(r.info.stopped_by.as_deref(), Some("time_budget"));
         assert_eq!(r.hits[0].count, 1, "the part before the stop was scanned");
         assert!(p.pauses >= 1 && p.pauses <= 2);
         // Throttling: a full scan pauses once per PAUSE_EVERY bytes.
         let mut p = pace();
-        let r = scan(&s, &targets(BASE), &[], &mut p);
+        let r = scan(&s, &targets(BASE), &[], &[], &mut p);
         assert!(r.info.complete);
         assert_eq!(u64::from(p.pauses), 0x100_0000 / PAUSE_EVERY);
-    }
-
-    fn class(name: &str, count: u32) -> ScreenClass {
-        ScreenClass {
-            class: name.into(),
-            count,
-            addresses: vec![],
-            dump: None,
-            words: vec![],
-        }
-    }
-
-    #[test]
-    fn evidence_rule() {
-        let none = [
-            class("AntiqueEquipDialog", 0),
-            class("AntiqueStandPresetDialog", 0),
-            class("AntiquePresetNameEditDialog", 0),
-        ];
-        assert_eq!(classify(&none, true), Some(false));
-        assert_eq!(
-            classify(&none, false),
-            None,
-            "incomplete scan proves nothing"
-        );
-        let open = [class("AntiqueEquipDialog", 1)];
-        assert_eq!(classify(&open, true), Some(true));
-        assert_eq!(classify(&open, false), Some(true), "a hit is a hit");
-        // Only a preset dialog: no claim about the list.
-        let preset = [
-            class("AntiqueEquipDialog", 0),
-            class("AntiqueStandPresetDialog", 1),
-        ];
-        assert_eq!(classify(&preset, true), None);
-        // The base class and list view do not decide anything.
-        let base = [
-            class("AntiqueDialogBase", 3),
-            class("AntiqueStandViewItemList", 2),
-        ];
-        assert_eq!(classify(&base, true), Some(false));
     }
 
     #[test]
@@ -675,7 +835,7 @@ mod tests {
         let at = (off + 0x295C - 0x2000_0000) as usize;
         s.regions[0].1[at..at + 4].copy_from_slice(&3u32.to_le_bytes());
         let t = targets(BASE);
-        let r = scan(&s, &t, &[], &mut pace());
+        let r = scan(&s, &t, &[], &[], &mut pace());
         let snap = snapshot(&s, &t, &r, true, Some(3));
         let preset = snap
             .classes
@@ -709,7 +869,7 @@ mod tests {
     fn incomplete_scan_is_noted_in_the_snapshot() {
         let s = space(vec![rw(0x2000_0000, 0x1000)]);
         let t = targets(BASE);
-        let mut r = scan(&s, &t, &[], &mut pace());
+        let mut r = scan(&s, &t, &[], &[], &mut pace());
         r.info.complete = false;
         r.info.stopped_by = Some("time_budget".into());
         let snap = snapshot(&s, &t, &r, false, None);
@@ -728,5 +888,114 @@ mod tests {
     fn all_five_vtable_rvas_are_pinned() {
         // The five classes all have a pinned RVA, so none is silently dropped.
         assert_eq!(targets(BASE).len(), CLASS_NAMES.len());
+    }
+
+    #[test]
+    fn stack_hits_are_counted_apart_from_heap_objects() {
+        let mut s = space(vec![rw(0x2000_0000, 0x1000), rw(0x7ffe_9000_0000, 0x1000)]);
+        put(&mut s, 0x2000_0100, vt("AntiqueEquipDialog"));
+        put(&mut s, 0x7ffe_9000_0060, vt("AntiqueEquipDialog"));
+        put(&mut s, 0x7ffe_9000_0068, vt("AntiqueEquipDialog"));
+        let t = targets(BASE);
+        let stacks = [(0x7ffe_8fff_0000, 0x7ffe_9000_0800)];
+        let r = scan(&s, &t, &[], &stacks, &mut pace());
+        assert_eq!(r.hits[0].count, 1);
+        assert_eq!(r.hits[0].addresses, [0x2000_0100]);
+        assert_eq!(r.hits[0].stack_count, 2);
+        assert_eq!(
+            r.hits[0].stack_addresses,
+            [0x7ffe_9000_0060, 0x7ffe_9000_0068]
+        );
+        let snap = snapshot(&s, &t, &r, false, None);
+        assert_eq!(snap.classes[0].count, 1);
+        assert_eq!(snap.classes[0].stack_hits, 2);
+        assert_eq!(snap.relic_list_open, None, "a count never decides");
+        // Without known stacks the same hits count as objects.
+        let r = scan(&s, &t, &[], &[], &mut pace());
+        assert_eq!(r.hits[0].count, 3);
+    }
+
+    #[test]
+    fn stack_range_from_teb_fields() {
+        let base = 0x7ffe_9000_0000u64;
+        assert_eq!(
+            stack_range(base, base - 0x8000, base - 0x10_0000),
+            Some((base - 0x10_0000, base))
+        );
+        // Unknown DeallocationStack: the current limit is used.
+        assert_eq!(
+            stack_range(base, base - 0x8000, 0),
+            Some((base - 0x8000, base))
+        );
+        // Garbage: inverted, null, absurdly large.
+        assert_eq!(stack_range(base, base + 8, 0), None);
+        assert_eq!(stack_range(0, 0, 0), None);
+        assert_eq!(stack_range(base, 0x1_0000, 0x1_0000), None);
+    }
+
+    fn obj_space() -> (Space, Vec<Target>) {
+        let mut s = space(vec![rw(0x2000_0000, 0x20000), rw(0x3000_0000, 0x1800)]);
+        put(&mut s, 0x2000_0000, vt("AntiqueEquipDialog"));
+        s.regions[0].1[0x20..0x24].copy_from_slice(&7u32.to_le_bytes());
+        put(&mut s, 0x3000_0000, vt("AntiqueDialogBase"));
+        (s, targets(BASE))
+    }
+
+    #[test]
+    fn capture_reads_whole_objects_and_revalidates_the_vtable() {
+        let (s, t) = obj_space();
+        // Equip is 0x13fe8 bytes; the region holds 0x20000.
+        let snap = capture(&s, &t, &[(0, 0x2000_0000)], 0, Some(4));
+        assert_eq!(snap.hero_byte, Some(4));
+        assert_eq!(snap.objects.len(), 1);
+        let o = &snap.objects[0];
+        assert_eq!(
+            (o.class.as_str(), o.expected as usize),
+            ("AntiqueEquipDialog", 0x13fe8)
+        );
+        assert_eq!(o.bytes.len(), 0x13fe8);
+        assert_eq!(&o.bytes[0x20..0x24], &7u32.to_le_bytes());
+        assert!(snap.notes.is_empty());
+        // max_per_object lowers the size.
+        assert_eq!(
+            capture(&s, &t, &[(0, 0x2000_0000)], 0x100, None).objects[0]
+                .bytes
+                .len(),
+            0x100
+        );
+        // Stale: the first word is not the class vtable any more.
+        let stale = capture(
+            &s,
+            &t,
+            &[(1, 0x2000_0000), (0, 0x2000_0008), (0, 0x9000_0000)],
+            0,
+            None,
+        );
+        assert!(stale.objects.is_empty());
+        assert_eq!(stale.notes.len(), 3);
+        assert!(stale.notes[0].contains("stale"));
+    }
+
+    #[test]
+    fn capture_keeps_the_readable_prefix_and_caps_the_total() {
+        let (s, t) = obj_space();
+        // The base-class object has 0x1800 readable bytes of the 0x4000 asked;
+        // reads go piecewise, so the prefix ends at the last whole piece.
+        let snap = capture(&s, &t, &[(3, 0x3000_0000)], 0, None);
+        assert_eq!(snap.objects[0].bytes.len(), 0x1000);
+        assert_eq!(snap.objects[0].expected, 0x4000);
+        assert!(snap.notes[0].contains("unreadable from offset 0x1000"));
+        // Total cap: many equip dialogs do not all fit in 512 KiB.
+        let many: Vec<(usize, u64)> = (0..10).map(|_| (0usize, 0x2000_0000u64)).collect();
+        let snap = capture(&s, &t, &many, 0, None);
+        assert_eq!(snap.objects.len(), CAPTURE_TOTAL / 0x13fe8);
+        assert!(snap.notes.iter().any(|n| n.contains("capture cap")));
+    }
+
+    #[test]
+    fn class_sizes_use_the_known_allocation_sizes() {
+        assert_eq!(class_size("AntiqueEquipDialog"), 0x13fe8);
+        assert_eq!(class_size("AntiqueStandPresetDialog"), 0x3580);
+        assert_eq!(class_size("AntiqueStandViewItemList"), 0x4000);
     }
 }

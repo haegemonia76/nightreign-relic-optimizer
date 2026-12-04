@@ -206,6 +206,8 @@ fn api(state: &mut AppState, req: &HttpRequest) -> Result<Value, ApiError> {
         }
         ("GET", "/api/mod/probe") => state.mod_probe(&req.query),
         ("GET", "/api/mod/screen") => state.mod_screen(&req.query),
+        ("GET", "/api/mod/screen/capture") => state.mod_screen_capture(&req.query),
+        ("GET", "/api/mod/screen/diff") => state.mod_screen_diff(&req.query),
         ("GET", "/api/weights/contributions") => {
             let profile = profile_param(&req.query)?;
             let hero = query_param(&req.query, "hero")
@@ -230,6 +232,8 @@ fn api(state: &mut AppState, req: &HttpRequest) -> Result<Value, ApiError> {
             | "/api/mod/apply"
             | "/api/mod/probe"
             | "/api/mod/screen"
+            | "/api/mod/screen/capture"
+            | "/api/mod/screen/diff"
             | "/api/weights/contributions"
             | "/api/weights/override",
         ) => Err(ApiError::new(
