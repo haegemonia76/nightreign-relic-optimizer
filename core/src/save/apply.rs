@@ -155,6 +155,7 @@ impl<F: Fn() -> bool> GameProbe for F {
     }
 }
 
+#[cfg(any(not(windows), test))]
 fn is_game_process(token: &str) -> bool {
     let base = token.rsplit(['/', '\\']).next().unwrap_or(token);
     GAME_PROCESSES.iter().any(|p| base.eq_ignore_ascii_case(p))
@@ -218,13 +219,35 @@ pub fn local_utc_offset_secs() -> i64 {
             .and_then(|o| parse_offset(String::from_utf8_lossy(&o.stdout).trim()))
             .unwrap_or(0)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        // Seconds east of UTC, DST included, from the system time zone.
+        std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[int][System.TimeZoneInfo]::Local.GetUtcOffset([DateTime]::Now).TotalSeconds",
+            ])
+            .output()
+            .ok()
+            .and_then(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .trim()
+                    .parse::<i64>()
+                    .ok()
+            })
+            .filter(|s| s.abs() < 24 * 3600)
+            .unwrap_or(0)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         0
     }
 }
 
 /// Parses `+HHMM` / `-HHMM`.
+#[cfg(any(unix, test))]
 fn parse_offset(s: &str) -> Option<i64> {
     let (sign, rest) = match s.as_bytes().first()? {
         b'+' => (1, &s[1..]),
