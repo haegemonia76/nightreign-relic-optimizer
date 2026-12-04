@@ -5,6 +5,7 @@
 //! - [`server`]: the loopback HTTP layer and request guards.
 //! - [`weights_api`]: weight contributions and the user override file.
 //! - [`cli`]: command-line flags and startup.
+//! - [`session`], [`testpresets`]: terminal-only subcommands (no server).
 
 pub mod api;
 pub mod cli;
@@ -15,4 +16,5 @@ pub mod probe_api;
 pub mod screen_api;
 pub mod server;
 pub mod session;
+pub mod testpresets;
 pub mod weights_api;

@@ -65,3 +65,18 @@ version = 1
 ```
 
 A broken file is ignored with a message (the base weights stay in use) and the app refuses to overwrite it until you fix it. Weights are limited to the range -1000 to 1000.
+
+## Stacking test presets
+
+`nr-app test-presets` prepares the in-game tests that settle how effects stack (ADR 0006: triggered effects, the left-most clash rule, multiplicative attack, curses). It builds named test loadouts from the relics you own and, on request, adds them to your `.co2` as presets; you equip them from Relic Rites > All Presets and read the values on the stats screen.
+
+```sh
+# Dry run: prints the plan and writes test-sheet.md (a results table to fill in)
+nr-app test-presets --save NR0000.co2 --out .
+# Add the presets (close the game first; a backup is written next to the save)
+nr-app test-presets --save NR0000.co2 --write
+# Delete the test presets again (names starting with "T9 ", "T3 ", "T6 ", "T2 ")
+nr-app test-presets --save NR0000.co2 --remove-tests --write
+```
+
+`--hero N` restricts the loadouts to one hero (default: Wylder, then Ironeye, then the others, per test), `--profile N` picks the profile and `--game-dir DIR` the install. Presets whose name already exists are never added twice, and `.sl2` saves are never written.
