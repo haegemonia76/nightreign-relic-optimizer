@@ -19,6 +19,31 @@ The snapshot (`nr_proto::ProbeSnapshot`) has `game_data_man_ok`, `hero_type`, `p
 
 `character_loaded` is `Some(true)` when any preset is valid, any relic handle is non-zero, any hero's current vessel differs from the fresh-game default (`hero * 1000`) or any hero has a current preset; `Some(false)` when memory was read but none of that holds (the title screen holds defaults); `None` when the structures were unreachable. A loaded character with nothing equipped, no preset and default vessels also reads `Some(false)`. Relic inventory count is not part of it: no path to it is known yet.
 
+## Relic inventory and handle map (issue #34)
+
+The first real run showed every in-memory relic handle equal to the save handle minus 2. The game assigns its handles itself when it loads a save, so #29 must send the game's own handles. The mod therefore also reads the relic inventory, and the app maps save relics to game relics by content.
+
+| Step | Source | Status |
+|---|---|---|
+| `CSGaitemImp` instance | global at RVA `0x3c131c8`, stored by the allocation site `0xe2288b` after the constructor `0x69ec30` runs; the scan requires `[instance] == base + 0x2c32260` (the pinned vtable) before reading anything | disassembly, checked by an ignored test against the real exe |
+| item table | `instance+8`: 5120 (`0x1400`) pointers to item objects | disassembly (constructor zeroes `0xa000` bytes there); live layout unverified |
+| relic objects | selected by vtable `base + 0x2c321d0` (`CS::CSAtqGaitemIns`, created for handle type `(handle >> 28) & 7 == 4`) | disassembly |
+| fields | handle `+8`, item id `+0xC`, effects `+0x18/+0x1C/+0x20`, curses `+0x40/+0x44/+0x48`, extra raw words `+0x10 +0x14 +0x24 +0x28` kept as `aux` | derived from the object's save-stream reader (`0x69e790`): it copies the save's item-state bytes `+8..` to object `+0x10..`, so object offset = save state offset + 8; **live values unverified** |
+
+Not recovered, and not needed: the function from a handle to its table slot (the scan walks all 5120 slots). Not assumed: any constant shift between save and game handles.
+
+The mod sends `Relics` chunks (200 relics each) on request (`AppMessage::RelicsRequest`) and once after each character load, at most once a second. The app assembles them (`ModState.relics`).
+
+`GET /api/mod/probe?profile=N` now also returns `relics` (count, scan notes) and `handle_map`:
+
+* relics are paired by content: item id (low 24 bits), three effects, three curses; empty (`0` or `0xFFFFFFFF`) compares as empty;
+* `delta`: `game - save` over the uniquely paired relics, with a one-line `summary` (for example "all 80 matched relics differ by -2") or the distribution when it is not uniform;
+* `ambiguous_groups`: identical-content relics, or unequal counts on the two sides, with the by-order pairing marked `unsafe_mapping: true`; they are never translated automatically;
+* `unmatched_save` / `unmatched_game`: relics only one side has (the save may be older than memory);
+* `verification`: every non-empty vessel/preset slot of memory is checked against the save slot translated through the map (`ok`, `ambiguous_ok`, `mismatches` with place, save handle, expected and in-memory handle, and `missing_from_inventory`). Skipped while no character is loaded.
+
+For #29, `AppState::handle_map(profile)` returns a `HandleMap`; `translate(save_handle)` gives the game handle only for a unique match, `lookup` also returns the candidates of an ambiguous group.
+
 ## When it runs
 
 After the link started, the mod waits for the app to be connected, then probes once and keeps retrying (1 s, 2 s, 4 s ... capped at 5 s) until hero, preset count and hero tree are all readable, so a game that is still loading just produces notes. Once everything is readable it keeps watching every 5 s, sends the snapshot whenever its content changed (so a character loaded later, or a changed loadout, shows up without asking) and logs one `probe:` line per state change. The app can ask for a fresh one at any time (`ProbeRequest`); probes are at least one second apart.
@@ -34,7 +59,7 @@ After the link started, the mod waits for the app to be connected, then probes o
 3. Start the app so the link file lands next to the DLL: `cargo run --release -p nr-app -- --link-dir ~/nr-mod-test` (alternatively copy `nr-link.json` there by hand). In the app load the same character's save (`.co2` of the profile you will play).
 4. Launch the game with me3 (`me3 launch --game nightreign -p nr-mod-test`), never through Steam's Play button. Load the character (enter the Roundtable hold; the title screen is not enough, the game holds defaults until a character is loaded), then change area or return to the title once so the game saves, then reload the save in the app (the comparison uses the file as it is on disk).
 5. Open `http://127.0.0.1:7878/api/mod/probe?profile=0` (use the profile index of that character; `&refresh=1` asks the mod for a new probe first) and save the JSON.
-6. Send back: that JSON, and `~/nr-mod-test/nr-mod.log`. If something looks off, also the same URL fetched again after saving in game.
+6. Send back: that JSON (including `relics` and `handle_map`), and `~/nr-mod-test/nr-mod.log`. If something looks off, also the same URL fetched again after saving in game.
 
 ## What should match, and what a mismatch means
 
@@ -48,3 +73,14 @@ After the link started, the mod waits for the app to be connected, then probes o
 * `notes` empty and `game_data_man_ok: true` means every pointer on the way was valid.
 
 Read-only checks that need no game: `scripts/verify-signatures.sh` (pinned RVAs still resolve), `cargo test -p nr-mod probe`, `cargo test -p nr-app probe`, and on Proton the reader self test: `cargo xwin build --release --target x86_64-pc-windows-msvc --offline -p nr-mod --example probe_selftest`, then run the exe in a scratch prefix (`STEAM_COMPAT_DATA_PATH=/tmp/x/pfx STEAM_COMPAT_CLIENT_INSTALL_PATH=~/.local/share/Steam .../proton run probe_selftest.exe`); it writes `probe_selftest.log` and exits 0 when every check passes.
+
+## Relic handle test (issue #34)
+
+1. Rebuild the DLL and copy `nr_mod.dll` to `~/nr-mod-test/`; start the app with `--link-dir ~/nr-mod-test`.
+2. Launch with me3, load the character (Roundtable), save in game (change area or return to the title), reload the save in the app.
+3. Open `http://127.0.0.1:7878/api/mod/probe?profile=0&refresh=1` and save the JSON; send it with `nr-mod.log` (look for a `relics:` line).
+4. Then **fully restart the game**, repeat 2-3 and send the second JSON too. The point of the second run is whether the delta and the mapping are stable.
+
+What should match: `relics.count` close to the save's relic count (the save is only as new as its last write); `handle_map.verdict` `ok`; `delta.summary` "all N matched relics differ by -2" (a different but uniform number is fine, it only needs to be measured); `unmatched_save_count` and `unmatched_game_count` 0; `verification.mismatches_total` 0 and `missing_total` 0. Ambiguous groups are expected for duplicate relics; their candidates should contain the handle memory uses (`ambiguous_ok`).
+
+What a failure means: `relics.count` 0 with a note about the vtable means the `CSGaitemImp` global or its vtable is not what the code analysis says; count 0 with other objects only means the relic vtable selects nothing; many unmatched with identical item ids means the effect/curse offsets or the empty marker are wrong (the `aux` words in a few raw entries would show; send the JSON, `snapshot` has no raw relics, so tell me and I add a raw dump); non-uniform deltas mean the game numbers handles differently per relic and only the content map is usable; a changed delta after a restart means handles are not stable across runs and must always be translated through a fresh map.

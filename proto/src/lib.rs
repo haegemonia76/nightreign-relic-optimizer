@@ -146,6 +146,113 @@ pub struct ProbeSnapshot {
     pub notes: Vec<String>,
 }
 
+/// Relics per [`ModMessage::Relics`] chunk (about 190 bytes each on the wire).
+pub const RELICS_PER_CHUNK: usize = 200;
+
+/// One relic instance read from the game's item table (`CS::CSAtqGaitemIns`).
+/// Fields are raw memory values, in the order of the save's relic state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelicEntry {
+    /// The game's own handle (`0xC0......`), as vessels and presets reference it.
+    pub handle: u32,
+    /// Raw item id field (`EquipParamAntique` row id plus flag bits).
+    pub item_id: u32,
+    /// The three effect ids (`0xFFFFFFFF` or `0` for an empty slot).
+    pub effects: [u32; 3],
+    /// The three curse ids (`0xFFFFFFFF` or `0` for an empty slot).
+    pub curses: [u32; 3],
+    /// Four more raw words kept for diagnosis (object `+0x10`, `+0x14`,
+    /// `+0x24`, `+0x28`).
+    pub aux: [u32; 4],
+}
+
+/// The game's relic inventory, assembled from [`ModMessage::Relics`] chunks.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelicsSnapshot {
+    /// Every relic found in the table.
+    pub relics: Vec<RelicEntry>,
+    /// Table slots examined.
+    pub slots_scanned: u32,
+    /// Table objects that are not relics (weapons, goods, ...).
+    pub other_objects: u32,
+    /// Validation failures and remarks.
+    pub notes: Vec<String>,
+}
+
+impl RelicsSnapshot {
+    /// Splits the snapshot into wire chunks of at most [`RELICS_PER_CHUNK`]
+    /// relics, all tagged with `generation`. An empty snapshot is one chunk.
+    pub fn to_chunks(&self, generation: u32) -> Vec<ModMessage> {
+        let parts = self.relics.chunks(RELICS_PER_CHUNK).count().max(1) as u32;
+        let mut it = self.relics.chunks(RELICS_PER_CHUNK);
+        (0..parts)
+            .map(|part| ModMessage::Relics {
+                generation,
+                part,
+                parts,
+                relics: it.next().map(<[RelicEntry]>::to_vec).unwrap_or_default(),
+                slots_scanned: self.slots_scanned,
+                other_objects: self.other_objects,
+                notes: if part == 0 {
+                    self.notes.clone()
+                } else {
+                    Vec::new()
+                },
+            })
+            .collect()
+    }
+}
+
+/// Reassembles [`ModMessage::Relics`] chunks. A chunk that does not continue
+/// the current generation in order drops what was collected so far.
+#[derive(Debug, Default)]
+pub struct RelicsAssembler {
+    generation: Option<u32>,
+    next_part: u32,
+    acc: RelicsSnapshot,
+}
+
+impl RelicsAssembler {
+    /// Feeds one chunk; returns the complete snapshot with the last chunk.
+    /// Any message other than `Relics` is ignored.
+    pub fn push(&mut self, message: &ModMessage) -> Option<RelicsSnapshot> {
+        let ModMessage::Relics {
+            generation,
+            part,
+            parts,
+            relics,
+            slots_scanned,
+            other_objects,
+            notes,
+        } = message
+        else {
+            return None;
+        };
+        if *part == 0 {
+            *self = Self::default();
+            self.generation = Some(*generation);
+            self.acc.slots_scanned = *slots_scanned;
+            self.acc.other_objects = *other_objects;
+        } else if self.generation != Some(*generation) || self.next_part != *part {
+            *self = Self::default();
+            return None;
+        }
+        if *parts == 0 || *part >= *parts {
+            *self = Self::default();
+            return None;
+        }
+        self.acc.relics.extend_from_slice(relics);
+        self.acc.notes.extend(notes.iter().cloned());
+        self.next_part = part + 1;
+        if self.next_part == *parts {
+            let done = std::mem::take(&mut self.acc);
+            *self = Self::default();
+            return Some(done);
+        }
+        None
+    }
+}
+
 /// Messages sent by the mod to the app.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -194,6 +301,29 @@ pub enum ModMessage {
         /// What was read.
         snapshot: ProbeSnapshot,
     },
+    /// One chunk of the relic inventory (answer to
+    /// [`AppMessage::RelicsRequest`], also sent after a character loads).
+    /// Chunks of one `generation` arrive in order, `part` counts from 0.
+    Relics {
+        /// Identifies one scan; a new scan uses a new value.
+        generation: u32,
+        /// Index of this chunk.
+        part: u32,
+        /// Number of chunks of this scan.
+        parts: u32,
+        /// The relics of this chunk.
+        #[serde(default)]
+        relics: Vec<RelicEntry>,
+        /// Table slots examined (same in every chunk).
+        #[serde(default)]
+        slots_scanned: u32,
+        /// Table objects that are not relics (same in every chunk).
+        #[serde(default)]
+        other_objects: u32,
+        /// Remarks of the scan (first chunk only).
+        #[serde(default)]
+        notes: Vec<String>,
+    },
 }
 
 /// Messages sent by the app to the mod.
@@ -224,6 +354,8 @@ pub enum AppMessage {
     },
     /// Ask the mod for a fresh [`ModMessage::Probe`] (rate limited by the mod).
     ProbeRequest,
+    /// Ask the mod for a fresh relic inventory ([`ModMessage::Relics`]).
+    RelicsRequest,
     /// The app refuses the peer or a message (protocol mismatch, bad token,
     /// unknown message type).
     Refuse {
@@ -232,8 +364,23 @@ pub enum AppMessage {
     },
 }
 
-const MOD_TYPES: &[&str] = &["hello", "ping", "hero", "screen", "apply_result", "probe"];
-const APP_TYPES: &[&str] = &["welcome", "pong", "apply", "refuse", "probe_request"];
+const MOD_TYPES: &[&str] = &[
+    "hello",
+    "ping",
+    "hero",
+    "screen",
+    "apply_result",
+    "probe",
+    "relics",
+];
+const APP_TYPES: &[&str] = &[
+    "welcome",
+    "pong",
+    "apply",
+    "refuse",
+    "probe_request",
+    "relics_request",
+];
 
 fn decode<T: DeserializeOwned>(line: &[u8], known: &[&str]) -> Result<T, ProtoError> {
     if line.len() > MAX_LINE_BYTES {
@@ -421,6 +568,93 @@ pub fn token_eq(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn relic(handle: u32) -> RelicEntry {
+        RelicEntry {
+            handle,
+            item_id: 0x8000_0010,
+            effects: [1, 2, u32::MAX],
+            curses: [u32::MAX; 3],
+            aux: [0; 4],
+        }
+    }
+
+    fn snapshot(n: u32) -> RelicsSnapshot {
+        RelicsSnapshot {
+            relics: (0..n).map(|i| relic(0xC000_0000 + i)).collect(),
+            slots_scanned: 5120,
+            other_objects: 7,
+            notes: vec!["note".into()],
+        }
+    }
+
+    #[test]
+    fn relics_round_trip_in_chunks_that_fit_a_line() {
+        for n in [0u32, 1, 200, 201, 650] {
+            let snap = snapshot(n);
+            let chunks = snap.to_chunks(9);
+            assert_eq!(chunks.len(), (n as usize).div_ceil(200).max(1));
+            let mut asm = RelicsAssembler::default();
+            let mut done = None;
+            for c in &chunks {
+                let line = encode(c).expect("chunk fits one line");
+                let back = decode_mod(&line).unwrap();
+                assert_eq!(&back, c);
+                done = asm.push(&back);
+            }
+            assert_eq!(done, Some(snap), "n={n}");
+        }
+        // Worst case chunk: all numbers at their widest.
+        let mut big = snapshot(200);
+        for r in &mut big.relics {
+            *r = RelicEntry {
+                handle: u32::MAX,
+                item_id: u32::MAX,
+                effects: [u32::MAX; 3],
+                curses: [u32::MAX; 3],
+                aux: [u32::MAX; 4],
+            };
+        }
+        assert!(encode(&big.to_chunks(u32::MAX)[0]).is_ok());
+        let line = encode(&AppMessage::RelicsRequest).unwrap();
+        assert_eq!(line, b"{\"type\":\"relics_request\"}\n");
+        assert!(matches!(
+            decode_mod(br#"{"type":"relics_request"}"#),
+            Err(ProtoError::UnknownType(_))
+        ));
+    }
+
+    #[test]
+    fn assembler_drops_out_of_order_and_restarts_on_part_zero() {
+        let chunks = snapshot(450).to_chunks(1);
+        assert_eq!(chunks.len(), 3);
+        let mut asm = RelicsAssembler::default();
+        assert_eq!(asm.push(&chunks[0]), None);
+        assert_eq!(asm.push(&chunks[2]), None, "part 1 missing");
+        assert_eq!(asm.push(&chunks[1]), None, "state was dropped");
+        // A new generation starting at part 0 works.
+        let again = snapshot(450).to_chunks(2);
+        let mut last = None;
+        for c in &again {
+            last = asm.push(c);
+        }
+        assert_eq!(last.map(|s| s.relics.len()), Some(450));
+        // Chunk from another generation in the middle of a scan.
+        assert_eq!(asm.push(&chunks[0]), None);
+        assert_eq!(asm.push(&again[1]), None);
+        // Non-relic messages and bogus part counts are ignored.
+        assert_eq!(asm.push(&ModMessage::Ping), None);
+        let bogus = ModMessage::Relics {
+            generation: 1,
+            part: 0,
+            parts: 0,
+            relics: vec![],
+            slots_scanned: 0,
+            other_objects: 0,
+            notes: vec![],
+        };
+        assert_eq!(asm.push(&bogus), None);
+    }
 
     fn sample_snapshot() -> ProbeSnapshot {
         ProbeSnapshot {

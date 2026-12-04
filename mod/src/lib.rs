@@ -5,6 +5,7 @@
 //! spawns an init thread. That thread runs [`init`]. Every entry point catches
 //! panics so the host game never crashes because of the mod.
 
+pub mod gaitem;
 pub mod guard;
 pub mod link;
 pub mod log;
@@ -153,18 +154,24 @@ mod entry {
                 .is_some_and(|g| g.as_ref().is_some_and(|l| l.is_connected()))
         }
 
-        fn take_request(&self) -> bool {
+        fn take_requests(&self) -> crate::probe::Requests {
+            let mut out = crate::probe::Requests::default();
             let Ok(guard) = LINK.lock() else {
-                return false;
+                return out;
             };
             let Some(link) = guard.as_ref() else {
-                return false;
+                return out;
             };
             // Other app messages (`Apply`, `Refuse`) have no consumer yet and
             // are dropped here; later slices take over this poll.
-            link.poll()
-                .iter()
-                .any(|m| matches!(m, crate::link::AppMessage::ProbeRequest))
+            for m in link.poll() {
+                match m {
+                    crate::link::AppMessage::ProbeRequest => out.probe = true,
+                    crate::link::AppMessage::RelicsRequest => out.relics = true,
+                    _ => {}
+                }
+            }
+            out
         }
 
         fn send(&self, snapshot: nr_proto::ProbeSnapshot) {
@@ -172,6 +179,16 @@ mod entry {
                 && let Some(link) = guard.as_ref()
             {
                 link.send(crate::link::ModMessage::Probe { snapshot });
+            }
+        }
+
+        fn send_relics(&self, chunks: Vec<crate::link::ModMessage>) {
+            if let Ok(guard) = LINK.lock()
+                && let Some(link) = guard.as_ref()
+            {
+                for chunk in chunks {
+                    link.send(chunk);
+                }
             }
         }
     }

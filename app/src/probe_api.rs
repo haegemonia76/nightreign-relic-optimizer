@@ -14,6 +14,10 @@ use nr_proto::{ProbePreset, ProbeSnapshot, ProbeVessel};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+pub mod handle_map;
+
+use handle_map::HandleMap;
+
 use crate::api::{ApiError, AppState, find_profile, not_loaded};
 
 /// How long `refresh=1` waits for the mod's answer.
@@ -295,12 +299,40 @@ fn param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
 }
 
 impl AppState {
+    /// The save-to-game relic handle map of `profile_index` built from the
+    /// mod's latest relic inventory (use [`HandleMap::translate`] on it).
+    /// Errors: no save loaded or no such profile, mod not connected, no
+    /// inventory received yet.
+    pub fn handle_map(&self, profile_index: usize) -> Result<HandleMap, ApiError> {
+        let loaded = self.loaded.as_ref().ok_or_else(not_loaded)?;
+        let profile = &find_profile(loaded, profile_index)?.profile;
+        let state = self
+            .modlink
+            .link
+            .as_ref()
+            .map(|l| l.state())
+            .filter(|s| s.connected)
+            .ok_or_else(|| {
+                ApiError::new(409, "mod_not_connected", "the in-game mod is not connected")
+            })?;
+        let relics = state.relics.ok_or_else(|| {
+            ApiError::new(
+                409,
+                "no_relics",
+                "the mod has not sent its relic inventory yet",
+            )
+        })?;
+        Ok(HandleMap::build(&profile.relics, &relics.relics))
+    }
+
     /// `GET /api/mod/probe?profile=<n>&refresh=1`.
     ///
     /// Returns the latest probe the mod sent. With `profile` (the index
     /// passed to `/api/load`'s profiles) it also compares the probe with that
-    /// parsed Profile. With `refresh=1` it first asks the mod for a fresh
-    /// probe and waits a few seconds for the answer.
+    /// parsed Profile, and, once the mod has sent its relic inventory, maps the
+    /// save's relic handles to the game's by content (`handle_map`). With
+    /// `refresh=1` it first asks the mod for a fresh probe and relic inventory
+    /// and waits a few seconds for the answers.
     pub fn mod_probe(&self, query: &str) -> Result<Value, ApiError> {
         let profile_index = match param(query, "profile") {
             None | Some("") => None,
@@ -335,12 +367,13 @@ impl AppState {
                 "comparison": null,
             }));
         }
-        let state = if refresh && link.request_probe() {
+        let state = if refresh && link.request_probe() && link.request_relics() {
             let deadline = Instant::now() + REFRESH_WAIT;
             loop {
                 let s = link.state();
-                if !s.connected || s.probe_count > before.probe_count || Instant::now() >= deadline
-                {
+                let both =
+                    s.probe_count > before.probe_count && s.relics_count > before.relics_count;
+                if !s.connected || both || Instant::now() >= deadline {
                     break s;
                 }
                 sleep(Duration::from_millis(25));
@@ -357,12 +390,43 @@ impl AppState {
             }));
         };
         let comparison = profile.map(|(_, p)| compare(snapshot, p));
+        let (handle_map, handle_map_note) = match (profile, state.relics.as_ref()) {
+            (Some((_, p)), Some(relics)) => {
+                let map = HandleMap::build(&p.relics, &relics.relics);
+                let (verification, note) = if snapshot.character_loaded == Some(true) {
+                    (Some(map.verify(snapshot, p, &relics.relics)), None)
+                } else {
+                    (
+                        None,
+                        Some("verification against vessels and presets skipped: no loaded character in the game".to_owned()),
+                    )
+                };
+                (json!(map.report(verification, note)), Value::Null)
+            }
+            (None, _) => (
+                Value::Null,
+                json!("add ?profile=<index> to map the save's relics"),
+            ),
+            (_, None) => (
+                Value::Null,
+                json!("no relic inventory received yet; load a character, or add refresh=1"),
+            ),
+        };
         Ok(json!({
             "status": "ok",
             "probe_count": state.probe_count,
             "snapshot": snapshot,
             "profile": profile.map(|(i, _)| i),
             "comparison": comparison,
+            "relics": state.relics.as_ref().map(|r| json!({
+                "count": r.relics.len(),
+                "inventories_received": state.relics_count,
+                "slots_scanned": r.slots_scanned,
+                "other_objects": r.other_objects,
+                "notes": r.notes,
+            })),
+            "handle_map": handle_map,
+            "handle_map_note": handle_map_note,
             "comparison_note": if profile.is_some() {
                 Value::Null
             } else {
@@ -791,17 +855,52 @@ mod tests {
             assert_eq!(v["comparison"], Value::Null);
             assert!(v["comparison_note"].as_str().unwrap().contains("profile"));
 
-            // refresh=1: the mod is asked and the newer probe is returned.
+            let v = st.mod_probe("profile=2").unwrap();
+            assert_eq!(v["handle_map"], Value::Null);
+            assert!(v["handle_map_note"].as_str().unwrap().contains("refresh=1"));
+            assert_eq!(v["relics"], Value::Null);
+            assert_eq!(st.handle_map(2).unwrap_err().code, "no_relics");
+
+            // refresh=1: the mod is asked for both and the newer data is returned.
+            let relics = nr_proto::RelicsSnapshot {
+                relics: vec![nr_proto::RelicEntry {
+                    handle: 0xC000_0001,
+                    item_id: 0x8000_0001,
+                    effects: [1, 2, 3],
+                    curses: [u32::MAX; 3],
+                    aux: [0; 4],
+                }],
+                slots_scanned: 5120,
+                other_objects: 4,
+                notes: vec![],
+            };
+            let sent = relics.clone();
             let answer = std::thread::spawn(move || {
                 assert_eq!(m.recv(), AppMessage::ProbeRequest);
+                assert_eq!(m.recv(), AppMessage::RelicsRequest);
                 let mut changed = matching();
                 changed.per_hero[0].cur_vessel_id = Some(1);
                 m.send(&ModMessage::Probe { snapshot: changed });
+                for c in sent.to_chunks(1) {
+                    m.send(&c);
+                }
                 m
             });
             let v = st.mod_probe("profile=2&refresh=1").unwrap();
             let _m = answer.join().unwrap();
             assert_eq!(v["probe_count"], 2);
+            assert_eq!(v["relics"]["count"], 1);
+            assert_eq!(v["relics"]["other_objects"], 4);
+            let hm = &v["handle_map"];
+            assert_eq!(hm["game_relics"], 1);
+            assert_eq!(hm["save_relics"], 0);
+            assert_eq!(hm["unmatched_game_count"], 1);
+            assert_eq!(hm["verdict"], "incomplete");
+            // The map is available to the apply path.
+            let map = st.handle_map(2).unwrap();
+            assert_eq!(map.translate(0xC000_0001), None);
+            assert_eq!(map.unmatched_game().len(), 1);
+            assert_eq!(st.handle_map(9).unwrap_err().status, 404);
             assert_eq!(v["comparison"]["verdict"], "differences");
         }
     }

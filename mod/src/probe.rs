@@ -762,16 +762,30 @@ impl Scheduler {
 // Driver
 // ---------------------------------------------------------------------------
 
+/// What the app asked for since the last poll.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Requests {
+    /// A fresh probe was requested.
+    pub probe: bool,
+    /// A fresh relic inventory was requested.
+    pub relics: bool,
+}
+
 /// Link side of the probe: connection state, incoming requests, outgoing
 /// snapshots.
 pub trait Transport {
     /// The handshake with the app is established.
     fn connected(&self) -> bool;
-    /// Drains incoming app messages; `true` when a probe was requested.
-    fn take_request(&self) -> bool;
+    /// Drains incoming app messages and reports what was requested.
+    fn take_requests(&self) -> Requests;
     /// Queues the snapshot for the app.
     fn send(&self, snapshot: ProbeSnapshot);
+    /// Queues the relic chunks of one scan for the app.
+    fn send_relics(&self, chunks: Vec<ModMessage>);
 }
+
+/// Minimum time between two relic scans.
+const RELICS_MIN_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Runs the probe on a schedule. One instance, driven by [`Driver::tick`].
 pub struct Driver<R, T> {
@@ -779,8 +793,15 @@ pub struct Driver<R, T> {
     transport: T,
     base: u64,
     slot: Option<Result<u64, String>>,
+    gaitem_slot: u64,
     scheduler: Scheduler,
     log: fn(&str),
+    loaded: bool,
+    relics_pending: bool,
+    relics_auto_done: bool,
+    last_relics: Option<Instant>,
+    relics_generation: u32,
+    last_relics_key: Option<String>,
 }
 
 impl<R: MemoryReader, T: Transport> Driver<R, T> {
@@ -792,33 +813,52 @@ impl<R: MemoryReader, T: Transport> Driver<R, T> {
             transport,
             base,
             slot: None,
+            gaitem_slot: base + crate::gaitem::GAITEM_IMP_GLOBAL_RVA,
             scheduler: Scheduler::new(),
             log,
+            loaded: false,
+            relics_pending: false,
+            relics_auto_done: false,
+            last_relics: None,
+            relics_generation: 0,
+            last_relics_key: None,
         }
     }
 
-    /// A driver whose `GameDataMan` slot is already known (tests).
-    pub fn with_slot(reader: R, transport: T, slot: u64, log: fn(&str)) -> Self {
-        let mut d = Self::new(reader, transport, 0, log);
+    /// A driver whose `GameDataMan` slot is already known (tests). `base` and
+    /// `gaitem_slot` locate the relic inventory.
+    pub fn with_slot(
+        reader: R,
+        transport: T,
+        slot: u64,
+        base: u64,
+        gaitem_slot: u64,
+        log: fn(&str),
+    ) -> Self {
+        let mut d = Self::new(reader, transport, base, log);
         d.slot = Some(Ok(slot));
+        d.gaitem_slot = gaitem_slot;
         d
     }
 
-    /// One step: poll the transport, probe when the schedule says so. Never
-    /// panics: a panic inside the probe is turned into a note.
+    /// One step: poll the transport, probe and scan relics when the schedule
+    /// says so. Never panics: a panic inside is turned into a note.
     pub fn tick(&mut self, now: Instant) {
-        let request = self.transport.take_request();
-        if !self
-            .scheduler
-            .tick(now, self.transport.connected(), request)
-        {
-            return;
+        let requests = self.transport.take_requests();
+        let connected = self.transport.connected();
+        if self.scheduler.tick(now, connected, requests.probe) {
+            self.run_probe(now);
         }
+        self.relics_tick(now, connected, requests.relics);
+    }
+
+    fn run_probe(&mut self, now: Instant) {
         let snapshot = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run()))
             .unwrap_or_else(|_| ProbeSnapshot {
                 notes: vec!["probe panicked, see the mod log".into()],
                 ..ProbeSnapshot::default()
             });
+        self.loaded = snapshot.character_loaded == Some(true);
         let outcome = self.scheduler.finished(now, &snapshot);
         if outcome.log {
             (self.log)(&format!(
@@ -836,6 +876,59 @@ impl<R: MemoryReader, T: Transport> Driver<R, T> {
         if outcome.send {
             self.transport.send(fit_for_wire(snapshot));
         }
+    }
+
+    /// Scans the relic inventory on request and once after each character
+    /// load; at most once a second.
+    fn relics_tick(&mut self, now: Instant, connected: bool, requested: bool) {
+        if !connected {
+            self.relics_pending = false;
+            self.relics_auto_done = false;
+            return;
+        }
+        self.relics_pending |= requested;
+        if !self.loaded {
+            self.relics_auto_done = false;
+        }
+        let wanted = self.relics_pending || (self.loaded && !self.relics_auto_done);
+        let due = self
+            .last_relics
+            .is_none_or(|t| now.saturating_duration_since(t) >= RELICS_MIN_INTERVAL);
+        if !wanted || !due || !matches!(self.slot, Some(Ok(_))) {
+            return;
+        }
+        self.last_relics = Some(now);
+        self.relics_pending = false;
+        if self.loaded {
+            self.relics_auto_done = true;
+        }
+        let scan = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::gaitem::scan(&self.reader, self.base, self.gaitem_slot)
+        }))
+        .unwrap_or_else(|_| nr_proto::RelicsSnapshot {
+            notes: vec!["relic scan panicked, see the mod log".into()],
+            ..Default::default()
+        });
+        let key = format!(
+            "{}|{}|{}|{:?}",
+            scan.relics.len(),
+            scan.slots_scanned,
+            scan.other_objects,
+            scan.notes
+        );
+        if self.last_relics_key.as_deref() != Some(key.as_str()) {
+            (self.log)(&format!(
+                "relics: {} relics, {} other objects, {} slots, notes={:?}",
+                scan.relics.len(),
+                scan.other_objects,
+                scan.slots_scanned,
+                scan.notes
+            ));
+            self.last_relics_key = Some(key);
+        }
+        self.relics_generation = self.relics_generation.wrapping_add(1);
+        self.transport
+            .send_relics(scan.to_chunks(self.relics_generation));
     }
 
     fn run(&mut self) -> ProbeSnapshot {
@@ -1727,50 +1820,131 @@ mod tests {
 
     struct FakeTransport {
         connected: Cell<bool>,
-        request: Cell<bool>,
+        request: Cell<Requests>,
         sent: RefCell<Vec<ProbeSnapshot>>,
+        relics: RefCell<Vec<Vec<ModMessage>>>,
+    }
+
+    impl FakeTransport {
+        fn new() -> Self {
+            FakeTransport {
+                connected: Cell::new(true),
+                request: Cell::new(Requests::default()),
+                sent: RefCell::new(Vec::new()),
+                relics: RefCell::new(Vec::new()),
+            }
+        }
     }
 
     impl Transport for &FakeTransport {
         fn connected(&self) -> bool {
             self.connected.get()
         }
-        fn take_request(&self) -> bool {
-            self.request.replace(false)
+        fn take_requests(&self) -> Requests {
+            self.request.take()
         }
         fn send(&self, snapshot: ProbeSnapshot) {
             self.sent.borrow_mut().push(snapshot);
         }
+        fn send_relics(&self, chunks: Vec<ModMessage>) {
+            self.relics.borrow_mut().push(chunks);
+        }
+    }
+
+    const GBASE: u64 = 0x7ff7_0000_0000;
+
+    /// Adds a `CSGaitemImp` with the given relics to `m`; returns its global slot.
+    fn add_gaitem(m: &mut Mem, handles: &[u32]) -> u64 {
+        let slot = m.alloc(8);
+        let imp = m.alloc(8 + 0x1400 * 8);
+        m.put_u64(slot, imp);
+        m.put_u64(imp, GBASE + crate::gaitem::GAITEM_IMP_VTABLE_RVA);
+        for (i, h) in handles.iter().enumerate() {
+            let obj = m.alloc(0xF8);
+            m.put_u64(obj, GBASE + crate::gaitem::ATQ_GAITEM_VTABLE_RVA);
+            m.put_u32(obj + 8, *h);
+            m.put_u32(obj + 0xC, 0x8000_0001);
+            m.put_u64(imp + 8 + i as u64 * 8, obj);
+        }
+        slot
     }
 
     #[test]
     fn driver_sends_after_connect_and_on_request() {
         let (m, slot, _) = world();
-        let t = FakeTransport {
-            connected: Cell::new(true),
-            request: Cell::new(false),
-            sent: RefCell::new(Vec::new()),
-        };
-        let mut d = Driver::with_slot(m, &t, slot, |_| {});
+        let t = FakeTransport::new();
+        let mut d = Driver::with_slot(m, &t, slot, 0, 0, |_| {});
         let t0 = Instant::now();
         d.tick(t0);
         assert_eq!(t.sent.borrow().len(), 1);
         assert!(is_complete(&t.sent.borrow()[0]));
         d.tick(t0 + Duration::from_secs(5));
         assert_eq!(t.sent.borrow().len(), 1, "nothing new");
-        t.request.set(true);
+        t.request.set(Requests {
+            probe: true,
+            relics: false,
+        });
         d.tick(t0 + Duration::from_secs(6));
         assert_eq!(t.sent.borrow().len(), 2);
     }
 
     #[test]
+    fn driver_scans_relics_after_load_and_on_request_only() {
+        let (mut m, slot, _) = world();
+        let g = add_gaitem(&mut m, &[0xC000_0001, 0xC000_0002, 0xC000_0003]);
+        let t = FakeTransport::new();
+        let mut d = Driver::with_slot(m, &t, slot, GBASE, g, |_| {});
+        let t0 = Instant::now();
+        // The world() character is loaded: the first tick probes, then scans.
+        d.tick(t0);
+        assert_eq!(t.relics.borrow().len(), 1, "automatic scan after the load");
+        let mut asm = nr_proto::RelicsAssembler::default();
+        let got = t.relics.borrow()[0]
+            .iter()
+            .find_map(|c| asm.push(c))
+            .unwrap();
+        assert_eq!(got.relics.len(), 3);
+        // No further automatic scan; a request triggers one, rate limited.
+        d.tick(t0 + Duration::from_secs(10));
+        assert_eq!(t.relics.borrow().len(), 1);
+        t.request.set(Requests {
+            probe: false,
+            relics: true,
+        });
+        d.tick(t0 + Duration::from_millis(10_200));
+        assert_eq!(t.relics.borrow().len(), 2);
+        t.request.set(Requests {
+            probe: false,
+            relics: true,
+        });
+        d.tick(t0 + Duration::from_millis(10_400));
+        assert_eq!(t.relics.borrow().len(), 2, "within one second of the last");
+        d.tick(t0 + Duration::from_millis(11_300));
+        assert_eq!(t.relics.borrow().len(), 3, "the pending request ran");
+        // Disconnecting drops the pending state; reconnecting scans again.
+        t.connected.set(false);
+        d.tick(t0 + Duration::from_secs(20));
+        t.connected.set(true);
+        d.tick(t0 + Duration::from_secs(21));
+        assert_eq!(t.relics.borrow().len(), 4);
+    }
+
+    #[test]
+    fn driver_skips_relics_while_game_data_man_is_unresolved() {
+        let t = FakeTransport::new();
+        t.request.set(Requests {
+            probe: false,
+            relics: true,
+        });
+        let mut d = Driver::new(Mem::new(), &t, 0x1_4000_0000, |_| {});
+        d.tick(Instant::now());
+        assert!(t.relics.borrow().is_empty());
+    }
+
+    #[test]
     fn driver_reports_unresolved_game_data_man() {
         let m = Mem::new();
-        let t = FakeTransport {
-            connected: Cell::new(true),
-            request: Cell::new(false),
-            sent: RefCell::new(Vec::new()),
-        };
+        let t = FakeTransport::new();
         let mut d = Driver::new(m, &t, 0x1_4000_0000, |_| {});
         d.tick(Instant::now());
         let sent = t.sent.borrow();

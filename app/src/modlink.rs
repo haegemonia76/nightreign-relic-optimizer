@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 
 use nr_proto::{
     AppMessage, Frame, FrameReader, LINK_FILE_NAME, LinkFile, ModMessage, PROTOCOL_VERSION,
-    ProbeSnapshot, ProtoError,
+    ProbeSnapshot, ProtoError, RelicsAssembler, RelicsSnapshot,
 };
 use serde::Serialize;
 
@@ -116,6 +116,10 @@ pub struct ModState {
     /// Number of probes received on this connection (lets a caller wait for a
     /// newer one even when its content is unchanged).
     pub probe_count: u64,
+    /// Latest relic inventory sent by the mod (assembled from chunks).
+    pub relics: Option<RelicsSnapshot>,
+    /// Number of complete relic inventories received on this connection.
+    pub relics_count: u64,
 }
 
 /// Result of an apply request.
@@ -160,6 +164,7 @@ struct Inner {
     pending: HashSet<u64>,
     finished: HashMap<u64, ApplyOutcome>,
     next_id: u64,
+    relics_asm: RelicsAssembler,
 }
 
 struct Shared {
@@ -260,6 +265,17 @@ impl ModLink {
             dry_run,
         });
         Ok(request_id)
+    }
+
+    /// Asks the connected mod for a fresh relic inventory; the answer arrives
+    /// as [`ModState::relics`]. `false` when no mod is connected.
+    pub fn request_relics(&self) -> bool {
+        let mut inner = self.shared.lock();
+        if !inner.state.connected {
+            return false;
+        }
+        inner.outgoing.push_back(AppMessage::RelicsRequest);
+        true
     }
 
     /// Asks the connected mod for a fresh probe; the answer arrives as
@@ -384,6 +400,7 @@ impl Server {
     fn disconnect(&self) {
         let mut inner = self.shared.lock();
         inner.state = ModState::default();
+        inner.relics_asm = RelicsAssembler::default();
         inner.outgoing.clear();
         let pending: Vec<u64> = inner.pending.drain().collect();
         for id in pending {
@@ -465,6 +482,8 @@ impl Server {
                 screen: None,
                 probe: None,
                 probe_count: 0,
+                relics: None,
+                relics_count: 0,
             };
         }
 
@@ -518,6 +537,13 @@ impl Server {
         match message {
             ModMessage::Ping => send(writer, &AppMessage::Pong)?,
             ModMessage::Hello { .. } => {}
+            m @ ModMessage::Relics { .. } => {
+                let mut inner = self.shared.lock();
+                if let Some(done) = inner.relics_asm.push(&m) {
+                    inner.state.relics = Some(done);
+                    inner.state.relics_count += 1;
+                }
+            }
             ModMessage::Probe { snapshot } => {
                 let mut inner = self.shared.lock();
                 inner.state.probe = Some(snapshot);
@@ -670,6 +696,42 @@ mod tests {
         assert!(link.request_probe());
         assert_eq!(f.recv(), Some(AppMessage::ProbeRequest));
         // A disconnect forgets the snapshot with the rest of the state.
+        drop(f);
+        assert!(until(|| link.state() == ModState::default()));
+    }
+
+    #[test]
+    fn relic_chunks_are_assembled_and_requests_reach_the_mod() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = start(dir.path());
+        assert!(!link.request_relics(), "no mod connected yet");
+        let mut f = welcomed(&link);
+        assert!(until(|| link.state().connected));
+        let snap = nr_proto::RelicsSnapshot {
+            relics: (0..450)
+                .map(|i| nr_proto::RelicEntry {
+                    handle: 0xC000_0000 + i,
+                    item_id: 1,
+                    effects: [1, 2, 3],
+                    curses: [u32::MAX; 3],
+                    aux: [0; 4],
+                })
+                .collect(),
+            slots_scanned: 5120,
+            other_objects: 3,
+            notes: vec![],
+        };
+        let chunks = snap.to_chunks(1);
+        f.send(&chunks[0]);
+        f.send(&chunks[1]);
+        f.send(&ModMessage::Ping);
+        assert_eq!(f.recv(), Some(AppMessage::Pong));
+        assert_eq!(link.state().relics, None, "incomplete until the last chunk");
+        f.send(&chunks[2]);
+        assert!(until(|| link.state().relics.as_ref() == Some(&snap)));
+        assert_eq!(link.state().relics_count, 1);
+        assert!(link.request_relics());
+        assert_eq!(f.recv(), Some(AppMessage::RelicsRequest));
         drop(f);
         assert!(until(|| link.state() == ModState::default()));
     }
