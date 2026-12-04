@@ -2,9 +2,6 @@
 .mix-panel { background: var(--raised); border: 1px solid var(--line); border-radius: 8px; padding: 12px 16px; margin: 0 0 16px; }
 .mix-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 0 0 10px; }
 .mix-head h3 { margin: 0; font-size: 14px; font-weight: 600; }
-.mix-presets { display: flex; gap: 6px; flex-wrap: wrap; }
-.mix-preset { font-size: 12px; padding: 2px 10px; border-radius: 999px; background: var(--bg); color: var(--muted); font-weight: 600; }
-.mix-preset:hover:not(:disabled) { color: var(--text); }
 .mix-sum { margin-left: auto; font-size: 12px; }
 .mix-rows { display: grid; gap: 8px; }
 .mix-row { --obj: var(--accent); display: grid; grid-template-columns: 110px minmax(0, 1fr) 76px 40px; align-items: center; gap: 14px; }
@@ -60,6 +57,5 @@
   .mix-gauge::-webkit-slider-thumb { width: 26px; height: 26px; margin-top: -11px; }
   .mix-gauge::-moz-range-thumb { width: 22px; height: 22px; }
   .mix-num { width: 64px; padding: 8px; font-size: 16px; }
-  .mix-preset { padding: 6px 12px; font-size: 13px; }
 }
 .mix-switch input:disabled { pointer-events: none; }

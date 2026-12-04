@@ -84,12 +84,6 @@ function buildMixRow(i) {
 
 function wireMixPanel() {
   document.getElementById("mix-rows").replaceChildren(...Mix.OBJECTIVES.map((_, i) => buildMixRow(i)));
-  document.getElementById("mix-presets").replaceChildren(...Mix.PRESETS.map((p) => {
-    const title = Mix.OBJECTIVES.filter((o) => p.mix[o] !== undefined).map((o) => `${Mix.LABELS[o]} ${p.mix[o]}`).join(", ");
-    const b = el("button", { type: "button", class: "mix-preset", text: p.label, title });
-    b.onclick = () => mixChanged(Mix.fromPreset(p));
-    return b;
-  }));
   renderMix();
   syncTarget();
 }

@@ -20,23 +20,11 @@ function valid(m, ctx) {
 let seed = 12345;
 const rnd = (k) => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % k; };
 
-test("default and presets", () => {
+test("default mix", () => {
   const d = Mix.defaultMix();
   assert.deepEqual(d.values, [40, 20, 20, 20]);
   assert.deepEqual(d.on, [true, true, true, true]);
   valid(d, "default");
-  const p = Object.fromEntries(Mix.PRESETS.map((x) => [x.id, Mix.fromPreset(x)]));
-  assert.deepEqual(p.balanced, { values: [25, 25, 25, 25], on: [true, true, true, true] });
-  assert.deepEqual(p["damage-focus"], { values: [70, 30, 0, 0], on: [true, true, false, false] });
-  assert.deepEqual(p.exploration, { values: [0, 20, 0, 80], on: [false, true, false, true] });
-  Object.values(p).forEach((m) => valid(m, "preset"));
-  assert.ok(Mix.PRESETS.length >= 10, "more presets");
-  assert.equal(new Set(Mix.PRESETS.map((x) => x.id)).size, Mix.PRESETS.length, "unique ids");
-  for (const x of Mix.PRESETS) {
-    const vals = Object.values(x.mix);
-    assert.equal(vals.reduce((a, b) => a + b, 0), 100, x.id);
-    assert.ok(vals.length >= 1 && vals.every(Number.isInteger), x.id);
-  }
 });
 
 test("distribute is exact, proportional and never rounds a share to zero", () => {
@@ -173,15 +161,15 @@ test("no row with a share is rounded to zero by a redistribution", () => {
 
 test("query, damage and dominant helpers", () => {
   assert.equal(Mix.toQuery(Mix.defaultMix()), "damage:40,survivability:20,support:20,exploration:20");
-  const explo = Mix.PRESETS.find((x) => x.id === "exploration");
-  assert.equal(Mix.toQuery(Mix.fromPreset(explo)), "survivability:20,exploration:80");
+  const explo = { values: [0, 20, 0, 80], on: [false, true, false, true] };
+  assert.equal(Mix.toQuery(explo), "survivability:20,exploration:80");
   const zeroed = { values: [0, 100, 0, 0], on: [true, true, false, false] };
   assert.equal(Mix.toQuery(zeroed), "survivability:100");
   assert.equal(Mix.damageActive(zeroed), false, "on but at 0");
   assert.equal(Mix.damageActive(Mix.defaultMix()), true);
   assert.equal(Mix.damageActive(Mix.toggle(Mix.defaultMix(), 0)), false);
   assert.equal(Mix.dominant(Mix.defaultMix()), "damage");
-  assert.equal(Mix.dominant(Mix.fromPreset(explo)), "exploration");
+  assert.equal(Mix.dominant(explo), "exploration");
   assert.equal(Mix.dominant({ values: [25, 25, 25, 25], on: [true, true, true, true] }), "damage");
   assert.equal(Mix.total(Mix.defaultMix()), 100);
 });

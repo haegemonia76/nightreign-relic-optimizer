@@ -43,7 +43,7 @@ With the mod connected:
 
 ## Tuning the weights
 
-The app returns the top 5 builds for a **build mix**: gauges for Damage, Survivability, Support and Exploration that always add up to 100 (move one and the others follow; switch an objective off to leave it out, at least one stays on; presets: Balanced, Damage focus, Exploration). A build is scored as the blend of the objectives' weights by their shares, and each build shows its score under every active objective. The Target (Nightlord) applies to the Damage share only. API: `GET /api/builds?...&mix=damage:40,survivability:20,support:20,exploration:20&count=5` (see ADR 0017).
+The app returns the top 5 builds for a **build mix**: gauges for Damage, Survivability, Support and Exploration that always add up to 100 (move one and the others follow; switch an objective off to leave it out, at least one stays on). A build is scored as the blend of the objectives' weights by their shares, and each build shows its score under every active objective. The Target (Nightlord) applies to the Damage share only. API: `GET /api/builds?...&mix=damage:40,survivability:20,support:20,exploration:20&count=5` (see ADR 0017).
 
 Builds are ranked by weights: a number per effect (or per category of effects), per hero and objective. The shipped base values are a first guess. Change them in the app (the "Tune weights" panel under the builds, which edits the file below) or by hand.
 
