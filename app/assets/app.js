@@ -584,7 +584,8 @@ function gameApplyState(hero) {
   const m = modState();
   const dry = dryRun();
   if (!m || m.status === "unavailable") return { block: "The mod link is not running." };
-  if (!m.connected) return { block: "The mod is not connected: start the game through me3 with the mod." };
+  // The header pill already says the mod is not connected; only the tooltip repeats it.
+  if (!m.connected) return { block: "The mod is not connected: start the game through me3 with the mod.", quiet: true };
   if (m.eac.status === "running") return { block: "Easy Anti-Cheat detected: Apply in game is disabled." };
   if (m.eac.status === "unknown" && !dry) return { block: "Could not check for Easy Anti-Cheat." };
   if (m.character_loaded === null || m.character_loaded === undefined) {
@@ -668,10 +669,10 @@ function updateGameButtons() {
     why.textContent = "";
     return;
   }
-  const { block, warn } = gameApplyState(S.current.hero);
+  const { block, warn, quiet } = gameApplyState(S.current.hero);
   btn.disabled = !!block;
   btn.title = block || warn || "Apply this build through the in-game mod";
-  why.textContent = block || warn || "";
+  why.textContent = quiet ? "" : block || warn || "";
 }
 
 // Shows an apply plan: hero, vessel and the old -> new relic per slot.
