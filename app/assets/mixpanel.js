@@ -1,6 +1,6 @@
 "use strict";
 
-// "Build mix" panel: one gauge, one percentage and one switch per objective.
+// "Build mix" panel: one gauge, one percentage, one lock and one switch per objective.
 // Loaded after app.js and targets.js; the rules live in mix.js (pure). Builds
 // are recomputed MIX_DEBOUNCE_MS after the last change. Text is inserted with
 // textContent only.
@@ -12,6 +12,28 @@ function mixTitle(i) {
   return Mix.lockReason(S.mix, i) || `${Mix.LABELS[Mix.OBJECTIVES[i]]} on or off`;
 }
 
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+// Padlock drawn with currentColor: shackle closed when locked, open otherwise.
+function lockIcon(locked) {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("width", "16");
+  svg.setAttribute("height", "16");
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.6");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  const body = document.createElementNS(SVG_NS, "rect");
+  for (const [k, v] of Object.entries({ x: "3", y: "7", width: "10", height: "7", rx: "1.5" })) body.setAttribute(k, v);
+  const shackle = document.createElementNS(SVG_NS, "path");
+  shackle.setAttribute("d", locked ? "M5 7V5a3 3 0 0 1 6 0v2" : "M5 7V5a3 3 0 0 1 5.6-1.5");
+  svg.append(body, shackle);
+  return svg;
+}
+
 // Brings every control in line with S.mix.
 function renderMix() {
   M.rows.forEach((r, i) => {
@@ -20,10 +42,22 @@ function renderMix() {
     r.row.classList.toggle("off", !on);
     r.gauge.value = String(v);
     r.gauge.style.setProperty("--pct", `${v}%`);
-    r.gauge.disabled = !on;
+    const locked = Boolean(S.mix.locked[i]);
+    const movable = Mix.canMove(S.mix, i);
+    const reason = Mix.moveReason(S.mix, i);
+    r.row.classList.toggle("locked", locked);
+    r.gauge.disabled = !movable;
+    r.gauge.title = reason;
     r.gauge.setAttribute("aria-valuetext", on ? `${v}%` : "off");
     if (document.activeElement !== r.num) r.num.value = String(v);
-    r.num.disabled = !on;
+    r.num.disabled = !on || (!locked && !movable);
+    r.num.readOnly = locked;
+    r.num.title = reason;
+    r.lock.disabled = !locked && !Mix.canLock(S.mix, i);
+    r.lock.setAttribute("aria-pressed", String(locked));
+    r.lock.setAttribute("aria-label", `${locked ? "Unlock" : "Lock"} ${Mix.LABELS[Mix.OBJECTIVES[i]]} percentage`);
+    r.lock.title = Mix.lockTitle(S.mix, i);
+    r.lock.replaceChildren(lockIcon(locked));
     r.sw.checked = on;
     r.sw.disabled = !Mix.canSwitchOff(S.mix, i);
     r.swLabel.title = mixTitle(i);
@@ -58,6 +92,8 @@ function buildMixRow(i) {
     type: "number", min: "0", max: "100", step: "1", inputmode: "numeric", class: "mix-num", "aria-label": `${name} percentage`,
   });
   const sw = el("input", { type: "checkbox", role: "switch", class: "mix-switch-input", "aria-label": `${name} on or off` });
+  const lock = el("button", { type: "button", class: "mix-lock", "aria-pressed": "false" });
+  lock.addEventListener("click", () => mixChanged(Mix.toggleLock(S.mix, i)));
   const swLabel = el("label", { class: "mix-switch" }, [sw, el("span", { class: "mix-track", "aria-hidden": "true" })]);
   // Proportions are taken from the mix at the start of a drag, so that
   // dragging down and up again restores the other gauges.
@@ -76,9 +112,10 @@ function buildMixRow(i) {
     el("span", { class: "mix-name", text: name }),
     gauge,
     el("span", { class: "mix-pct" }, [num, el("span", { class: "mix-unit", text: "%" })]),
+    lock,
     swLabel,
   ]);
-  M.rows[i] = { row, gauge, num, sw, swLabel };
+  M.rows[i] = { row, gauge, num, lock, sw, swLabel };
   return row;
 }
 
