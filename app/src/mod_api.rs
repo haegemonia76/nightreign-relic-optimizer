@@ -9,8 +9,9 @@
 //! the mod and waits for its answer; `POST /api/mod/undo` restores the last
 //! in-game apply. A request is a **dry run unless it says `dry_run: false`**
 //! (ADR 0008: no screen detection; the hero comes from the app's picker; the
-//! player applies from the Hold with the Relic Rites screen closed; the mod
-//! writes only with its opt-in file, see `docs/mod-apply.md`). The save file
+//! player applies from the Hold with the Relic Rites screen closed; the app
+//! forwards a real apply only after the user acknowledged once that the mod
+//! may edit the running game, see [`crate::ack`] and ADR 0014). The save file
 //! is never touched on this path.
 //!
 //! The hero the mod reports (`ModLink::state`) is information only
@@ -25,6 +26,7 @@ use nr_core::weights::Hero;
 use nr_proto::{ApplyPlan, RelicsSnapshot};
 use serde_json::{Value, json};
 
+use crate::ack;
 use crate::api::{
     ApiError, AppState, find_profile, hero_field, hero_key, not_loaded, relics_field, uint_field,
     vessel_states,
@@ -49,6 +51,10 @@ pub struct ModIntegration {
     pub eac: Box<dyn Fn() -> EacState + Send>,
     /// How long an apply waits for the mod.
     pub apply_timeout: Duration,
+    /// Where the one-time acknowledgement lives (`mod-ack.toml` in the config
+    /// directory); `None` when there is no config directory, which means it
+    /// can never be given.
+    pub ack_path: Option<PathBuf>,
 }
 
 impl Default for ModIntegration {
@@ -59,6 +65,7 @@ impl Default for ModIntegration {
             error: None,
             eac: Box::new(eac_running),
             apply_timeout: DEFAULT_APPLY_TIMEOUT,
+            ack_path: None,
         }
     }
 }
@@ -136,8 +143,94 @@ impl AppState {
             "hero": hero_json(state.hero_type),
             "character_loaded": state.probe.as_ref().and_then(|p| p.character_loaded),
             "undo_available": state.undo_available,
+            "apply_confirmed": self.apply_confirmed(),
             "eac": eac_json(&eac),
         })
+    }
+
+    /// Whether the user acknowledged that the mod may edit the running game.
+    /// Read from the file at every call; unreadable means not acknowledged.
+    pub fn apply_confirmed(&self) -> bool {
+        self.modlink
+            .ack_path
+            .as_deref()
+            .is_some_and(|p| matches!(ack::read(p), Ok(Some(_))))
+    }
+
+    /// The refusal of a real write that was not acknowledged. Raised before
+    /// anything is sent to the mod.
+    fn require_confirmation(&self) -> Result<(), ApiError> {
+        if self.apply_confirmed() {
+            Ok(())
+        } else {
+            Err(ApiError::new(
+                409,
+                "confirmation_required",
+                "Confirm once in the app that the mod may edit the running game before applying.",
+            ))
+        }
+    }
+
+    fn ack_path(&self) -> Result<&std::path::Path, ApiError> {
+        self.modlink.ack_path.as_deref().ok_or_else(|| {
+            ApiError::new(
+                409,
+                "no_config_dir",
+                "there is no config directory to keep the confirmation in",
+            )
+        })
+    }
+
+    /// `GET /api/mod/ack`: `{acknowledged, since, error}`.
+    pub fn mod_ack(&self) -> Result<Value, ApiError> {
+        let read = match self.modlink.ack_path.as_deref() {
+            Some(p) => ack::read(p),
+            None => Ok(None),
+        };
+        let (ack, error) = match read {
+            Ok(a) => (a, None),
+            Err(e) => (None, Some(e)),
+        };
+        Ok(json!({
+            "acknowledged": ack.is_some(),
+            "since": ack.and_then(|a| a.since),
+            "error": error,
+        }))
+    }
+
+    /// `POST /api/mod/ack` with `{accept: true|false}`: writes or removes
+    /// `mod-ack.toml`. Answers like [`AppState::mod_ack`].
+    pub fn mod_ack_set(&self, body: &Value) -> Result<Value, ApiError> {
+        let accept = body
+            .get("accept")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| ApiError::bad("`accept` must be true or false"))?;
+        if accept {
+            ack::accept(
+                self.ack_path()?,
+                std::time::SystemTime::now(),
+                env!("CARGO_PKG_VERSION"),
+            )
+            .map(drop)
+        } else {
+            self.mod_ack_revoke_file()
+        }
+        .map_err(|e| ApiError::new(500, "ack_failed", e))?;
+        self.mod_ack()
+    }
+
+    /// `DELETE /api/mod/ack`: revokes the acknowledgement.
+    pub fn mod_ack_delete(&self) -> Result<Value, ApiError> {
+        self.mod_ack_revoke_file()
+            .map_err(|e| ApiError::new(500, "ack_failed", e))?;
+        self.mod_ack()
+    }
+
+    fn mod_ack_revoke_file(&self) -> Result<(), String> {
+        match self.modlink.ack_path.as_deref() {
+            Some(p) => ack::revoke(p),
+            None => Ok(()),
+        }
     }
 
     /// The connected link, or the matching refusal.
@@ -262,10 +355,12 @@ impl AppState {
     ///
     /// Body: `{profile, hero, vessel_id, relics: [6 save handles, 0 = empty],
     /// dry_run?, replace?}`. **`dry_run` defaults to true**; only an explicit
-    /// `false` asks the mod to write (it still needs its opt-in file). The
-    /// build is validated against the loaded profile first (hero and vessel in
-    /// the profile's loadout, vessel not known to be unowned, every relic
-    /// present, no relic twice); then the mod must be connected, a character
+    /// `false` asks the mod to write, and only once the user acknowledged
+    /// (`POST /api/mod/ack`): otherwise `409 confirmation_required` without
+    /// contacting the mod. A real apply reaches the mod with `confirmed =
+    /// true`. The build is validated against the loaded profile first (hero
+    /// and vessel in the profile's loadout, vessel not known to be unowned,
+    /// every relic present, no relic twice); then the mod must be connected, a character
     /// must be loaded in the game, Easy Anti-Cheat must not be detected (an
     /// unreadable process list also refuses a real apply) and every relic must
     /// map to exactly one relic in the game's inventory by content
@@ -286,6 +381,9 @@ impl AppState {
         };
         let dry_run = flag("dry_run", true)?;
         let replace = flag("replace", false)?;
+        if !dry_run {
+            self.require_confirmation()?;
+        }
 
         let loaded = self.loaded.as_ref().ok_or_else(not_loaded)?;
         let profile = &find_profile(loaded, profile_index)?.profile;
@@ -395,7 +493,14 @@ impl AppState {
         }
 
         let request_id = link
-            .send_apply(hero.hero_type(), vessel_id, game, dry_run, replace)
+            .send_apply(
+                hero.hero_type(),
+                vessel_id,
+                game,
+                dry_run,
+                replace,
+                !dry_run,
+            )
             .map_err(|e| ApiError::new(409, "mod_not_connected", e.to_string()))?;
         let outcome = self.wait_outcome(link, request_id)?;
         let mut v = self.outcome_json(&outcome, request_id);
@@ -408,14 +513,16 @@ impl AppState {
     }
 
     /// `POST /api/mod/undo`: asks the mod to restore what its last real apply
-    /// changed. Needs the same gates as a real apply (connected, no Easy
-    /// Anti-Cheat; the mod needs its opt-in file).
+    /// changed. Undo writes game memory too, so it needs the same
+    /// acknowledgement as a real apply (`409 confirmation_required`
+    /// otherwise, mod not contacted), a connected mod and no Easy Anti-Cheat.
     pub fn mod_undo(&self) -> Result<Value, ApiError> {
+        self.require_confirmation()?;
         let link = self.connected_link()?;
         let mut warnings = Vec::new();
         self.check_eac(true, &mut warnings)?;
         let request_id = link
-            .send_undo()
+            .send_undo(true)
             .map_err(|e| ApiError::new(409, "mod_not_connected", e.to_string()))?;
         let outcome = self.wait_outcome(link, request_id)?;
         Ok(self.outcome_json(&outcome, request_id))
@@ -518,6 +625,7 @@ mod tests {
         st.modlink.attach(link, path);
         st.modlink.eac = Box::new(move || eac.clone());
         st.modlink.apply_timeout = timeout;
+        st.modlink.ack_path = Some(dir.path().join(ack::FILE_NAME));
         (st, dir)
     }
 
@@ -616,7 +724,7 @@ mod tests {
                                     undo_available: pending,
                                 });
                             }
-                            (AppMessage::Undo { request_id }, _) => {
+                            (AppMessage::Undo { request_id, .. }, _) => {
                                 let ok = std::mem::take(&mut pending);
                                 l.lock().unwrap().send(ModMessage::UndoResult {
                                     request_id: *request_id,
@@ -694,6 +802,12 @@ mod tests {
                 let _ = t.join();
             }
         }
+    }
+
+    /// The user's one-time acknowledgement, given through the API.
+    fn confirm(st: &AppState) {
+        let r = st.mod_ack_set(&json!({"accept": true})).unwrap();
+        assert_eq!(r["acknowledged"], true);
     }
 
     fn body(hero: u64, vessel: u64, relics: [u32; 6], dry: bool) -> Value {
@@ -808,6 +922,7 @@ mod tests {
             game_running: true,
         };
         let (st, _d) = app(running, Duration::from_millis(300));
+        confirm(&st);
         let fake = FakeMod::start(&st, Reply::Ok);
         fake.report(&st, Some(3), true);
         for dry in [true, false] {
@@ -821,6 +936,7 @@ mod tests {
         drop(fake);
 
         let (st, _d) = app(EacState::Unknown("no /proc".into()), Duration::from_secs(2));
+        confirm(&st);
         let fake = FakeMod::start(&st, Reply::Ok);
         fake.report(&st, Some(3), true);
         let e = st
@@ -894,7 +1010,8 @@ mod tests {
                 "current vessel set to 1000"
             ])
         );
-        // A real apply, with replace.
+        // A real apply, with replace (after the acknowledgement).
+        confirm(&st);
         let mut real = body(3, 1000, [R1, 0, 0, R2, 0, 0], false);
         real["replace"] = json!(true);
         let r = st.mod_apply(&real).unwrap();
@@ -915,16 +1032,19 @@ mod tests {
                     relics,
                     dry_run,
                     replace,
+                    confirmed,
                     ..
-                } => Some((*hero_type, *vessel_id, *relics, *dry_run, *replace)),
+                } => Some((
+                    *hero_type, *vessel_id, *relics, *dry_run, *replace, *confirmed,
+                )),
                 _ => None,
             })
             .collect();
         assert_eq!(
             applies,
             vec![
-                (3, 1000, [G1, 0, 0, G2, 0, 0], true, false),
-                (3, 1000, [G1, 0, 0, G2, 0, 0], false, true)
+                (3, 1000, [G1, 0, 0, G2, 0, 0], true, false, false),
+                (3, 1000, [G1, 0, 0, G2, 0, 0], false, true, true)
             ]
         );
         // Undo.
@@ -1030,16 +1150,14 @@ mod tests {
     #[test]
     fn a_failure_reported_by_the_mod_is_not_shown_as_success() {
         let (st, _d) = app(EacState::NotRunning, Duration::from_secs(2));
-        let fake = FakeMod::start(
-            &st,
-            Reply::Fail("real apply is disabled: create nr-mod.toml"),
-        );
+        let fake = FakeMod::start(&st, Reply::Fail("the mod refused for a reason of its own"));
         fake.report(&st, Some(3), true);
+        confirm(&st);
         let r = st
             .mod_apply(&body(3, 1000, [R1, 0, 0, R2, 0, 0], false))
             .unwrap();
         assert_eq!(r["ok"], false);
-        assert!(r["error"].as_str().unwrap().contains("nr-mod.toml"));
+        assert!(r["error"].as_str().unwrap().contains("reason of its own"));
         assert!(r["plan"].is_null() && r["slots"].is_null());
     }
 
@@ -1048,9 +1166,114 @@ mod tests {
         let (st, _d) = app(EacState::NotRunning, Duration::from_millis(150));
         let fake = FakeMod::start(&st, Reply::Silent);
         fake.report(&st, Some(3), true);
+        confirm(&st);
         let e = st.mod_apply(&good()).unwrap_err();
         assert_eq!((e.status, e.code), (504, "mod_timeout"));
         assert!(e.message.contains("did not answer"));
         assert_eq!(st.mod_undo().unwrap_err().code, "mod_timeout");
+    }
+
+    #[test]
+    fn real_apply_and_undo_need_the_acknowledgement_and_do_not_reach_the_mod_without_it() {
+        let (st, _d) = app(EacState::NotRunning, Duration::from_secs(2));
+        let fake = FakeMod::start(&st, Reply::Ok);
+        fake.report(&st, Some(3), true);
+        assert_eq!(st.mod_json()["apply_confirmed"], false);
+        let ack = st.mod_ack().unwrap();
+        assert_eq!(
+            (ack["acknowledged"].clone(), ack["since"].clone()),
+            (json!(false), Value::Null)
+        );
+        let real = body(3, 1000, [R1, 0, 0, R2, 0, 0], false);
+        let refused = |st: &AppState| {
+            for e in [st.mod_apply(&real).unwrap_err(), st.mod_undo().unwrap_err()] {
+                assert_eq!((e.status, e.code), (409, "confirmation_required"));
+                assert_eq!(
+                    e.message,
+                    "Confirm once in the app that the mod may edit the running game before applying."
+                );
+            }
+        };
+        refused(&st);
+        // A dry run never needs it, and is sent unconfirmed. Its answer also
+        // proves that nothing else reached the mod before it.
+        let dry = st.mod_apply(&good()).unwrap();
+        assert_eq!(
+            (dry["ok"].clone(), dry["dry_run"].clone()),
+            (json!(true), json!(true))
+        );
+        {
+            let seen = fake.seen.lock().unwrap();
+            assert_eq!(seen.len(), 1, "{seen:?}");
+            assert!(matches!(
+                seen[0],
+                AppMessage::Apply {
+                    dry_run: true,
+                    confirmed: false,
+                    ..
+                }
+            ));
+        }
+        // Acknowledged: the real apply and the undo are forwarded confirmed.
+        let ack = st.mod_ack_set(&json!({"accept": true})).unwrap();
+        assert_eq!(ack["acknowledged"], true);
+        assert!(ack["since"].as_str().is_some_and(|s| s.ends_with('Z')));
+        assert_eq!(st.mod_json()["apply_confirmed"], true);
+        assert_eq!(st.mod_apply(&real).unwrap()["ok"], true);
+        assert_eq!(st.mod_undo().unwrap()["ok"], true);
+        {
+            let seen = fake.seen.lock().unwrap();
+            assert!(matches!(
+                seen[1],
+                AppMessage::Apply {
+                    dry_run: false,
+                    confirmed: true,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                seen[2],
+                AppMessage::Undo {
+                    confirmed: true,
+                    ..
+                }
+            ));
+        }
+        // Revoked (both ways): refused again, mod not contacted.
+        assert_eq!(st.mod_ack_delete().unwrap()["acknowledged"], false);
+        refused(&st);
+        confirm(&st);
+        let off = st.mod_ack_set(&json!({"accept": false})).unwrap();
+        assert_eq!(off["acknowledged"], false);
+        refused(&st);
+        assert_eq!(fake.seen.lock().unwrap().len(), 3);
+        let bad = st.mod_ack_set(&json!({"accept": "yes"})).unwrap_err();
+        assert_eq!(bad.code, "bad_request");
+    }
+
+    #[test]
+    fn without_a_config_directory_the_acknowledgement_cannot_be_given() {
+        let (mut st, _d) = app(EacState::NotRunning, Duration::from_secs(2));
+        st.modlink.ack_path = None;
+        let e = st.mod_ack_set(&json!({"accept": true})).unwrap_err();
+        assert_eq!((e.status, e.code), (409, "no_config_dir"));
+        assert_eq!(st.mod_ack().unwrap()["acknowledged"], false);
+        let real = body(3, 1000, [R1, 0, 0, 0, 0, 0], false);
+        assert_eq!(
+            st.mod_apply(&real).unwrap_err().code,
+            "confirmation_required"
+        );
+    }
+
+    #[test]
+    fn a_damaged_acknowledgement_file_means_not_acknowledged() {
+        let (st, _d) = app(EacState::NotRunning, Duration::from_secs(2));
+        let path = st.modlink.ack_path.clone().unwrap();
+        std::fs::write(&path, "acknowledged = maybe\n").unwrap();
+        assert!(!st.apply_confirmed());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(!st.apply_confirmed());
+        assert!(st.mod_ack().unwrap()["error"].is_string());
     }
 }

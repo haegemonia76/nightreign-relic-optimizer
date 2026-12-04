@@ -215,7 +215,7 @@ impl AppState {
         let data = self.data.as_ref().expect("builds() succeeded");
         let name = |id: u32| effect_label(data, id);
         let builds = &self.loaded.as_ref().expect("builds() succeeded").cache
-            [&(profile, hero, objective, None)];
+            [&(profile, hero, objective, None, None)];
         let rows = contribution_rows(
             builds,
             &self.weights,
@@ -256,7 +256,9 @@ impl AppState {
             .get("objective")
             .and_then(Value::as_str)
             .and_then(parse_objective)
-            .ok_or_else(|| bad("`objective` must be damage, survivability or support"))?;
+            .ok_or_else(|| {
+                bad("`objective` must be damage, survivability, support or exploration")
+            })?;
         let kind = match body.get("kind").and_then(Value::as_str) {
             Some("category") => WeightKind::Category,
             Some("effect") => WeightKind::Effect,
@@ -412,7 +414,7 @@ mod tests {
             LoadedSave::new(PathBuf::from("x.co2"), SaveKind::Co2, None, vec![], vec![]);
         loaded
             .cache
-            .insert((0, Hero::Wylder, Objective::Damage, None), vec![]);
+            .insert((0, Hero::Wylder, Objective::Damage, None, None), vec![]);
         st.loaded = Some(loaded);
 
         let out = st

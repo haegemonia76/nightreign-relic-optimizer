@@ -18,6 +18,7 @@ use nr_core::save::apply::{ApplyError, BuildRequest, GameProbe, apply_to_file};
 use nr_core::save::container::Container;
 use nr_core::save::profile::{Ownership, Profile, ProfileError, RELIC_SLOTS, VesselUnlock};
 use nr_core::stacking::{StackMode, StackTable};
+use nr_core::target::TargetSet;
 use nr_core::weights::{Hero, Objective, WeightProfile};
 use serde_json::{Value, json};
 
@@ -109,9 +110,10 @@ pub struct LoadedProfile {
     pub profile: Profile,
 }
 
-/// (profile, hero, objective, vessel); a `None` vessel is the best of all
-/// usable vessels.
-type CacheKey = (usize, Hero, Objective, Option<u32>);
+/// (profile, hero, objective, vessel, target); a `None` vessel is the best of
+/// all usable vessels, a `None` target the general-purpose weights. Only
+/// Damage builds carry a target.
+type CacheKey = (usize, Hero, Objective, Option<u32>, Option<String>);
 
 /// A save parsed from disk. Replaced wholesale on every `/api/load`, which
 /// invalidates the optimiser cache.
@@ -582,7 +584,7 @@ impl AppState {
     }
 
     /// `GET /api/builds`: top builds of `hero` in `profile` for one objective
-    /// or, when `objective` is `None`, for all three, over all usable vessels.
+    /// or, when `objective` is `None`, for all four, over all usable vessels.
     /// Results are cached until the next `/api/load`.
     pub fn builds(
         &mut self,
@@ -590,20 +592,33 @@ impl AppState {
         hero: Hero,
         objective: Option<Objective>,
     ) -> Result<Value, ApiError> {
-        self.builds_for(profile, hero, objective, None)
+        self.builds_for(profile, hero, objective, None, None)
     }
 
     /// [`AppState::builds`] restricted to one vessel (`vessel`, an owned
     /// vessel of the hero as listed in the response's `vessels`), or over all
-    /// usable vessels when `None`. Cached per (profile, hero, objective,
-    /// vessel).
+    /// usable vessels when `None`, and re-scored against a Nightlord `target`
+    /// (an id of [`TargetSet`]) for the Damage objective; the other objectives
+    /// ignore it. Cached per (profile, hero, objective, vessel, target).
     pub fn builds_for(
         &mut self,
         profile: usize,
         hero: Hero,
         objective: Option<Objective>,
         vessel: Option<u32>,
+        target: Option<&str>,
     ) -> Result<Value, ApiError> {
+        let targets = TargetSet::builtin();
+        let target = target
+            .map(|id| {
+                targets.get(id).ok_or_else(|| {
+                    ApiError::bad(format!(
+                        "`target` {id} is not a known target; see /api/targets"
+                    ))
+                })
+            })
+            .transpose()?;
+        let scaled = target.map(|t| targets.scale(&self.weights, t));
         let data = self.data.as_ref().map_err(|why| {
             ApiError::new(
                 409,
@@ -645,25 +660,35 @@ impl AppState {
         let elsewhere = equipped_elsewhere(&lp.profile, hero);
         let mut results = Vec::new();
         for o in objectives {
-            let key = (profile, hero, o, vessel);
+            let target = target.filter(|_| o == Objective::Damage);
+            let key = (profile, hero, o, vessel, target.map(|t| t.id.clone()));
             let cached = cache.contains_key(&key);
             let started = Instant::now();
             if !cached {
-                let optimiser = make_optimiser(&lp.profile, data, &self.weights, &self.stacking);
+                let weights = match (&scaled, target) {
+                    (Some(scaled), Some(_)) => scaled,
+                    _ => &self.weights,
+                };
+                let optimiser = make_optimiser(&lp.profile, data, weights, &self.stacking);
                 let builds = match vessel {
                     None => optimiser.optimise(hero, o),
                     Some(id) => optimiser.optimise_vessel(hero, o, id),
                 };
-                cache.insert(key, builds);
+                cache.insert(key.clone(), builds);
             }
             let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
             let builds: Vec<Value> = cache[&key]
                 .iter()
                 .enumerate()
-                .map(|(i, b)| build_json(i + 1, b, data, &lp.profile, &states, &elsewhere))
+                .map(|(i, b)| {
+                    let mut json = build_json(i + 1, b, data, &lp.profile, &states, &elsewhere);
+                    json["target"] = json!(target.map(|t| t.id.as_str()));
+                    json
+                })
                 .collect();
             results.push(json!({
                 "objective": objective_key(o),
+                "target": target.map(|t| t.id.as_str()),
                 "cached": cached,
                 "elapsed_ms": elapsed_ms,
                 "builds": builds,
@@ -1072,13 +1097,14 @@ mod tests {
             [
                 ("damage".into(), true),
                 ("survivability".into(), false),
-                ("support".into(), false)
+                ("support".into(), false),
+                ("exploration".into(), false)
             ]
         );
-        assert_eq!(st.loaded.as_ref().unwrap().cache.len(), 3);
+        assert_eq!(st.loaded.as_ref().unwrap().cache.len(), 4);
         // A different hero is a different key.
         st.builds(2, Hero::Wylder, Some(Objective::Damage)).unwrap();
-        assert_eq!(st.loaded.as_ref().unwrap().cache.len(), 4);
+        assert_eq!(st.loaded.as_ref().unwrap().cache.len(), 5);
         // Reloading replaces the whole loaded save, cache included.
         let _ = st.load("/missing/NR0000.co2");
         st.loaded = Some(loaded(SaveKind::Co2));
@@ -1203,7 +1229,7 @@ mod tests {
     fn vessel_picker_lists_vessels_and_builds_for_a_universal_one() {
         let mut st = picker_state();
         let v = st
-            .builds_for(2, Hero::Ironeye, Some(Objective::Damage), Some(19000))
+            .builds_for(2, Hero::Ironeye, Some(Objective::Damage), Some(19000), None)
             .unwrap();
         let listed: Vec<_> = v["vessels"]
             .as_array()
@@ -1244,13 +1270,13 @@ mod tests {
         let mut st = picker_state();
         for id in [7, 3001] {
             let e = st
-                .builds_for(2, Hero::Ironeye, Some(Objective::Damage), Some(id))
+                .builds_for(2, Hero::Ironeye, Some(Objective::Damage), Some(id), None)
                 .unwrap_err();
             assert_eq!((e.status, e.code), (400, "bad_request"), "vessel {id}");
         }
         // 3000 belongs to Ironeye only.
         let e = st
-            .builds_for(2, Hero::Wylder, Some(Objective::Damage), Some(3000))
+            .builds_for(2, Hero::Wylder, Some(Objective::Damage), Some(3000), None)
             .unwrap_err();
         assert_eq!(e.status, 400);
         assert!(st.loaded.as_ref().unwrap().cache.is_empty());
@@ -1261,18 +1287,107 @@ mod tests {
         let mut st = picker_state();
         let d = Some(Objective::Damage);
         let cached = |v: &Value| v["results"][0]["cached"].as_bool().unwrap();
-        assert!(!cached(&st.builds_for(2, Hero::Ironeye, d, None).unwrap()));
         assert!(!cached(
-            &st.builds_for(2, Hero::Ironeye, d, Some(19000)).unwrap()
+            &st.builds_for(2, Hero::Ironeye, d, None, None).unwrap()
         ));
         assert!(!cached(
-            &st.builds_for(2, Hero::Ironeye, d, Some(3000)).unwrap()
+            &st.builds_for(2, Hero::Ironeye, d, Some(19000), None)
+                .unwrap()
+        ));
+        assert!(!cached(
+            &st.builds_for(2, Hero::Ironeye, d, Some(3000), None)
+                .unwrap()
         ));
         assert_eq!(st.loaded.as_ref().unwrap().cache.len(), 3);
         assert!(cached(
-            &st.builds_for(2, Hero::Ironeye, d, Some(19000)).unwrap()
+            &st.builds_for(2, Hero::Ironeye, d, Some(19000), None)
+                .unwrap()
         ));
         assert_eq!(st.loaded.as_ref().unwrap().cache.len(), 3);
+    }
+
+    /// `picker_state` with effect 1 weighted as holy attack (5 per copy).
+    fn holy_state() -> AppState {
+        let mut st = picker_state();
+        st.weights = WeightProfile::load(
+            "version = 1\n[effects]\n1 = \"holy_attack\"\n[default.damage.categories]\nholy_attack = 5\n\
+             [default.survivability.categories]\nholy_attack = 5\n",
+            None,
+            None,
+        )
+        .unwrap()
+        .0;
+        st
+    }
+
+    fn top_score(v: &Value) -> f64 {
+        v["results"][0]["builds"][0]["score"].as_f64().unwrap()
+    }
+
+    #[test]
+    fn target_rescales_damage_builds_and_is_cached_apart() {
+        let mut st = holy_state();
+        let d = Some(Objective::Damage);
+        let none = st.builds_for(2, Hero::Ironeye, d, None, None).unwrap();
+        let tri = st
+            .builds_for(2, Hero::Ironeye, d, None, Some("tricephalos"))
+            .unwrap();
+        let jaw = st
+            .builds_for(2, Hero::Ironeye, d, None, Some("gaping-jaw"))
+            .unwrap();
+        // Holy +35 % against Tricephalos, neutral against Gaping Jaw.
+        assert!((top_score(&tri) / top_score(&none) - 1.35).abs() < 1e-9);
+        assert_eq!(top_score(&jaw).to_bits(), top_score(&none).to_bits());
+        assert_eq!(none["results"][0]["target"], Value::Null);
+        assert_eq!(tri["results"][0]["target"], "tricephalos");
+        assert_eq!(tri["results"][0]["builds"][0]["target"], "tricephalos");
+        assert_eq!(none["results"][0]["builds"][0]["target"], Value::Null);
+        assert_eq!(st.loaded.as_ref().unwrap().cache.len(), 3);
+        let again = st
+            .builds_for(2, Hero::Ironeye, d, None, Some("tricephalos"))
+            .unwrap();
+        assert_eq!(again["results"][0]["cached"], true);
+        assert_eq!(st.loaded.as_ref().unwrap().cache.len(), 3);
+    }
+
+    #[test]
+    fn target_only_affects_the_damage_objective() {
+        let mut st = holy_state();
+        let surv = Some(Objective::Survivability);
+        let plain = st.builds_for(2, Hero::Ironeye, surv, None, None).unwrap();
+        let with = st
+            .builds_for(2, Hero::Ironeye, surv, None, Some("tricephalos"))
+            .unwrap();
+        assert_eq!(top_score(&with).to_bits(), top_score(&plain).to_bits());
+        assert_eq!(with["results"][0]["target"], Value::Null);
+        assert_eq!(
+            with["results"][0]["cached"], true,
+            "shares the untargeted entry"
+        );
+        // All objectives: only Damage is tuned.
+        let all = st
+            .builds_for(2, Hero::Ironeye, None, None, Some("tricephalos"))
+            .unwrap();
+        let targets: Vec<_> = all["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["target"].clone())
+            .collect();
+        assert_eq!(
+            targets,
+            [json!("tricephalos"), Value::Null, Value::Null, Value::Null]
+        );
+    }
+
+    #[test]
+    fn unknown_target_is_a_bad_request() {
+        let mut st = holy_state();
+        let e = st
+            .builds_for(2, Hero::Ironeye, None, None, Some("nobody"))
+            .unwrap_err();
+        assert_eq!((e.status, e.code), (400, "bad_request"));
+        assert!(st.loaded.as_ref().unwrap().cache.is_empty());
     }
 
     fn placed(handle: u32) -> nr_core::optimise::PlacedRelic {
@@ -1403,6 +1518,7 @@ mod tests {
         assert_eq!(parse_hero("11"), None);
         assert_eq!(parse_hero("0"), None);
         assert_eq!(parse_objective("SUPPORT"), Some(Objective::Support));
+        assert_eq!(parse_objective("Exploration"), Some(Objective::Exploration));
         assert_eq!(parse_objective("tank"), None);
     }
 }

@@ -175,7 +175,7 @@ fn main() -> Result<(), String> {
                         undo_available: pending,
                     });
                 }
-            } else if let AppMessage::Undo { request_id } = message {
+            } else if let AppMessage::Undo { request_id, .. } = message {
                 let ok = std::mem::take(&mut pending);
                 link.send(ModMessage::UndoResult {
                     request_id,

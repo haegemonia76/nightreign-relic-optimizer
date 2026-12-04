@@ -186,6 +186,7 @@ mod entry {
                         relics,
                         dry_run,
                         replace,
+                        confirmed,
                     } => out.ops.push(crate::probe::ApplyOp::Apply(
                         request_id,
                         crate::apply::ApplyRequest {
@@ -193,12 +194,16 @@ mod entry {
                             vessel_id,
                             relics,
                             dry_run,
+                            confirmed,
                             replace,
                         },
                     )),
-                    crate::link::AppMessage::Undo { request_id } => {
-                        out.ops.push(crate::probe::ApplyOp::Undo(request_id))
-                    }
+                    crate::link::AppMessage::Undo {
+                        request_id,
+                        confirmed,
+                    } => out
+                        .ops
+                        .push(crate::probe::ApplyOp::Undo(request_id, confirmed)),
                     _ => {}
                 }
             }

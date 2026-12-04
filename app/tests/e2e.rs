@@ -173,7 +173,7 @@ fn state_load_builds_and_apply_on_a_temp_copy() {
             None,
         );
         assert_eq!(status, 200);
-        assert_eq!(all["results"].as_array().unwrap().len(), 3);
+        assert_eq!(all["results"].as_array().unwrap().len(), 4);
 
         // Apply on the .co2 copy.
         let top = &builds[0];

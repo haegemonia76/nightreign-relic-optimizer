@@ -25,6 +25,9 @@ pub enum Objective {
     Survivability,
     /// Maximise support value.
     Support,
+    /// Maximise exploration value: Evergaol and great-enemy rewards, runes and
+    /// loot, stamina and poise while exploring, starting items (ADR 0013).
+    Exploration,
 }
 
 /// A playable Nightfarer.
@@ -161,6 +164,10 @@ pub struct WeightProfile {
     scale: HashMap<u32, f64>,
     default: HashMap<Objective, Table>,
     heroes: HashMap<(Hero, Objective), Table>,
+    /// Per-objective multipliers of the final weight of an effect, see
+    /// [`WeightProfile::with_factors`]. Empty for every profile that was not
+    /// derived from a target.
+    factors: HashMap<Objective, HashMap<u32, f64>>,
 }
 
 fn parse(text: &str, source_name: &'static str) -> Result<RawFile, WeightsError> {
@@ -268,6 +275,14 @@ impl WeightProfile {
     /// category, then 0. A weight found through a category is multiplied by the
     /// effect's `[scale]` factor (1 when absent); a per-effect weight is not.
     pub fn weight(&self, hero: Hero, objective: Objective, effect_id: u32) -> f64 {
+        let weight = self.table_weight(hero, objective, effect_id);
+        match self.factors.get(&objective).and_then(|f| f.get(&effect_id)) {
+            Some(factor) => weight * factor,
+            None => weight,
+        }
+    }
+
+    fn table_weight(&self, hero: Hero, objective: Objective, effect_id: u32) -> f64 {
         let category = self.category_of.get(&effect_id);
         let tables = [
             self.heroes.get(&(hero, objective)),
@@ -282,6 +297,31 @@ impl WeightProfile {
             }
         }
         0.0
+    }
+}
+
+impl WeightProfile {
+    /// A copy whose [`weight`](Self::weight) for `objective` is multiplied by
+    /// `factors[effect id]` (an effect without an entry keeps its weight).
+    /// Factors given earlier for the same effect and objective are replaced.
+    /// [`origin`](Self::origin) and [`category_weight`](Self::category_weight)
+    /// still report the unscaled tables.
+    pub fn with_factors(&self, objective: Objective, factors: HashMap<u32, f64>) -> WeightProfile {
+        let mut copy = self.clone();
+        copy.factors.insert(objective, factors);
+        copy
+    }
+
+    /// Effect ids the profile assigns to `category`, ascending.
+    pub fn effects_of_category(&self, category: &str) -> Vec<u32> {
+        let mut ids: Vec<u32> = self
+            .category_of
+            .iter()
+            .filter(|(_, c)| c.as_str() == category)
+            .map(|(id, _)| *id)
+            .collect();
+        ids.sort_unstable();
+        ids
     }
 }
 
@@ -662,6 +702,7 @@ atk = 0.5
                 Objective::Damage,
                 Objective::Survivability,
                 Objective::Support,
+                Objective::Exploration,
             ] {
                 let positive = p
                     .category_of
@@ -676,6 +717,41 @@ atk = 0.5
         }
     }
 
+    /// Exploration is a profile of its own: Evergaol counters weigh most, and
+    /// the fighting objectives keep weighing them as before.
+    #[test]
+    fn builtin_exploration_profile() {
+        let (p, _) = WeightProfile::builtin(None).unwrap();
+        assert_eq!(p.category_of(7060000), Some("evergaol"));
+        for hero in Hero::ALL {
+            let evergaol = p.category_weight(hero, Objective::Exploration, "evergaol");
+            assert_eq!(evergaol, 1.0, "{hero:?}");
+            for cat in [
+                "economy",
+                "stamina_recovery",
+                "poise",
+                "start_item",
+                "max_hp",
+            ] {
+                let w = p.category_weight(hero, Objective::Exploration, cat);
+                assert!(w > 0.0 && w < evergaol, "{hero:?} {cat} = {w}");
+            }
+            // Pure fighting categories do not count while exploring.
+            assert_eq!(
+                p.category_weight(hero, Objective::Exploration, "attack_generic"),
+                0.0
+            );
+            // The counter keeps its fighting weight (it was `condition_attack`).
+            assert!(p.weight(hero, Objective::Damage, 7060000) > 0.3);
+            assert!(p.weight(hero, Objective::Exploration, 7060000) > 0.9);
+        }
+        assert_eq!(objective_key(Objective::Exploration), "exploration");
+        let parsed: Objective = toml::Value::String("exploration".into())
+            .try_into()
+            .unwrap();
+        assert_eq!(parsed, Objective::Exploration);
+    }
+
     /// Normal effects of the game data score >= 0 and curses (debuffs) < 0
     /// for every hero and objective, so no curse falls back to the default.
     #[test]
@@ -687,6 +763,7 @@ atk = 0.5
                     Objective::Damage,
                     Objective::Survivability,
                     Objective::Support,
+                    Objective::Exploration,
                 ] {
                     let w = p.weight(hero, objective, id);
                     if cat.starts_with("curse_") {
@@ -731,6 +808,7 @@ atk = 0.5
                     Objective::Damage,
                     Objective::Survivability,
                     Objective::Support,
+                    Objective::Exploration,
                 ]
                 .iter()
                 .any(|&o| weights.weight(h, o, id) != 0.0)

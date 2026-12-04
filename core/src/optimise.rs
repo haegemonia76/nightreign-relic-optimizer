@@ -241,11 +241,12 @@ pub const DEFAULT_CURSE_WEIGHT: f64 = -1.0;
 /// Slot colour that accepts a relic of any colour.
 pub const ANY_COLOUR: i8 = 4;
 
-/// The three objectives, in display order.
-pub const OBJECTIVES: [Objective; 3] = [
+/// The four objectives, in display order.
+pub const OBJECTIVES: [Objective; 4] = [
     Objective::Damage,
     Objective::Survivability,
     Objective::Support,
+    Objective::Exploration,
 ];
 
 const NONE: u32 = u32::MAX;
@@ -2451,7 +2452,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(results, 30);
+        assert_eq!(results, 40);
         let ids: HashSet<u32> = profile
             .relics
             .iter()
@@ -2579,6 +2580,68 @@ mod tests {
 
     /// Three diverse builds per objective for three heroes: relic type names,
     /// shared counts and timings.
+    /// Every effect id the profile weighs for Exploration exists in the
+    /// regulation, and the Exploration builds differ from the Damage builds
+    /// and contain Exploration-category effects. Prints ids, scores and
+    /// categories (`--nocapture`).
+    #[test]
+    fn real_data_exploration_objective() {
+        let Some((reg, profile, _)) = real_inputs() else {
+            eprintln!("NR_SAVE / NR_GAME_DIR not set, skipping");
+            return;
+        };
+        let known: std::collections::HashSet<u32> = reg
+            .effect_table_rows()
+            .filter_map(|r| u32::try_from(r.attach_effect_id).ok())
+            .collect();
+        let (weights, warnings) = WeightProfile::builtin(Some(&known)).unwrap();
+        assert!(
+            warnings.is_empty(),
+            "ids missing from the regulation: {warnings:?}"
+        );
+        for id in weights.effects_of_category("evergaol") {
+            assert!(
+                reg.effect(id as i32).is_some(),
+                "{id} not in the regulation"
+            );
+        }
+        let opt = Optimiser::new(&profile, &reg, &weights);
+        let mut differing = 0;
+        for hero in Hero::ALL {
+            let explore = opt.optimise(hero, Objective::Exploration);
+            let damage = opt.optimise(hero, Objective::Damage);
+            assert!(!explore.is_empty(), "{hero:?} no exploration build");
+            let best = &explore[0];
+            let weighted: Vec<(u32, &str, f64)> = best
+                .slots
+                .iter()
+                .flatten()
+                .flat_map(|r| &r.effects)
+                .filter(|e| e.counted > 0.0)
+                .map(|e| {
+                    (
+                        e.effect_id,
+                        weights.category_of(e.effect_id).unwrap_or("?"),
+                        e.counted,
+                    )
+                })
+                .collect();
+            eprintln!(
+                "{hero:?} exploration {:.2} vs damage {:.2}: {weighted:?}",
+                best.score, damage[0].score
+            );
+            assert!(best.score > 0.0, "{hero:?} scores nothing");
+            assert!(
+                !weighted.is_empty(),
+                "{hero:?}: no Exploration-weighted effect in the top build"
+            );
+            if best.handles() != damage[0].handles() {
+                differing += 1;
+            }
+        }
+        assert!(differing > 0, "Exploration never differs from Damage");
+    }
+
     #[test]
     fn real_data_diverse_builds_report() {
         let Some((reg, profile, _)) = real_inputs() else {
@@ -2647,7 +2710,7 @@ mod tests {
                 runs += 1;
             }
         }
-        assert_eq!(runs, 9);
+        assert_eq!(runs, 12);
         eprintln!("diverse report: {:?}", started.elapsed());
     }
 

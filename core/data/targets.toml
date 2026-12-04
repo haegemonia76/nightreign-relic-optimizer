@@ -1,0 +1,157 @@
+# Nightlord targets (format version 1, ADR 0012, issue #41).
+#
+# Numbers copied from a community chart; names are the UI strings of the
+# maintainer's design. No prose from the chart. Not calibrated: the scaling
+# below is a FIRST GUESS, like the base weights.
+#
+# damage.<type>    damage-taken modifier in percent, as the chart gives it:
+#                  positive = the boss takes more damage, negative = resists,
+#                  absent = neutral. Types: standard slash strike pierce magic
+#                  fire lightning holy.
+# status.<name>    status resistance as the chart gives it (154 low, 252 medium,
+#                  541 high); 0 = immune (the chart's "-").
+# weakness         chip text of the design (a UI label, not derived).
+# group, phase     entries sharing a `group` are phases of one boss card.
+#
+# How a target scales the Damage weight profile (`core/src/target.rs`):
+#   damage group factor  = 1 + mean(modifier of the group's types) / 100
+#   status factor        = [status_factors] by resistance level
+# A factor multiplies the final weight of the effect ids it names, only for the
+# Damage objective. Effects outside every group below keep their weight.
+
+version = 1
+source = "Nightreign expedition boss damage-negation and status-resistance chart (community Google Sheet 134JlFlHDE-dBV-le58d8Z-b-nbpx7Gem3qi_KdGfbgs, gid 799681995), read 2026-12-04"
+
+# Resistance level thresholds (chart numbers): >= high is high, >= medium is
+# medium, anything lower is low; 0 is immune.
+[status_levels]
+medium = 252
+high = 541
+
+# Multiplier of a status-buildup weight per resistance level. First guess.
+[status_factors]
+immune = 0.0
+high = 0.25
+medium = 0.6
+low = 1.0
+
+# Damage type groups. `types` are averaged because a weapon's physical damage
+# type is not known to the optimiser; `categories` are weight categories whose
+# effect ids (all of them, whatever the hero) raise the damage of that group
+# (SpEffect rate fields: physicsAttackRate, magicAttackRate, fireAttackRate,
+# thunderAttackRate, darkAttackRate = holy).
+[damage.physical]
+types = ["standard", "slash", "strike", "pierce"]
+categories = ["physical_attack"]
+
+[damage.magic]
+types = ["magic"]
+categories = ["magic_attack"]
+
+[damage.fire]
+types = ["fire"]
+categories = ["fire_attack"]
+
+[damage.lightning]
+types = ["lightning"]
+categories = ["lightning_attack"]
+
+[damage.holy]
+types = ["holy"]
+categories = ["holy_attack"]
+
+# Status buildup effects (attacks that inflict the status, and its
+# mist/burst procs), by AttachEffectParam id.
+[status.poison]
+effects = [8110000, 8110001, 8110002, 8110010, 8110011, 8110012, 8690000]
+
+[status.rot]
+effects = [8110400, 8110401, 8110402, 8110410, 8110411, 8110412, 8690200]
+
+[status.bleed]
+effects = [8110100, 8110101, 8110102, 8110110, 8110111, 8110112]
+
+[status.frostbite]
+effects = [8110500, 8110501, 8110502, 8110510, 8110511, 8110512, 8690300]
+
+[status.sleep]
+effects = [8110200, 8110201, 8110202, 8110210, 8110211, 8110212, 8690400]
+
+[status.madness]
+effects = [8690100]
+
+[[targets]]
+id = "tricephalos"
+name = "Tricephalos"
+subtitle = "Gladius, Beast of Night"
+weakness = ["Holy"]
+damage = { pierce = 10, fire = -50, holy = 35 }
+status = { poison = 541, rot = 252, bleed = 252, frostbite = 541, sleep = 154, madness = 0 }
+
+[[targets]]
+id = "gaping-jaw"
+name = "Gaping Jaw"
+subtitle = "Adel, Baron of Night"
+weakness = ["Poison"]
+damage = { fire = -20, lightning = -50 }
+status = { poison = 154, rot = 154, bleed = 541, frostbite = 154, sleep = 154, madness = 0 }
+
+[[targets]]
+id = "sentient-pest"
+name = "Sentient Pest"
+subtitle = "Gnoster, Wisdom of Night"
+weakness = ["Fire"]
+damage = { standard = 15, slash = 25, strike = 15, pierce = 25, magic = -50, fire = 40, lightning = -10, holy = -10 }
+status = { poison = 541, rot = 154, bleed = 154, frostbite = 154, sleep = 541, madness = 0 }
+
+[[targets]]
+id = "augur"
+name = "Augur"
+subtitle = "Maris, Fathom of Night"
+weakness = ["Lightning"]
+damage = { slash = 15, strike = -20, pierce = -10, magic = -20, fire = -50, lightning = 40, holy = -15 }
+status = { poison = 0, rot = 252, bleed = 0, frostbite = 252, sleep = 0, madness = 0 }
+
+[[targets]]
+id = "equilibrious-beast"
+name = "Equilibrious Beast"
+subtitle = "Libra, Creature of Night"
+weakness = ["Madness"]
+damage = { slash = 10, magic = -20, fire = 20, holy = 35 }
+status = { poison = 154, rot = 154, bleed = 252, frostbite = 252, sleep = 0, madness = 154 }
+
+[[targets]]
+id = "darkdrift-knight"
+name = "Darkdrift Knight"
+subtitle = "Fulghor, Champion of Nightglow"
+weakness = ["Lightning"]
+damage = { lightning = 20, holy = -30 }
+status = { poison = 154, rot = 154, bleed = 154, frostbite = 154, sleep = 154, madness = 0 }
+
+[[targets]]
+id = "fissure-in-the-fog"
+name = "Fissure in the Fog"
+subtitle = "Caligo, Miasma of Night"
+weakness = ["Fire"]
+damage = { slash = -15, strike = 15, pierce = -10, magic = -20, fire = 35, lightning = -20, holy = -20 }
+status = { poison = 252, rot = 252, bleed = 252, frostbite = 541, sleep = 541, madness = 0 }
+
+[[targets]]
+id = "night-aspect-1"
+name = "Night Aspect"
+subtitle = "Heolstor, the Nightlord"
+group = "night-aspect"
+phase = 1
+weakness = ["Holy"]
+damage = { slash = 15, strike = -10, pierce = 10, fire = 20, holy = 35 }
+status = { poison = 0, rot = 252, bleed = 0, frostbite = 0, sleep = 541, madness = 0 }
+
+[[targets]]
+id = "night-aspect-2"
+name = "Night Aspect"
+subtitle = "Heolstor, the Nightlord"
+group = "night-aspect"
+phase = 2
+weakness = ["Lightning", "Holy"]
+damage = { slash = -10, strike = 10, pierce = 15, lightning = 20, holy = 20 }
+status = { poison = 0, rot = 252, bleed = 0, frostbite = 0, sleep = 541, madness = 0 }

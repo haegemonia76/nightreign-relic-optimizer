@@ -733,12 +733,21 @@ pub enum AppMessage {
         /// earlier one can still be undone is refused otherwise).
         #[serde(default)]
         replace: bool,
+        /// The user confirmed once in the app that the mod may edit the
+        /// running game (ADR 0014). A real apply without it is refused with
+        /// `confirmation_required`; a dry run never needs it. Absent means
+        /// `false`, so an older app fails closed.
+        #[serde(default)]
+        confirmed: bool,
     },
-    /// Restore what the last real apply changed (needs the opt-in file like
+    /// Restore what the last real apply changed (needs the confirmation like
     /// an apply does); answered as [`ModMessage::UndoResult`].
     Undo {
         /// Id echoed in the [`ModMessage::UndoResult`].
         request_id: u64,
+        /// As [`AppMessage::Apply::confirmed`].
+        #[serde(default)]
+        confirmed: bool,
     },
     /// Ask the mod for a fresh [`ModMessage::Probe`] (rate limited by the mod).
     ProbeRequest,
@@ -1027,7 +1036,36 @@ mod tests {
             br#"{"type":"apply","request_id":1,"hero_type":3,"vessel_id":3000,"relics":[0,0,0,0,0,0],"dry_run":true}"#,
         )
         .unwrap();
-        assert!(matches!(a, AppMessage::Apply { replace: false, .. }));
+        assert!(matches!(
+            a,
+            AppMessage::Apply {
+                replace: false,
+                confirmed: false,
+                ..
+            }
+        ));
+        // An app that predates the confirmation sends neither field: both
+        // decode as "not confirmed", so the mod refuses a real write.
+        let u = decode_app(br#"{"type":"undo","request_id":2}"#).unwrap();
+        assert_eq!(
+            u,
+            AppMessage::Undo {
+                request_id: 2,
+                confirmed: false
+            }
+        );
+        let a = decode_app(
+            br#"{"type":"apply","request_id":1,"hero_type":3,"vessel_id":3000,"relics":[0,0,0,0,0,0],"dry_run":false,"confirmed":true}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            a,
+            AppMessage::Apply {
+                dry_run: false,
+                confirmed: true,
+                ..
+            }
+        ));
         // The plan fits one line even with long descriptions.
         let mut plan = sample_plan();
         plan.steps = (0..40)
@@ -1446,8 +1484,12 @@ mod tests {
                 relics: [1, 2, 3, 4, 5, 6],
                 dry_run: true,
                 replace: true,
+                confirmed: true,
             },
-            AppMessage::Undo { request_id: 8 },
+            AppMessage::Undo {
+                request_id: 8,
+                confirmed: true,
+            },
             AppMessage::Refuse {
                 reason: "no".into(),
             },

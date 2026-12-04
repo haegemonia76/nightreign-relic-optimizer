@@ -56,8 +56,10 @@ the real-apply test below finds out.
 The default is a dry run. A real write needs **all** of:
 
 * the request has `dry_run = false` (the app's "Dry run" box unchecked);
-* `nr-mod.toml` next to `nr_mod.dll` contains `allow_apply = true` (read at
-  every apply, never cached; a missing file or `false` refuses);
+* the request carries `confirmed = true`: the app sets it only while the user's
+  one-time confirmation exists (`mod-ack.toml` in the app's config directory,
+  ADR 0014); a request without it, including one from an older app that does
+  not know the field, is refused with `confirmation_required`;
 * the mod's guard passed (me3 host present, no Easy Anti-Cheat) and the build
   gate passed (known game build);
 * the game reports a loaded character;
@@ -87,7 +89,8 @@ store (a crash); the checked structures are long-lived container nodes.
 1. Back up the save anyway: copy the character's `NR0000.co2` somewhere safe.
 2. Build the mod and put `nr_mod.dll` in `~/nr-mod-test/` as before
    (`cargo xwin build --release --target x86_64-pc-windows-msvc -p nr-mod`).
-   Do **not** create `nr-mod.toml` yet.
+   There is no opt-in file to create; the real apply needs the one-time
+   confirmation in the app (section 2).
 3. Start the app (`nr-app --link-dir ~/nr-mod-test`) and the game
    (`me3 launch --game nightreign -p nr-mod-test`). Load a character, stand in
    the Hold, Relic Rites **closed**.
@@ -101,24 +104,23 @@ store (a crash); the checked structures are long-lived container nodes.
    `apply: hero H vessel V relics [..] dry_run=true replace=false: dry run ok (nothing written)`
    followed by seven `plan:` lines (six slots, the current vessel).
 7. Also try (expect refusals, nothing written): press Apply with Dry run
-   **unchecked** while `nr-mod.toml` does not exist: the answer is
-   "real apply is disabled: create nr-mod.toml next to nr_mod.dll containing
-   the line allow_apply = true ...". Try it on the title screen (no character):
-   "the game has no loaded character".
+   **unchecked** before confirming in the app: the app answers
+   `confirmation_required` ("Confirm once in the app that the mod may edit the
+   running game before applying.") without contacting the mod. Try it on the
+   title screen (no character) after confirming: "the game has no loaded
+   character".
 
 **Send back:** `nr-mod.log`, and a screenshot or copy of the app's result text
 for a dry run on a vessel that currently holds relics (to check the "old" side
 shows what the game has).
 
-## 2. Enable real apply
+## 2. Confirm in the app
 
-Create `~/nr-mod-test/nr-mod.toml` next to `nr_mod.dll`:
-
-```toml
-allow_apply = true
-```
-
-Delete the file (or set `false`) to disable again; it is read at every apply.
+Confirm once in the app that the mod may edit the running game (the app
+stores it as `mod-ack.toml` in its config directory; `GET /api/mod/ack` shows
+it, `POST /api/mod/ack` with `{"accept": true}` gives it, `DELETE /api/mod/ack`
+or `{"accept": false}` withdraws it). It is read at every apply, so withdrawing
+takes effect at once.
 
 ## 3. Real apply
 
@@ -141,7 +143,7 @@ Press **Undo last in-game apply** (enabled after a real apply). Expected: "Resto
 the previous relics in the game."; the vessel shows its old relics again in
 Relic Rites; the log has `undo: restored`. Undo refuses if the game changed that
 vessel in the meantime ("the game changed this vessel since the apply") so it
-never overwrites newer changes, and it needs `allow_apply = true` too. A second
+never overwrites newer changes, and it needs the confirmation too. A second
 real apply while an undo is pending is refused.
 
 **Send back for 3 and 4:** `nr-mod.log`; what Relic Rites showed after apply

@@ -6,6 +6,7 @@
 <title>Nightreign Relic Optimizer</title>
 <link rel="stylesheet" href="/style.css">
 <link rel="stylesheet" href="/weights.css">
+<link rel="stylesheet" href="/targets.css">
 </head>
 <body>
 <header class="top">
@@ -94,26 +95,34 @@
       <button type="button" role="tab" data-objective="damage" aria-selected="true">Damage</button>
       <button type="button" role="tab" data-objective="survivability" aria-selected="false">Survivability</button>
       <button type="button" role="tab" data-objective="support" aria-selected="false">Support</button>
-      <button type="button" role="tab" data-objective="exploration" aria-selected="false" disabled title="Coming soon">Exploration</button>
+      <button type="button" role="tab" data-objective="exploration" aria-selected="false">Exploration</button>
     </div>
-    <div class="target-row">
-      <label for="target-select">Target</label>
-      <select id="target-select" disabled title="Coming soon">
-        <option>No specific target (general purpose)</option>
-      </select>
-      <span class="muted target-hint">Optionally tune builds to a Nightlord&rsquo;s weaknesses and resistances.</span>
+    <div id="target-block" class="target-block">
+      <div class="target-panel">
+        <div class="target-row">
+          <label for="target-select">Target</label>
+          <select id="target-select" disabled>
+            <option value="">No specific target (general purpose)</option>
+          </select>
+          <span id="target-weak" class="weak-chip" hidden></span>
+          <button type="button" id="target-browse" class="quiet" aria-expanded="false" aria-controls="target-picker" disabled>Browse targets</button>
+        </div>
+        <div id="target-detail" class="target-detail" hidden></div>
+      </div>
+      <section id="target-picker" class="target-picker" aria-label="Choose a target" hidden></section>
     </div>
     <div id="game-banner"></div>
     <div class="panel dry-panel">
       <div class="dry-row">
         <label class="check"><input type="checkbox" id="dry-run" checked><span class="box" aria-hidden="true"></span><strong>Dry run</strong></label>
-        <span class="muted">The mod only checks the build and shows what it would change; nothing is written.</span>
+        <span class="muted">Checks the build and shows what would change; nothing is written.</span>
       </div>
       <div class="undo-row">
         <button type="button" id="undo-btn" class="quiet" disabled>Undo last in-game apply</button>
+        <button type="button" id="revoke-btn" class="quiet" hidden>Revoke permission</button>
         <span id="undo-result" class="game-result" role="status"></span>
       </div>
-      <p class="muted notes">To apply in game: close the Relic Rites screen and stay in the Hold, then press <strong>Apply in game</strong>. The build replaces the chosen vessel&rsquo;s current relics in the running game; the game saves it at its next save. A real apply also needs <code>allow_apply = true</code> in <code>nr-mod.toml</code> next to <code>nr_mod.dll</code> (see docs/mod-apply.md). <strong>Add preset to save</strong> edits the <code>.co2</code> file while the game is closed (backup first). The <code>.sl2</code> is never modified.</p>
+      <p class="muted notes">Apply in game edits the running game from the Hold (Relic Rites closed). <strong>Add preset to save</strong> edits the <code>.co2</code> while the game is closed (backup first). The <code>.sl2</code> is never modified.</p>
     </div>
     <div id="build-tabs" class="build-tabs" role="tablist" aria-label="Build"></div>
     <div id="results"></div>
@@ -121,13 +130,13 @@
   </section>
 
   <div id="actions" class="actions">
-    <p id="game-why" class="muted small game-why"></p>
     <label class="check bar-only"><input type="checkbox" id="dry-run-bar" checked><span class="box" aria-hidden="true"></span><span>Dry run <span class="muted hide-sm">&middot; nothing is written</span></span></label>
     <div class="act-btns">
       <button type="button" id="apply-btn" class="primary">Apply in game</button>
       <button type="button" id="preset-btn">Add preset<span class="hide-sm"> to save</span>...</button>
       <button type="button" id="undo-btn-bar" class="quiet bar-only" disabled>Undo</button>
     </div>
+    <p id="game-why" class="muted small game-why"></p>
     <div id="apply-result" class="game-result" role="status"></div>
   </div>
 </main>
@@ -175,11 +184,24 @@
   </form>
 </dialog>
 
+<dialog id="ack-dialog" aria-labelledby="ack-title">
+  <form method="dialog" id="ack-form">
+    <h2 id="ack-title">Allow the mod to edit the running game?</h2>
+    <p>Apply in game writes the chosen relics into the memory of the running game (seven small checked writes, with undo). It is limited to the one game build the mod knows, is refused otherwise, and never touches your save file directly. Nothing is written for a dry run. You only confirm once; you can revoke this at any time.</p>
+    <p id="ack-error" class="error" hidden></p>
+    <div class="btns buttons">
+      <button type="button" id="ack-cancel">Cancel</button>
+      <button type="submit" id="ack-accept" class="danger">I understand, allow</button>
+    </div>
+  </form>
+</dialog>
+
 <footer class="wrap">
   <p>Not affiliated with FromSoftware or Bandai Namco. Keep your own backups.</p>
 </footer>
 <script src="/app.js"></script>
 <script src="/weights.js"></script>
+<script src="/targets.js"></script>
 <script src="/loadouts.js"></script>
 </body>
 </html>

@@ -38,7 +38,10 @@ A vessel plus 6 relics (3 normal, 3 deep) that respect the slot colours, for one
 A named, saved vessel-and-relics assignment stored per hero in the save (up to 100). Applying a build in phase 1 means adding a preset; existing vessel loadouts are never overwritten.
 
 **Objective**:
-What a build is optimised for: damage, survivability or support. Selects a weight profile.
+What a build is optimised for: damage, survivability, support or exploration (Evergaol and great-enemy rewards, runes and loot, stamina and poise while exploring, starting items, light survival; ADR 0013). Selects a weight profile.
+
+**Target**:
+A Nightlord (boss, or one phase of it) Damage builds can be tuned to. Data file `core/data/targets.toml`: damage-taken modifiers per damage type and status resistances, from a community chart. A target scales the Damage weights of the matching attack-up and status-buildup effects (ADR 0012); other objectives ignore it. Chosen in the UI per page session, never stored.
 
 **Weight profile**:
 Versioned TOML data file mapping effects to weights, per hero and objective (shipped base in `core/data/weights/base.toml`, a first guess to be tuned). The player can supply an override file in the same format; it is merged on top key by key and wins. Scoring is the sum of `weight x value` over effects, curses negative, with the stacking rules: a **Stacking table** by effect id, then the data heuristic (ADR 0006, 0011); copies of a `multiply` effect multiply instead of adding. Format (`version = 1`): `[effects]` maps an effect id to a category name; `[scale]` maps an effect id to a factor (its tier) that multiplies any weight found through the effect's category (per-effect weights are used as written); `[default.<objective>]` and `[heroes.<hero>.<objective>]` each take an `effects` table (id = weight) and a `categories` table (category = weight). Hero keys are lowercase names, objective keys `damage`, `survivability`, `support`. Lookup for a hero, objective and effect: hero effect, hero category, default effect, default category, else 0. Effect ids unknown to the game data are returned as warnings, not errors; syntax and schema errors report line and column.
@@ -57,7 +60,10 @@ _Avoid_: slot (ambiguous with vessel slot)
 A single Rust binary that finds the save and the install, reads them, optimises, and serves the web UI on localhost.
 
 **Mod**:
-A DLL (phase 2) loaded under Proton, outside EAC. Applies a chosen build once to the current hero, only while its relic list is open. Refuses to initialise if EAC is detected.
+A DLL (phase 2) loaded by me3 under Proton, outside EAC. Applies a chosen build to a vessel of the hero chosen in the app, in the running game's memory (ADR 0007, 0008). Refuses to initialise if EAC is detected, on an unknown game build, and refuses a real apply the user has not confirmed.
+
+**Apply confirmation**:
+The one-time acknowledgement, given in the app, that the mod may edit the running game. Kept as `mod-ack.toml` in the app's config directory; the app forwards a real apply or undo to the mod as `confirmed = true` only while it exists. A dry run never needs it. Replaces the `allow_apply` opt-in file next to the DLL (ADR 0014).
 
 ## Relationships
 

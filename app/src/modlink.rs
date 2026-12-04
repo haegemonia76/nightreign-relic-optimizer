@@ -312,7 +312,8 @@ impl ModLink {
     /// Queues an apply request for the connected mod and returns its id.
     /// `hero_type` and `vessel_id` come from the optimiser, `relics` are game
     /// handles; the mod re-validates. `replace` lets it drop a pending undo
-    /// snapshot.
+    /// snapshot. `confirmed` is the user's one-time acknowledgement (ADR
+    /// 0014): the mod refuses a real apply without it.
     pub fn send_apply(
         &self,
         hero_type: u8,
@@ -320,6 +321,7 @@ impl ModLink {
         relics: [u32; 6],
         dry_run: bool,
         replace: bool,
+        confirmed: bool,
     ) -> Result<u64, ModLinkError> {
         let mut inner = self.shared.lock();
         if !inner.state.connected {
@@ -335,13 +337,14 @@ impl ModLink {
             relics,
             dry_run,
             replace,
+            confirmed,
         });
         Ok(request_id)
     }
 
     /// Queues an undo request for the connected mod and returns its id; the
-    /// answer is taken like an apply result.
-    pub fn send_undo(&self) -> Result<u64, ModLinkError> {
+    /// answer is taken like an apply result. `confirmed` as for an apply.
+    pub fn send_undo(&self, confirmed: bool) -> Result<u64, ModLinkError> {
         let mut inner = self.shared.lock();
         if !inner.state.connected {
             return Err(ModLinkError::NotConnected);
@@ -349,7 +352,10 @@ impl ModLink {
         inner.next_id += 1;
         let request_id = inner.next_id;
         inner.pending.insert(request_id);
-        inner.outgoing.push_back(AppMessage::Undo { request_id });
+        inner.outgoing.push_back(AppMessage::Undo {
+            request_id,
+            confirmed,
+        });
         Ok(request_id)
     }
 
@@ -1238,13 +1244,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let link = start(dir.path());
         assert!(matches!(
-            link.send_apply(1, 2, [0; 6], true, false),
+            link.send_apply(1, 2, [0; 6], true, false, false),
             Err(ModLinkError::NotConnected)
         ));
         let mut f = welcomed(&link);
         assert!(until(|| link.state().connected));
         let id = link
-            .send_apply(3, 1000, [1, 2, 3, 4, 5, 6], true, true)
+            .send_apply(3, 1000, [1, 2, 3, 4, 5, 6], true, true, false)
             .unwrap();
         assert_eq!(
             f.recv(),
@@ -1254,7 +1260,8 @@ mod tests {
                 vessel_id: 1000,
                 relics: [1, 2, 3, 4, 5, 6],
                 dry_run: true,
-                replace: true
+                replace: true,
+                confirmed: false
             })
         );
         // A result for an unknown id is ignored.
@@ -1288,7 +1295,9 @@ mod tests {
         assert!(link.state().undo_available);
         assert_eq!(link.take_apply_result(id), None);
         // A disconnect fails what is still pending.
-        let id2 = link.send_apply(3, 1000, [0; 6], false, false).unwrap();
+        let id2 = link
+            .send_apply(3, 1000, [0; 6], false, false, true)
+            .unwrap();
         drop(f);
         let out = link.wait_apply_result(id2, Duration::from_secs(5)).unwrap();
         assert!(!out.ok);
@@ -1364,7 +1373,7 @@ mod tests {
             });
             assert!(until(|| link.state().screen.is_some()));
 
-            let id = link.send_apply(6, 7, [9; 6], false, false).unwrap();
+            let id = link.send_apply(6, 7, [9; 6], false, false, true).unwrap();
             let mut got = Vec::new();
             assert!(until(|| {
                 got.extend(mod_side.poll());

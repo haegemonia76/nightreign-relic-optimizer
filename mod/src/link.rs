@@ -531,6 +531,7 @@ mod tests {
                     relics: [1; 6],
                     dry_run: false,
                     replace: false,
+                    confirmed: false,
                 })
                 .unwrap(),
             )

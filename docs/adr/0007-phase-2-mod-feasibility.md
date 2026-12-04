@@ -179,3 +179,5 @@ All with EAC off (me3 launch), never through the Steam Play button.
 - Run: `python3 /tmp/modspike/host.py` (Proton directly), `python3 /tmp/modspike/host2.py` (inside `SteamLinuxRuntime_4`), the proxy test with `WINEDLLOVERRIDES=version=n,b` and `proton run`.
 - Static: `python3 /tmp/modspike/{scan,rtti,refs,globals}.py` and `nrdis.py` against `nightreign.exe` read-only.
 - Cleanup: all spawned Wine/Proton processes ended (no `wineserver`, `xalia` or `winedevice` left); REA target closed; `fromsoftware-rs` clone deleted; `/tmp/modspike` kept.
+
+Superseded in part by [0014](0014-in-app-confirmation-replaces-allow-apply.md): the `nr-mod.toml` opt-in file (`allow_apply = true`) mentioned for real apply no longer exists; a one-time confirmation in the app replaces it.

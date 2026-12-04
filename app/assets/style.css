@@ -86,10 +86,10 @@ select:disabled { opacity: .7; cursor: not-allowed; }
 #banners { padding-top: 16px; }
 #banners:empty { padding: 0; }
 #game-banner:empty { display: none; }
-.target-row { display: flex; align-items: center; gap: 14px; background: var(--raised); border-radius: 8px; padding: 10px 16px; margin: 16px 0; }
+.target-block { margin: 16px 0; }
+.target-row { display: flex; align-items: center; gap: 14px; }
 .target-row label { font-weight: 600; }
 .target-row select { flex: 0 1 380px; }
-.target-hint { font-size: 13px; }
 .panel { background: var(--raised); border-radius: 8px; padding: 14px 16px; margin: 0 0 16px; }
 .dry-row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
 .undo-row { display: flex; gap: 10px; align-items: center; margin: 4px 0 2px; }
@@ -134,7 +134,7 @@ select:disabled { opacity: .7; cursor: not-allowed; }
 .act-btns { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 .act-btns #apply-btn { order: 2; }
 .act-btns #preset-btn { order: 1; }
-.actions .game-why { margin: 0 0 8px; }
+.actions .game-why { margin: 8px 0 0; }
 .actions .game-why:empty { display: none; }
 .bar-only { display: none; }
 .game-result { margin-top: 8px; font-size: 13px; color: var(--muted); }
@@ -142,6 +142,9 @@ select:disabled { opacity: .7; cursor: not-allowed; }
 .game-result.ok { color: var(--ok); }
 .game-result.error { color: var(--curse); }
 .undo-row .game-result { margin: 0; }
+.undo-row { flex-wrap: wrap; }
+#ack-dialog { max-width: min(520px, calc(100vw - 32px)); }
+#ack-dialog .buttons { display: flex; gap: 8px; justify-content: flex-end; }
 .plan ul { margin: 4px 0 0 18px; padding: 0; font-size: 13px; color: var(--text); }
 .plan li { margin: 2px 0; }
 .legend { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; font-size: 12px; margin: 14px 0 0; }
@@ -210,9 +213,9 @@ code { background: var(--bg); padding: 1px 4px; border-radius: 3px; font-size: .
   .main-card > h2 { display: none; }
   #tabs { display: flex; margin-bottom: 12px; }
   #tabs button { flex: 1; padding: 6px 2px; }
-  .target-row { flex-wrap: wrap; padding: 8px 12px; margin: 0 0 12px; }
+  .target-block { margin: 0 0 12px; }
   .target-row select { flex: 1 1 200px; }
-  .target-hint { display: none; }
+  .target-row label { display: none; }
   .dry-panel .dry-row, .dry-panel .undo-row { display: none; }
   .dry-panel { background: transparent; padding: 0; }
   .build-tabs { flex-wrap: nowrap; }

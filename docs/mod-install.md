@@ -30,7 +30,7 @@ The mod is a Windows DLL (`nr_mod.dll`) that me3 loads into the running game. To
    cargo xwin build --release --target x86_64-pc-windows-msvc -p nr-mod
    ```
    The result is `target/x86_64-pc-windows-msvc/release/nr_mod.dll` (details: docs/mod-build.md). On Windows the same DLL can be used; building there natively with `cargo build --release -p nr-mod` is UNVERIFIED. No prebuilt download is published by this repository.
-2. **Put it in its own folder**, for example `~/nr-mod/` (Linux) or `C:\nr-mod\` (Windows). The mod writes `nr-mod.log` there, reads `nr-link.json` from there and reads `nr-mod.toml` from there, so the folder must be writable.
+2. **Put it in its own folder**, for example `~/nr-mod/` (Linux) or `C:\nr-mod\` (Windows). The mod writes `nr-mod.log` there and reads `nr-link.json` from there, so the folder must be writable.
 3. **Add it to an me3 profile.** Use a copy of the profile you normally play with. The shape that works on the maintainer's machine (replace the placeholders):
    ```toml
    [[supports]]
@@ -57,15 +57,11 @@ The mod is a Windows DLL (`nr_mod.dll`) that me3 loads into the running game. To
 6. **Load your character** and enter the Roundtable Hold. The title screen is not enough: until a character is loaded the game holds defaults and the mod reports "no loaded character".
 7. **Check the header of the app.** It reads `Mod: waiting for the game`, then `Mod: connected (mod <version>, game <version>)`. If it does not connect, see Troubleshooting.
 
-## Opt in to real apply: `nr-mod.toml`
+## Confirm once in the app before the first real apply
 
-Real writes are off until you create `nr-mod.toml` in the DLL folder, next to `nr_mod.dll`, containing:
+Real writes stay off until you confirm, once, in the app that the mod may edit the running game. The app keeps that confirmation in `mod-ack.toml` in its config directory (the folder of `weights.toml`, by default `~/.config/nr-optimizer/`; it follows `--weights`), and forwards a real apply to the mod only while it exists. Without it the app answers `409 confirmation_required` ("Confirm once in the app that the mod may edit the running game before applying.") and does not contact the mod. A request that reaches the mod without `confirmed = true` is refused by the mod with the same `confirmation_required` error.
 
-```toml
-allow_apply = true
-```
-
-The file is read at every apply and never cached. To switch real apply off again, delete the file or set `allow_apply = false`; the next apply is refused without restarting anything. Dry runs and the checks need no file. Undo also needs `allow_apply = true`.
+The app reads the file at every apply, so deleting `mod-ack.toml` (or revoking in the app) withdraws the confirmation without a restart. Dry runs and the checks need no confirmation. Undo also needs it, because it writes game memory as well. There is no file next to the DLL to edit any more: an old `nr-mod.toml` is ignored (it can be deleted).
 
 ## Apply a build
 
@@ -96,7 +92,7 @@ Log lines are in `nr-mod.log`; app messages appear in the result text or the `Mo
 | `Mod: link not running (...)` | The app could not open or write the link | Check the folder and port; `--link-port N` |
 | `Mod: Easy Anti-Cheat detected (...)` / `eac_detected` | An EAC process is running on the machine | Close it; use me3 only |
 | `the mod did not answer within N s` | The mod is not responding (frozen or paused game, mod inert, not connected) | See `nr-mod.log`; wait and retry |
-| `real apply is disabled: create nr-mod.toml ...` | Opt-in missing | Create `nr-mod.toml` with `allow_apply = true` (see above) |
+| `confirmation_required` | The one-time confirmation in the app is missing | Confirm in the app that the mod may edit the running game (`POST /api/mod/ack`), then retry |
 | `the game has no loaded character` / `character_not_loaded` | The mod sees defaults only | Load the character, stand in the Hold, retry |
 | `relic_ambiguous` | The build has relics with identical copies; the game's copy cannot be identified by content | Not applied in game; use another build or a different copy |
 | `relic_unmatched` | A relic of the build is not in the game's inventory (yet) | Wait for the inventory, refresh (`/api/mod/probe?refresh=1`), check the loaded save matches the loaded character and is up to date |

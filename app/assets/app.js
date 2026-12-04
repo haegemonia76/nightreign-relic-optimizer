@@ -17,6 +17,8 @@ const S = {
   pending: null,    // build waiting for confirmation
   heroSource: "manual", // "game" while the hero was taken from the mod, else "manual"
   gameHeroPending: false, // take the game hero when the hero list is next built (first connect)
+  dryTouched: false,      // the user toggled Dry run: their choice wins over the default
+  ackDone: null,          // resolver of the open confirmation dialog
   wasConnected: false,    // mod connection seen by the last state poll
   tab: "optimize",  // "optimize" | "loadouts"
   data: null,       // last /api/builds response
@@ -255,7 +257,7 @@ async function showBuilds() {
   box.replaceChildren(el("p", { class: "muted", text: "Optimising..." }));
   let data;
   try {
-    data = await api(`/api/builds?profile=${S.profile}&hero=${S.hero}&objective=${S.objective}&vessel=${S.vessel}`);
+    data = await api(`/api/builds?profile=${S.profile}&hero=${S.hero}&objective=${S.objective}&vessel=${S.vessel}${targetQuery()}`);
   } catch (e) {
     if (token !== S.buildToken) return;
     if (S.vessel !== "best") {
@@ -376,6 +378,7 @@ function card(b) {
     el("span", { class: "rank", text: `#${b.rank}` }),
     el("span", { class: "vessel", text: b.vessel_label }),
     chips,
+    targetChip(b),
     el("span", { class: "score" }, [el("span", { text: "Score" }), el("b", { text: fmt(b.score) })]),
   ]);
   const slots = el("div", { class: "slots" }, b.slots.map(slotView));
@@ -547,6 +550,78 @@ function dryRun() {
   return $("dry-run").checked;
 }
 
+function applyConfirmed() {
+  const m = modState();
+  return !!(m && m.apply_confirmed);
+}
+
+// Dry run is checked until the user acknowledged the mod; an explicit toggle
+// in this session wins over that default.
+function syncDryDefault() {
+  if (S.dryTouched) return;
+  const want = !applyConfirmed();
+  $("dry-run").checked = want;
+  $("dry-run-bar").checked = want;
+}
+
+// Opens the one-time confirmation dialog; resolves true once the
+// acknowledgement was stored, false when cancelled.
+function askAck() {
+  const dlg = $("ack-dialog");
+  $("ack-error").hidden = true;
+  return new Promise((resolve) => {
+    S.ackDone = resolve;
+    dlg.showModal();
+    $("ack-accept").focus();
+  });
+}
+
+function closeAck(result) {
+  const done = S.ackDone;
+  S.ackDone = null;
+  if ($("ack-dialog").open) $("ack-dialog").close();
+  if (done) done(result);
+}
+
+async function acceptAck(ev) {
+  ev.preventDefault();
+  const btn = $("ack-accept");
+  btn.disabled = true;
+  try {
+    await api("/api/mod/ack", { accept: true });
+    await refreshState(true);
+    closeAck(true);
+  } catch (e) {
+    $("ack-error").textContent = e.code === "no_config_dir"
+      ? "The app has no configuration folder, so the permission cannot be stored. Nothing was allowed."
+      : `${e.message} Nothing was allowed.`;
+    $("ack-error").hidden = false;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function revokeAck() {
+  const out = $("undo-result");
+  try {
+    await api("/api/mod/ack", { accept: false });
+    out.className = "game-result ok";
+    out.textContent = "Permission revoked. Real applies and undo ask again.";
+  } catch (e) {
+    out.className = "game-result error";
+    out.textContent = e.code === "no_config_dir"
+      ? "The app has no configuration folder, so there is nothing to revoke."
+      : e.message;
+  }
+  await refreshState(true);
+}
+
+async function requestApply() {
+  if (!S.current) return;
+  if (!dryRun() && !applyConfirmed() && !(await askAck())) return;
+  applyInGame(S.current.build, S.current.hero, $("apply-btn"), $("apply-result"));
+}
+
 // Apply in game works on the build shown in the selected build tab.
 function updateGameButtons() {
   const btn = $("apply-btn");
@@ -597,8 +672,7 @@ async function applyInGame(build, hero, btn, out) {
     "This REPLACES the relics currently in that vessel in the game's memory and makes it the hero's current vessel. " +
     "You must be in the Hold with the Relic Rites screen closed. " +
     "The game keeps the change and writes it at its next save; the save file is not modified by this tool. " +
-    "You can undo it in this session.\n\n" +
-    "It only works if nr-mod.toml next to nr_mod.dll contains allow_apply = true; otherwise the mod refuses and tells you.")) {
+    "You can undo it in this session.")) {
     return;
   }
   btn.disabled = true;
@@ -627,6 +701,11 @@ async function applyInGame(build, hero, btn, out) {
       say("error", `The mod refused or failed: ${r.error || "unknown"}. ${dry ? "" : "Nothing was applied unless stated above."}${warn}${tail}`);
     }
   } catch (e) {
+    if (e.code === "confirmation_required") {
+      say("error", `Confirmation needed: ${e.message} Nothing was applied.${tail}`);
+      refreshState(true);
+      return;
+    }
     say("error", e.code === "mod_timeout"
       ? `${e.message[0].toUpperCase()}${e.message.slice(1)}. The in-game apply may not be available in this mod version. Nothing was applied.${tail}`
       : `${e.message} Nothing was applied.${tail}`);
@@ -648,7 +727,9 @@ async function undoInGame() {
     out.textContent = r.ok ? `Restored the previous relics in the game.${changesSentence(r, "Restored:")} The save file (.sl2 or .co2) was not modified.` : `Undo refused or failed: ${r.error || "unknown"}.`;
   } catch (e) {
     out.className = "game-result error";
-    out.textContent = `${e.message} Nothing was changed.`;
+    out.textContent = e.code === "confirmation_required"
+      ? `Confirmation needed: ${e.message} Nothing was changed.`
+      : `${e.message} Nothing was changed.`;
   } finally {
     await refreshState();
   }
@@ -666,8 +747,8 @@ function updateUndoButton() {
 
 // Polls the state so the Mod line, the game hero and the Apply in game
 // buttons follow the game. The hero is only taken on first connect.
-async function refreshState() {
-  if (document.hidden) return;
+async function refreshState(force) {
+  if (document.hidden && force !== true) return;
   let st;
   try { st = await api("/api/state"); } catch (e) { return; }
   S.state = st;
@@ -679,6 +760,8 @@ async function refreshState() {
   renderModStatus();
   renderBanners();
   renderHeroSource();
+  syncDryDefault();
+  $("revoke-btn").hidden = !applyConfirmed();
   updateGameButtons();
   updateUndoButton();
 }
@@ -700,13 +783,15 @@ function wire() {
   };
   $("game-hero-btn").onclick = useGameHero;
   for (const [id, other] of [["dry-run", "dry-run-bar"], ["dry-run-bar", "dry-run"]]) {
-    $(id).onchange = () => { $(other).checked = $(id).checked; updateGameButtons(); };
+    $(id).onchange = () => { S.dryTouched = true; $(other).checked = $(id).checked; updateGameButtons(); };
   }
   $("undo-btn").onclick = undoInGame;
   $("undo-btn-bar").onclick = undoInGame;
-  $("apply-btn").onclick = () => {
-    if (S.current) applyInGame(S.current.build, S.current.hero, $("apply-btn"), $("apply-result"));
-  };
+  $("revoke-btn").onclick = revokeAck;
+  $("apply-btn").onclick = requestApply;
+  $("ack-cancel").onclick = () => closeAck(false);
+  $("ack-dialog").addEventListener("cancel", (ev) => { ev.preventDefault(); closeAck(false); });
+  $("ack-form").onsubmit = acceptAck;
   $("preset-btn").onclick = () => {
     if (S.current) openApply(S.current.build, S.current.hero);
   };
@@ -737,6 +822,8 @@ async function init() {
   }
   renderSaves();
   renderModStatus();
+  syncDryDefault();
+  $("revoke-btn").hidden = !applyConfirmed();
   S.wasConnected = !!(S.state.mod && S.state.mod.connected);
   S.gameHeroPending = S.wasConnected;
   renderHeroSource();

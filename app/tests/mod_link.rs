@@ -131,6 +131,7 @@ fn the_mod_connects_reports_and_answers_a_dry_run_apply() {
     state.modlink.attach(link, link_file.clone());
     state.modlink.eac = Box::new(|| EacState::NotRunning);
     state.modlink.apply_timeout = Duration::from_secs(10);
+    state.modlink.ack_path = Some(dir.path().join("mod-ack.toml"));
 
     let server = LocalServer::bind(0).unwrap();
     let port = server.port();
@@ -148,6 +149,28 @@ fn the_mod_connects_reports_and_answers_a_dry_run_apply() {
             st["mod"]["link"]["file"],
             link_file.to_string_lossy().as_ref()
         );
+
+        // The acknowledgement routes: given, shown, revoked; a real apply is
+        // refused with 409 until it is given (no mod needed for the refusal).
+        let (status, a) = http(port, "GET", "/api/mod/ack", None);
+        assert_eq!((status, a["acknowledged"].clone()), (200, json!(false)));
+        assert_eq!(st["mod"]["apply_confirmed"], false);
+        let real = json!({
+            "profile": 0, "hero": "ironeye", "vessel_id": 1000,
+            "relics": [R1, 0, 0, R2, 0, 0], "dry_run": false,
+        });
+        let (status, e) = http(port, "POST", "/api/mod/apply", Some(&real));
+        assert_eq!(
+            (status, e["error"]["code"].as_str()),
+            (409, Some("confirmation_required"))
+        );
+        let (status, a) = http(port, "POST", "/api/mod/ack", Some(&json!({"accept": true})));
+        assert_eq!((status, a["acknowledged"].clone()), (200, json!(true)));
+        assert!(a["since"].is_string());
+        let (_, s) = http(port, "GET", "/api/state", None);
+        assert_eq!(s["mod"]["apply_confirmed"], true);
+        let (status, a) = http(port, "DELETE", "/api/mod/ack", None);
+        assert_eq!((status, a["acknowledged"].clone()), (200, json!(false)));
         let build = json!({
             "profile": 0, "hero": "ironeye", "vessel_id": 1000,
             "relics": [R1, 0, 0, R2, 0, 0], "dry_run": true,

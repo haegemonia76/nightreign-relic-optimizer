@@ -906,8 +906,8 @@ pub struct Requests {
 pub enum ApplyOp {
     /// Validate and apply (or dry-run) a build: request id and the request.
     Apply(u64, crate::apply::ApplyRequest),
-    /// Undo the last real apply: request id.
-    Undo(u64),
+    /// Undo the last real apply: request id and whether the app confirmed.
+    Undo(u64, bool),
 }
 
 /// Link side of the probe: connection state, incoming requests, outgoing
@@ -944,7 +944,6 @@ pub struct Driver<R, T> {
     last_objects: Vec<(usize, u64)>,
     applier: crate::apply::Applier,
     writer: Box<dyn crate::apply::MemoryWriter>,
-    config_path: Option<std::path::PathBuf>,
 }
 
 impl<R: crate::screen::AddressSpace, T: Transport> Driver<R, T> {
@@ -968,19 +967,12 @@ impl<R: crate::screen::AddressSpace, T: Transport> Driver<R, T> {
             last_objects: Vec::new(),
             applier: crate::apply::Applier::new(),
             writer: Box::new(crate::apply::RefuseWriter),
-            config_path: None,
         }
     }
 
     /// Sets the writer that real applies use (default: one that refuses).
     pub fn with_writer(mut self, writer: Box<dyn crate::apply::MemoryWriter>) -> Self {
         self.writer = writer;
-        self
-    }
-
-    /// Sets where `nr-mod.toml` is read from at each apply.
-    pub fn with_config_path(mut self, path: std::path::PathBuf) -> Self {
-        self.config_path = Some(path);
         self
     }
 
@@ -1053,7 +1045,6 @@ impl<R: crate::screen::AddressSpace, T: Transport> Driver<R, T> {
                     base: self.base,
                     gdm_slot,
                     gaitem_slot: self.gaitem_slot,
-                    config_path: self.config_path.as_deref(),
                     guard_ok: true,
                     build_ok: true,
                     log: &|l| (self.log)(l),
@@ -1064,7 +1055,7 @@ impl<R: crate::screen::AddressSpace, T: Transport> Driver<R, T> {
                         let req: ApplyRequest = req;
                         applier.apply(&env, &req)
                     }
-                    ApplyOp::Undo(_) => applier.undo(&env),
+                    ApplyOp::Undo(_, confirmed) => applier.undo(&env, confirmed),
                 }));
                 run.unwrap_or_else(|_| {
                     (self.log)("apply: panicked");
@@ -1087,7 +1078,7 @@ impl<R: crate::screen::AddressSpace, T: Transport> Driver<R, T> {
                 plan: outcome.plan,
                 undo_available,
             },
-            ApplyOp::Undo(request_id) => ModMessage::UndoResult {
+            ApplyOp::Undo(request_id, _) => ModMessage::UndoResult {
                 request_id,
                 ok: outcome.ok,
                 error: outcome.error,
@@ -1459,9 +1450,6 @@ pub fn spawn<T: Transport + Send + 'static>(transport: T) {
         .spawn(move || {
             let mut driver = Driver::new(ProcessReader, transport, base, crate::log::info)
                 .with_writer(Box::new(crate::apply::ProcessWriter));
-            if let Some(dll) = crate::log::dll_path() {
-                driver = driver.with_config_path(dll.with_file_name(crate::apply::CONFIG_FILE));
-            }
             loop {
                 driver.tick(Instant::now());
                 std::thread::sleep(Duration::from_millis(100));
@@ -2487,10 +2475,11 @@ mod tests {
             vessel_id: 3000,
             relics: [0; 6],
             dry_run: false,
+            confirmed: false,
             replace: false,
         };
         t.request.set(Requests {
-            ops: vec![ApplyOp::Apply(11, req), ApplyOp::Undo(12)],
+            ops: vec![ApplyOp::Apply(11, req), ApplyOp::Undo(12, false)],
             ..Requests::default()
         });
         d.tick(Instant::now());
@@ -2506,7 +2495,7 @@ mod tests {
             matches!(
                 &sent[0],
                 ModMessage::ApplyResult { request_id: 11, ok: false, dry_run: false, error: Some(e), .. }
-                    if e.contains("allow_apply")
+                    if e.starts_with("confirmation_required")
             ),
             "{sent:?}"
         );
@@ -2520,7 +2509,7 @@ mod tests {
         // Offline: requests are dropped, not answered.
         t.connected.set(false);
         t.request.set(Requests {
-            ops: vec![ApplyOp::Undo(13)],
+            ops: vec![ApplyOp::Undo(13, false)],
             ..Requests::default()
         });
         d.tick(Instant::now());

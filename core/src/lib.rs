@@ -5,4 +5,5 @@ pub mod locate;
 pub mod optimise;
 pub mod save;
 pub mod stacking;
+pub mod target;
 pub mod weights;

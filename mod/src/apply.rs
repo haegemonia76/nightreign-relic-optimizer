@@ -35,9 +35,9 @@
 //! # Safety
 //!
 //! * Dry run is the default. A real write needs, all together: `dry_run=false`
-//!   in the request, `allow_apply = true` in `nr-mod.toml` next to the DLL
-//!   (read at every apply), the guard and the build gate passed, a loaded
-//!   character, and every validation.
+//!   and `confirmed=true` in the request (the user's one-time acknowledgement
+//!   in the app, ADR 0014; an absent field means not confirmed), the guard and
+//!   the build gate passed, a loaded character, and every validation.
 //! * The only writable things are the [`Field`] kinds: a vessel record's six
 //!   handle dwords and a hero node's current-vessel dword, each 4 bytes at a
 //!   fixed offset from a node address. [`MemoryWriter`] accepts nothing else.
@@ -48,56 +48,17 @@
 //!   docs for the race this accepts.
 
 use std::collections::HashSet;
-use std::path::Path;
 
 use nr_proto::{ApplyPlan, PlanStep};
 
 use crate::gaitem;
 use crate::probe::{MemoryReader, VesselTarget, locate_vessel, probe, read_vessel_state};
 
-/// File next to the DLL holding the opt-in.
-pub const CONFIG_FILE: &str = "nr-mod.toml";
+/// The refusal of a real apply or undo that the app did not confirm.
+pub const CONFIRMATION_REQUIRED: &str = "confirmation_required: confirm once in the app that the mod may edit the running game before applying";
 
 /// How the changes are made, for the plan.
 pub const MECHANISM: &str = "direct field writes identical to the stores of RVA 0x1dfdc0 (vessel relics) and 0x1dfe00 (current vessel); no game code is called";
-
-/// How to enable real apply, appended to the refusal.
-const ENABLE_HINT: &str = "real apply is disabled: create nr-mod.toml next to nr_mod.dll containing the line allow_apply = true (the file is read at every apply)";
-
-/// Parses `nr-mod.toml`: only `allow_apply = true|false` is read, `#` starts a
-/// comment, other keys are ignored. A bad value is an error, never `true`.
-pub fn parse_allow_apply(text: &str) -> Result<bool, String> {
-    let mut allow = false;
-    for (n, line) in text.lines().enumerate() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        if key.trim() != "allow_apply" {
-            continue;
-        }
-        allow = match value.trim() {
-            "true" => true,
-            "false" => false,
-            other => {
-                return Err(format!(
-                    "{CONFIG_FILE} line {}: allow_apply must be true or false, found `{other}`",
-                    n + 1
-                ));
-            }
-        };
-    }
-    Ok(allow)
-}
-
-/// Reads the opt-in. A missing file means "not allowed".
-pub fn read_allow_apply(path: &Path) -> Result<bool, String> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => parse_allow_apply(&text),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(format!("cannot read {}: {e}", path.display())),
-    }
-}
 
 // ---------------------------------------------------------------------------
 // The only writes there are
@@ -245,6 +206,8 @@ pub struct ApplyRequest {
     pub relics: [u32; 6],
     /// Plan only, write nothing.
     pub dry_run: bool,
+    /// The app confirmed that the mod may write (needed for a real apply).
+    pub confirmed: bool,
     /// Replace a pending undo snapshot.
     pub replace: bool,
 }
@@ -276,8 +239,6 @@ pub struct ApplyEnv<'a, R, W> {
     pub gdm_slot: u64,
     /// Address of the `CSGaitemImp` global.
     pub gaitem_slot: u64,
-    /// Path of `nr-mod.toml`; `None` when unknown (real apply is refused).
-    pub config_path: Option<&'a Path>,
     /// The EAC guard passed at start (always true where this runs).
     pub guard_ok: bool,
     /// The build gate passed at start (always true where this runs).
@@ -379,22 +340,22 @@ impl Applier {
         self.undo.is_some()
     }
 
-    /// The opt-in and gate check shared by real apply and undo.
-    fn check_write_gates<R, W>(&self, env: &ApplyEnv<'_, R, W>) -> Result<(), String> {
+    /// The gate and confirmation check shared by real apply and undo.
+    fn check_write_gates<R, W>(
+        &self,
+        env: &ApplyEnv<'_, R, W>,
+        confirmed: bool,
+    ) -> Result<(), String> {
         if !env.guard_ok {
             return Err("the Easy Anti-Cheat guard did not pass: writes are refused".into());
         }
         if !env.build_ok {
             return Err("the game build gate did not pass: writes are refused".into());
         }
-        let Some(path) = env.config_path else {
-            return Err(format!("{ENABLE_HINT} (the DLL folder is unknown)"));
-        };
-        match read_allow_apply(path) {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(format!("{ENABLE_HINT}, expected at {}", path.display())),
-            Err(e) => Err(e),
+        if !confirmed {
+            return Err(CONFIRMATION_REQUIRED.into());
         }
+        Ok(())
     }
 
     /// Validates and plans `req`; writes it unless it is a dry run. Every
@@ -443,7 +404,7 @@ impl Applier {
             }
         }
         // 2. The write gates (only for a real apply).
-        if !dry && let Err(e) = self.check_write_gates(env) {
+        if !dry && let Err(e) = self.check_write_gates(env, req.confirmed) {
             return refuse(e, dry, pending);
         }
         // 3. A loaded character.
@@ -571,8 +532,12 @@ impl Applier {
     }
 
     /// Restores what the last real apply changed.
-    pub fn undo<R: MemoryReader, W: MemoryWriter>(&mut self, env: &ApplyEnv<'_, R, W>) -> Outcome {
-        let out = self.undo_inner(env);
+    pub fn undo<R: MemoryReader, W: MemoryWriter>(
+        &mut self,
+        env: &ApplyEnv<'_, R, W>,
+        confirmed: bool,
+    ) -> Outcome {
+        let out = self.undo_inner(env, confirmed);
         (env.log)(&format!(
             "undo: {}",
             if out.ok {
@@ -587,11 +552,12 @@ impl Applier {
     fn undo_inner<R: MemoryReader, W: MemoryWriter>(
         &mut self,
         env: &ApplyEnv<'_, R, W>,
+        confirmed: bool,
     ) -> Outcome {
         let Some(snap) = self.undo.clone() else {
             return refuse("there is nothing to undo", false, false);
         };
-        if let Err(e) = self.check_write_gates(env) {
+        if let Err(e) = self.check_write_gates(env, confirmed) {
             return refuse(e, false, true);
         }
         let located = locate_vessel(env.reader, env.gdm_slot, snap.hero, snap.vessel_id);
@@ -924,30 +890,23 @@ mod tests {
 
     struct Fx {
         w: World,
-        dir: tempfile::TempDir,
         log: RefCell<Vec<String>>,
     }
 
     impl Fx {
-        fn new(loaded: bool, inventory: &[u32], allow: Option<&str>) -> Fx {
-            let dir = tempfile::tempdir().unwrap();
-            if let Some(text) = allow {
-                std::fs::write(dir.path().join(CONFIG_FILE), text).unwrap();
-            }
+        fn new(loaded: bool, inventory: &[u32]) -> Fx {
             Fx {
                 w: world(loaded, inventory),
-                dir,
                 log: RefCell::new(Vec::new()),
             }
         }
-        fn env<'a>(&'a self, logf: &'a dyn Fn(&str), path: &'a Path) -> ApplyEnv<'a, Space, Space> {
+        fn env<'a>(&'a self, logf: &'a dyn Fn(&str)) -> ApplyEnv<'a, Space, Space> {
             ApplyEnv {
                 reader: &self.w.s,
                 writer: &self.w.s,
                 base: BASE,
                 gdm_slot: self.w.gdm_slot,
                 gaitem_slot: self.w.gaitem_slot,
-                config_path: Some(path),
                 guard_ok: true,
                 build_ok: true,
                 log: logf,
@@ -955,12 +914,14 @@ mod tests {
         }
     }
 
+    /// A request the app confirmed.
     fn req(hero: u8, vessel: u32, relics: [u32; 6], dry: bool) -> ApplyRequest {
         ApplyRequest {
             hero_type: hero,
             vessel_id: vessel,
             relics,
             dry_run: dry,
+            confirmed: true,
             replace: false,
         }
     }
@@ -968,39 +929,14 @@ mod tests {
     /// Runs `f` with an env whose log goes to the fixture.
     fn run<T>(fx: &Fx, f: impl FnOnce(&ApplyEnv<'_, Space, Space>) -> T) -> T {
         let logf = |l: &str| fx.log.borrow_mut().push(l.to_owned());
-        let path = fx.dir.path().join(CONFIG_FILE);
-        f(&fx.env(&logf, &path))
-    }
-
-    #[test]
-    fn allow_apply_parsing() {
-        assert_eq!(parse_allow_apply(""), Ok(false));
-        assert_eq!(parse_allow_apply("allow_apply = true"), Ok(true));
-        assert_eq!(
-            parse_allow_apply("# c\n x = 1\nallow_apply=true # yes\n"),
-            Ok(true)
-        );
-        assert_eq!(parse_allow_apply("allow_apply = false"), Ok(false));
-        assert_eq!(
-            parse_allow_apply("allow_apply = true\nallow_apply = false"),
-            Ok(false)
-        );
-        assert!(
-            parse_allow_apply("allow_apply = yes")
-                .unwrap_err()
-                .contains("line 1")
-        );
-        assert!(parse_allow_apply("allow_apply = \"true\"").is_err());
-        assert_eq!(parse_allow_apply("other_allow_apply = true"), Ok(false));
-        let d = tempfile::tempdir().unwrap();
-        assert_eq!(read_allow_apply(&d.path().join("missing.toml")), Ok(false));
+        f(&fx.env(&logf))
     }
 
     #[test]
     fn dry_run_plans_exactly_the_stores_and_writes_nothing() {
-        let fx = Fx::new(true, &[R1, R2, R3, R4], None);
+        let fx = Fx::new(true, &[R1, R2, R3, R4]);
         let r = req(4, 4000, [R2, R3, 0, R4, 0, 0], true);
-        let out = Applier::new().apply(&fx.env(&|_| {}, Path::new("/none")), &r);
+        let out = Applier::new().apply(&fx.env(&|_| {}), &r);
         assert!(out.ok && out.dry_run, "{out:?}");
         let plan = out.plan.unwrap();
         assert_eq!((plan.hero_type, plan.vessel_id), (4, 4000));
@@ -1025,21 +961,15 @@ mod tests {
 
     #[test]
     fn dry_run_also_works_for_universal_vessels_and_reports_old_values() {
-        let fx = Fx::new(true, &[R1], None);
-        let out = Applier::new().apply(
-            &fx.env(&|_| {}, Path::new("/none")),
-            &req(4, 19000, [R1, 0, 0, 0, 0, 0], true),
-        );
+        let fx = Fx::new(true, &[R1]);
+        let out = Applier::new().apply(&fx.env(&|_| {}), &req(4, 19000, [R1, 0, 0, 0, 0, 0], true));
         assert!(out.ok, "{out:?}");
         assert_eq!(
             out.plan.unwrap().steps[0].address,
             fx.w.universal4 + VESSEL_REC as u64 + 4
         );
         // Existing relics are shown as the old values.
-        let out = Applier::new().apply(
-            &fx.env(&|_| {}, Path::new("/none")),
-            &req(4, 4001, [0; 6], true),
-        );
+        let out = Applier::new().apply(&fx.env(&|_| {}), &req(4, 4001, [0; 6], true));
         assert_eq!(out.plan.unwrap().old_relics, [R1, 0, 0, 0, 0, 0]);
     }
 
@@ -1055,10 +985,9 @@ mod tests {
 
     #[test]
     fn the_refusal_matrix() {
-        let allow = Some("allow_apply = true\n");
         let good = [R2, 0, 0, 0, 0, 0];
         // Request: hero range, duplicates (checked before anything is read).
-        let fx = Fx::new(true, &[R1, R2], allow);
+        let fx = Fx::new(true, &[R1, R2]);
         assert!(refusal(&fx, req(0, 4000, good, true)).contains("not 1-10"));
         assert!(refusal(&fx, req(11, 4000, good, true)).contains("not 1-10"));
         assert!(refusal(&fx, req(4, 4000, [R1, R2, R1, 0, 0, 0], true)).contains("listed twice"));
@@ -1076,10 +1005,10 @@ mod tests {
             "{e}"
         );
         // No character loaded.
-        let fx2 = Fx::new(false, &[R1, R2], allow);
+        let fx2 = Fx::new(false, &[R1, R2]);
         assert!(refusal(&fx2, req(4, 4000, good, true)).contains("no loaded character"));
         // Empty inventory: not readable.
-        let fx3 = Fx::new(true, &[], allow);
+        let fx3 = Fx::new(true, &[]);
         assert!(refusal(&fx3, req(4, 4000, good, true)).contains("inventory could not be read"));
     }
 
@@ -1087,71 +1016,71 @@ mod tests {
     fn real_apply_needs_every_gate() {
         let good = [R2, 0, 0, 0, 0, 0];
         let r = req(4, 4000, good, false);
-        // No opt-in file.
-        let fx = Fx::new(true, &[R1, R2], None);
-        let e = refusal(&fx, r);
-        assert!(
-            e.contains("allow_apply = true") && e.contains("nr-mod.toml"),
-            "{e}"
-        );
-        // Opt-in file present but false / invalid.
-        for text in ["allow_apply = false", "allow_apply = maybe", ""] {
-            let fx = Fx::new(true, &[R1, R2], Some(text));
-            assert!(refusal(&fx, r).contains("allow_apply"), "{text}");
-        }
-        // Unknown config path.
-        let fx = Fx::new(true, &[R1, R2], Some("allow_apply = true"));
-        let out = Applier::new().apply(
-            &ApplyEnv {
-                config_path: None,
-                ..fx.env(&|_| {}, Path::new("/x"))
+        // Not confirmed (also what a request without the field decodes to).
+        let fx = Fx::new(true, &[R1, R2]);
+        let e = refusal(
+            &fx,
+            ApplyRequest {
+                confirmed: false,
+                ..r
             },
-            &r,
         );
-        assert!(out.error.unwrap().contains("DLL folder is unknown"));
+        assert!(e.starts_with("confirmation_required"), "{e}");
         // Guard or build gate not passed.
-        let path = fx.dir.path().join(CONFIG_FILE);
         for (g, b, word) in [(false, true, "guard"), (true, false, "build gate")] {
             let out = Applier::new().apply(
                 &ApplyEnv {
                     guard_ok: g,
                     build_ok: b,
-                    ..fx.env(&|_| {}, &path)
+                    ..fx.env(&|_| {})
                 },
                 &r,
             );
             assert!(out.error.unwrap().contains(word), "{word}");
         }
-        // A dry run does not need the opt-in file.
-        let fx = Fx::new(true, &[R1, R2], None);
+        assert!(fx.w.s.writes.borrow().is_empty());
+        // A dry run does not need the confirmation.
+        let dry = ApplyRequest {
+            confirmed: false,
+            ..req(4, 4000, good, true)
+        };
+        assert!(run(&fx, |env| Applier::new().apply(env, &dry)).ok);
+        assert!(fx.w.s.writes.borrow().is_empty());
+    }
+
+    #[test]
+    fn real_apply_is_accepted_with_confirmation() {
+        let fx = Fx::new(true, &[R1, R2]);
+        let out = run(&fx, |env| {
+            Applier::new().apply(env, &req(4, 4000, [R2, 0, 0, 0, 0, 0], false))
+        });
+        assert!(out.ok && !out.dry_run && out.undo_available, "{out:?}");
+        assert_eq!(fx.w.s.writes.borrow().len(), 7);
+    }
+
+    #[test]
+    fn undo_needs_the_confirmation_too() {
+        let fx = Fx::new(true, &[R1, R2]);
+        let mut a = Applier::new();
         assert!(
-            run(&fx, |env| Applier::new()
-                .apply(env, &req(4, 4000, good, true)))
+            run(&fx, |e| a
+                .apply(e, &req(4, 4000, [R2, 0, 0, 0, 0, 0], false)))
             .ok
         );
-        assert!(fx.w.s.writes.borrow().is_empty());
-        // The opt-in file is read at every apply, not cached.
-        let fx = Fx::new(true, &[R1, R2], Some("allow_apply = true"));
-        let mut a = Applier::new();
-        let path = fx.dir.path().join(CONFIG_FILE);
+        let writes = fx.w.s.writes.borrow().len();
+        let out = run(&fx, |e| a.undo(e, false));
         assert!(
-            a.apply(&fx.env(&|_| {}, &path), &req(4, 4000, good, false))
-                .ok
+            !out.ok && out.error.unwrap().starts_with("confirmation_required"),
+            "the snapshot is kept"
         );
-        std::fs::write(&path, "allow_apply = false").unwrap();
-        let out = a.apply(
-            &fx.env(&|_| {}, &path),
-            &ApplyRequest {
-                replace: true,
-                ..req(4, 4000, [R1, 0, 0, 0, 0, 0], false)
-            },
-        );
-        assert!(!out.ok && out.error.unwrap().contains("allow_apply"));
+        assert!(a.undo_available());
+        assert_eq!(fx.w.s.writes.borrow().len(), writes, "nothing was written");
+        assert!(run(&fx, |e| a.undo(e, true)).ok);
     }
 
     #[test]
     fn real_apply_writes_only_the_seven_fields_and_undo_restores_them() {
-        let fx = Fx::new(true, &[R1, R2, R3, R4], Some("allow_apply = true"));
+        let fx = Fx::new(true, &[R1, R2, R3, R4]);
         let before: Vec<u8> = {
             let r = fx.w.s.regions.borrow();
             r.values().flatten().copied().collect()
@@ -1196,7 +1125,7 @@ mod tests {
         );
         assert!(again.undo_available);
         // Undo restores every old value and clears the snapshot.
-        let undo = run(&fx, |env| a.undo(env));
+        let undo = run(&fx, |env| a.undo(env, true));
         assert!(undo.ok && !undo.undo_available, "{undo:?}");
         assert_eq!(fx.w.s.get32(fx.w.hero4_node + 0x2C), 4001);
         for i in 0..6 {
@@ -1205,7 +1134,7 @@ mod tests {
         let plan = undo.plan.unwrap();
         assert_eq!(plan.new_relics, [0; 6]);
         assert_eq!(plan.old_relics, [R2, R3, 0, R4, 0, 0]);
-        let nothing = run(&fx, |env| a.undo(env));
+        let nothing = run(&fx, |env| a.undo(env, true));
         assert!(!nothing.ok && nothing.error.unwrap().contains("nothing to undo"));
         // The log shows plan, old and new values.
         let log = fx.log.borrow().join("\n");
@@ -1216,7 +1145,7 @@ mod tests {
 
     #[test]
     fn replace_takes_a_new_snapshot_and_undo_goes_back_one_step() {
-        let fx = Fx::new(true, &[R1, R2, R3], Some("allow_apply = true"));
+        let fx = Fx::new(true, &[R1, R2, R3]);
         let mut a = Applier::new();
         assert!(
             run(&fx, |e| a
@@ -1228,7 +1157,7 @@ mod tests {
             ..req(4, 4000, [R2, 0, 0, 0, 0, 0], false)
         };
         assert!(run(&fx, |e| a.apply(e, &second)).ok);
-        assert!(run(&fx, |e| a.undo(e)).ok);
+        assert!(run(&fx, |e| a.undo(e, true)).ok);
         // Back to the state before the second apply (R1), not before the first.
         let base = fx.w.vessel4000 + VESSEL_REC as u64 + 4;
         assert_eq!(fx.w.s.get32(base), R1);
@@ -1236,7 +1165,7 @@ mod tests {
 
     #[test]
     fn undo_refuses_when_the_game_changed_the_vessel_since() {
-        let fx = Fx::new(true, &[R1, R2], Some("allow_apply = true"));
+        let fx = Fx::new(true, &[R1, R2]);
         let mut a = Applier::new();
         assert!(
             run(&fx, |e| a
@@ -1245,22 +1174,14 @@ mod tests {
         );
         // The player changes the vessel in game.
         fx.w.s.put32(fx.w.vessel4000 + VESSEL_REC as u64 + 4, R1);
-        let out = run(&fx, |e| a.undo(e));
+        let out = run(&fx, |e| a.undo(e, true));
         assert!(!out.ok && out.error.unwrap().contains("changed this vessel"));
         assert!(out.undo_available, "the snapshot is kept");
-        // Undo also needs the opt-in file.
-        std::fs::write(fx.dir.path().join(CONFIG_FILE), "allow_apply = false").unwrap();
-        assert!(
-            run(&fx, |e| a.undo(e))
-                .error
-                .unwrap()
-                .contains("allow_apply")
-        );
     }
 
     #[test]
     fn a_failed_store_rolls_the_earlier_ones_back() {
-        let fx = Fx::new(true, &[R1, R2, R3], Some("allow_apply = true"));
+        let fx = Fx::new(true, &[R1, R2, R3]);
         *fx.w.s.fail_write_at.borrow_mut() = Some(3);
         let mut a = Applier::new();
         let out = run(&fx, |e| {
@@ -1282,7 +1203,7 @@ mod tests {
 
     #[test]
     fn a_store_that_does_not_stick_is_detected_by_the_read_back() {
-        let fx = Fx::new(true, &[R1, R2], Some("allow_apply = true"));
+        let fx = Fx::new(true, &[R1, R2]);
         *fx.w.s.lie.borrow_mut() = true;
         let out = run(&fx, |e| {
             Applier::new().apply(e, &req(4, 4000, [R2, 0, 0, 0, 0, 0], false))

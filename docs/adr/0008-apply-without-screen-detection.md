@@ -33,3 +33,5 @@ Maintainer run, game 1.03.3.0 under me3 0.13.0 / GE-Proton11-7, character at the
 - Undo restored the previous relics. VERIFIED.
 - After applying again, saving, quitting and relaunching, the new relics were still equipped (the game persisted the change). VERIFIED (one run).
 Not checked: effect/stat refresh details, applying with the Relic Rites screen open, other heroes and vessel types (universal vessels), repeated applies.
+
+Superseded in part by [0014](0014-in-app-confirmation-replaces-allow-apply.md): the opt-in file `nr-mod.toml` (`allow_apply = true`) described above is removed; a real apply now needs a one-time confirmation in the app, carried to the mod as `confirmed = true`. The verification results above were obtained with the old opt-in file and stand for the mechanism.

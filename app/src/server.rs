@@ -23,6 +23,8 @@ const STYLE_CSS: &str = include_str!("../assets/style.css");
 const WEIGHTS_JS: &str = include_str!("../assets/weights.js");
 const LOADOUTS_JS: &str = include_str!("../assets/loadouts.js");
 const WEIGHTS_CSS: &str = include_str!("../assets/weights.css");
+const TARGETS_JS: &str = include_str!("../assets/targets.js");
+const TARGETS_CSS: &str = include_str!("../assets/targets.css");
 
 /// Largest accepted request body.
 const MAX_BODY: u64 = 64 * 1024;
@@ -192,7 +194,8 @@ fn api(state: &mut AppState, req: &HttpRequest) -> Result<Value, ApiError> {
                 None => None,
                 Some(o) if o.is_empty() || o == "all" => None,
                 Some(o) => Some(parse_objective(&o).ok_or_else(|| {
-                    bad("`objective` must be damage, survivability, support or all")
+                    bad("`objective` must be damage, survivability, support, \
+                         exploration or all")
                 })?),
             };
             let vessel = match query_param(&req.query, "vessel") {
@@ -203,8 +206,13 @@ fn api(state: &mut AppState, req: &HttpRequest) -> Result<Value, ApiError> {
                         .map_err(|_| bad("`vessel` must be a vessel id or `best`"))?,
                 ),
             };
-            state.builds_for(profile, hero, objective, vessel)
+            let target = match query_param(&req.query, "target") {
+                Some(t) if !t.is_empty() && t != "none" => Some(t),
+                _ => None,
+            };
+            state.builds_for(profile, hero, objective, vessel, target.as_deref())
         }
+        ("GET", "/api/targets") => Ok(crate::targets_api::targets_json()),
         ("GET", "/api/loadouts") => {
             let profile = profile_param(&req.query)?;
             let hero = query_param(&req.query, "hero")
@@ -221,6 +229,12 @@ fn api(state: &mut AppState, req: &HttpRequest) -> Result<Value, ApiError> {
             state.mod_apply(&body)
         }
         ("POST", "/api/mod/undo") => state.mod_undo(),
+        ("GET", "/api/mod/ack") => state.mod_ack(),
+        ("POST", "/api/mod/ack") => {
+            let body = parse_body(req)?;
+            state.mod_ack_set(&body)
+        }
+        ("DELETE", "/api/mod/ack") => state.mod_ack_delete(),
         ("GET", "/api/mod/probe") => state.mod_probe(&req.query),
         ("GET", "/api/mod/screen") => state.mod_screen(&req.query),
         ("GET", "/api/mod/screen/capture") => state.mod_screen_capture(&req.query),
@@ -233,7 +247,9 @@ fn api(state: &mut AppState, req: &HttpRequest) -> Result<Value, ApiError> {
                 .ok_or_else(|| bad("`hero` must be a hero key or a number from 1 to 10"))?;
             let objective = query_param(&req.query, "objective")
                 .and_then(|o| parse_objective(&o))
-                .ok_or_else(|| bad("`objective` must be damage, survivability or support"))?;
+                .ok_or_else(|| {
+                    bad("`objective` must be damage, survivability, support or exploration")
+                })?;
             state.weight_contributions(profile, hero, objective)
         }
         ("POST", "/api/weights/override") => {
@@ -246,10 +262,12 @@ fn api(state: &mut AppState, req: &HttpRequest) -> Result<Value, ApiError> {
             | "/api/load"
             | "/api/heroes"
             | "/api/builds"
+            | "/api/targets"
             | "/api/loadouts"
             | "/api/apply"
             | "/api/mod/apply"
             | "/api/mod/undo"
+            | "/api/mod/ack"
             | "/api/mod/probe"
             | "/api/mod/screen"
             | "/api/mod/screen/capture"
@@ -288,6 +306,8 @@ pub fn route(state: &mut AppState, req: &HttpRequest, port: u16) -> HttpResponse
         "/weights.js" => HttpResponse::asset("text/javascript; charset=utf-8", WEIGHTS_JS),
         "/loadouts.js" => HttpResponse::asset("text/javascript; charset=utf-8", LOADOUTS_JS),
         "/weights.css" => HttpResponse::asset("text/css; charset=utf-8", WEIGHTS_CSS),
+        "/targets.js" => HttpResponse::asset("text/javascript; charset=utf-8", TARGETS_JS),
+        "/targets.css" => HttpResponse::asset("text/css; charset=utf-8", TARGETS_CSS),
         _ => HttpResponse::error(&ApiError::new(404, "not_found", "not found")),
     }
 }
@@ -464,6 +484,8 @@ mod tests {
         assert_eq!(route(&mut st, &get("/style.css", ""), 7878).status, 200);
         assert_eq!(route(&mut st, &get("/weights.js", ""), 7878).status, 200);
         assert_eq!(route(&mut st, &get("/weights.css", ""), 7878).status, 200);
+        assert_eq!(route(&mut st, &get("/targets.js", ""), 7878).status, 200);
+        assert_eq!(route(&mut st, &get("/targets.css", ""), 7878).status, 200);
         assert_eq!(route(&mut st, &get("/loadouts.js", ""), 7878).status, 200);
         assert_eq!(route(&mut st, &get("/nope", ""), 7878).status, 404);
     }
@@ -536,10 +558,26 @@ mod tests {
             7878,
         );
         assert_eq!(r.status, 400);
+        let r = route(
+            &mut st,
+            &get("/api/builds", "profile=0&hero=3&target=nobody"),
+            7878,
+        );
+        assert_eq!(
+            (r.status, json(&r)["error"]["code"].clone()),
+            (400, "bad_request".into())
+        );
         let r = route(&mut st, &get("/api/builds", "profile=0&hero=3"), 7878);
         assert_eq!(
             (r.status, json(&r)["error"]["code"].clone()),
             (409, "no_game_data".into())
+        );
+        let r = route(&mut st, &get("/api/targets", ""), 7878);
+        assert_eq!(r.status, 200);
+        assert_eq!(json(&r)["targets"][0]["id"], "tricephalos");
+        assert_eq!(
+            route(&mut st, &post("/api/targets", "{}"), 7878).status,
+            405
         );
         assert_eq!(route(&mut st, &get("/api/load", ""), 7878).status, 405);
         assert_eq!(route(&mut st, &get("/api/zzz", ""), 7878).status, 404);

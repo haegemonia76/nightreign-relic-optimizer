@@ -36,7 +36,10 @@ const HEROES: [&str; 10] = [
     "scholar",
     "undertaker",
 ];
-const OBJECTIVES: [&str; 3] = ["damage", "survivability", "support"];
+const OBJECTIVES: [&str; 4] = ["damage", "survivability", "support", "exploration"];
+/// Index of the exploration objective. Its category weights live in
+/// [`EXPLORE`] (the three-column [`SPECS`] only describe the fighting objectives).
+const EXPLORATION: usize = 3;
 
 /// Hero traits (0..1) that modulate category weights.
 #[derive(Clone, Copy)]
@@ -285,7 +288,59 @@ static SPECS: &[Spec] = &[
     s("curse_stat", [0.0, 0.0, 0.0], &[]),
     s("curse_other", [0.3, 0.3, 0.3], &[]),
     s("other", [0.0, 0.0, 0.0], &[]),
+    // --- exploration only; weights of the other objectives come from the
+    // effect's pre-exploration category (see `id_weight`) ---
+    s("evergaol", [0.0, 0.0, 0.0], &[]),
 ];
+
+/// Exploration weights (themes in priority order: Evergaol and great-enemy
+/// rewards, runes and loot, stamina and poise while exploring, starting items,
+/// light survival). Categories not listed weigh 0; curse categories not listed
+/// weigh `CURSE_EXPLORE_DEFAULT`. Hero traits add to the weight.
+const CURSE_EXPLORE_DEFAULT: f64 = 0.15;
+/// (category, base weight, trait additions)
+type ExploreSpec = (&'static str, f64, &'static [(T, f64)]);
+#[rustfmt::skip]
+static EXPLORE: &[ExploreSpec] = &[
+    // (a) Evergaol / great enemy counters and rewards
+    ("evergaol", 1.0, &[]),
+    // (b) runes, item discovery, shop discounts, treasure on the map
+    ("economy", 0.9, &[]),
+    // (c) stamina and poise while exploring
+    ("stamina_recovery", 0.6, &[(T::Melee, 0.1), (T::Heavy, 0.1)]),
+    ("max_stamina", 0.5, &[(T::Melee, 0.1), (T::StEndurance, 0.1)]),
+    ("poise", 0.5, &[(T::Heavy, 0.1), (T::Guard, 0.1)]),
+    // (d) starting gear and items
+    ("start_item", 0.5, &[(T::Tool, 0.15)]),
+    ("start_tear", 0.5, &[(T::Fp, 0.1)]),
+    // (e) light survival
+    ("max_hp", 0.3, &[(T::StVigor, 0.1)]),
+    ("flask", 0.3, &[]),
+    ("hp_regen", 0.2, &[]),
+    ("stat_vigor", 0.15, &[(T::StVigor, 0.1)]),
+    ("stat_endurance", 0.2, &[(T::StEndurance, 0.1)]),
+    // hero-specific effects: small, they only exist for their own hero
+    ("hero_defense", 0.15, &[]),
+    ("hero_utility", 0.2, &[]),
+    ("hero_offense", 0.1, &[]),
+    ("hero_unknown", 0.1, &[]),
+    // curses that hurt exploring
+    ("curse_max_hp", 0.3, &[]),
+    ("curse_hp_loss", 0.3, &[]),
+    ("curse_flask", 0.3, &[]),
+    ("curse_max_stamina", 0.5, &[]),
+    ("curse_economy", 0.9, &[]),
+    ("curse_vulnerability", 0.3, &[]),
+    ("curse_nighttide", 0.3, &[]),
+];
+
+fn explore_weight(cat: &str, hero: usize) -> f64 {
+    match EXPLORE.iter().find(|(c, _, _)| *c == cat) {
+        Some((_, base, mods)) => base + mods.iter().map(|(t, d)| tr(hero, *t) * d).sum::<f64>(),
+        None if cat.starts_with("curse_") => CURSE_EXPLORE_DEFAULT,
+        None => 0.0,
+    }
+}
 
 fn spec(cat: &str) -> &'static Spec {
     SPECS
@@ -301,9 +356,15 @@ fn round2(x: f64) -> f64 {
 /// Category weight for a hero and objective (curse categories are negative).
 fn cat_weight(cat: &str, hero: usize, obj: usize) -> f64 {
     let sp = spec(cat);
-    let mut w = sp.base[obj];
-    for (t, d) in sp.mods {
-        w += tr(hero, *t) * d[obj];
+    let mut w = if obj == EXPLORATION {
+        explore_weight(cat, hero)
+    } else {
+        sp.base[obj]
+    };
+    if obj != EXPLORATION {
+        for (t, d) in sp.mods {
+            w += tr(hero, *t) * d[obj];
+        }
     }
     let w = round2(w.max(0.0));
     if cat.starts_with("curse_") {
@@ -604,6 +665,9 @@ struct Eff {
     allows: [bool; 10],
     debuff: bool,
     category: &'static str,
+    /// Category before the exploration overlay; the fighting objectives keep
+    /// weighing the effect through it.
+    legacy: &'static str,
     tier: u32,
 }
 
@@ -639,6 +703,16 @@ fn classify(e: &Eff) -> &'static str {
     rule_category(&lower).unwrap_or("other")
 }
 
+/// Effects whose meaning is an Evergaol, Night Invader or great-enemy counter
+/// or reward (addendum T8: one-shot counters). They get the `evergaol` category.
+fn is_evergaol(e: &Eff) -> bool {
+    let lower = e.base.to_lowercase();
+    !e.debuff
+        && ["evergaol", "great enemy", "night invader"]
+            .iter()
+            .any(|k| lower.contains(k))
+}
+
 /// Weight of the hero-specific stat trade-off (`improved A, reduced B`): mean
 /// of the improved stat weights minus mean of the reduced ones.
 fn trade_weight(base: &str, hero: usize, obj: usize) -> f64 {
@@ -669,12 +743,30 @@ fn curse_stat_weight(base: &str, hero: usize, obj: usize) -> f64 {
 }
 
 /// Per-id weight where the category is wrong for a specific hero.
+fn legacy_weight(e: &Eff, hero: usize, obj: usize) -> f64 {
+    let probe = Eff {
+        id: e.id,
+        name: e.name.clone(),
+        base: e.base.clone(),
+        allows: e.allows,
+        debuff: e.debuff,
+        category: e.legacy,
+        legacy: e.legacy,
+        tier: e.tier,
+    };
+    id_weight(&probe, hero, obj).unwrap_or_else(|| cat_weight(e.legacy, hero, obj))
+}
+
 fn id_weight(e: &Eff, hero: usize, obj: usize) -> Option<f64> {
     match e.category {
+        // Fighting objectives keep the weight of the pre-exploration category.
+        "evergaol" => (obj != EXPLORATION).then(|| legacy_weight(e, hero, obj)),
         "hero_stat" => e.allows[hero].then_some(trade_weight(&e.base, hero, obj)),
         "curse_stat" => Some(curse_stat_weight(&e.base, hero, obj)),
         cat @ ("weapon_attack" | "weapon_hp_restore" | "weapon_fp_restore"
-        | "weapon_set_attack" | "weapon_set_fp" | "weapon_set_hp") => {
+        | "weapon_set_attack" | "weapon_set_fp" | "weapon_set_hp")
+            if obj != EXPLORATION =>
+        {
             let class = class_of(&e.base.to_lowercase())?;
             let pref = PREFS[hero].iter().find(|(c, _)| *c == class)?.1;
             let k: [f64; 3] = match cat {
@@ -745,9 +837,14 @@ fn main() {
             allows: p.allow_heroes,
             debuff: p.is_debuff,
             category: "other",
+            legacy: "other",
             tier: 1,
         };
         e.category = classify(&e);
+        e.legacy = e.category;
+        if is_evergaol(&e) {
+            e.category = "evergaol";
+        }
         effects.push(e);
     }
     tiers(&mut effects);
@@ -801,7 +898,7 @@ fn main() {
          # data (otherwise the optimiser's effect value already carries the tier).\n\
          # Category of an effect: [effects] table, id = \"category\".\n\
          # Heroes: wylder guardian ironeye duchess raider revenant recluse executor scholar undertaker\n\
-         # Objectives: damage survivability support. Curse categories use negative weights.\n\n\
+         # Objectives: damage survivability support exploration. Curse categories use negative weights.\n\n\
          version = 1\n\n",
     );
     out.push_str("[effects]\n");
@@ -841,6 +938,20 @@ fn main() {
             default.insert(*cat, mean);
             let _ = writeln!(out, "{cat} = {}", fmt(mean));
         }
+        // `evergaol` effects keep their pre-exploration weight in the fighting
+        // objectives: a default per effect, hero entries only where it differs.
+        let mut evergaol_default: BTreeMap<i32, f64> = BTreeMap::new();
+        if o != EXPLORATION {
+            let mut block = String::new();
+            for e in effects.iter().filter(|e| e.category == "evergaol") {
+                let mean = round2((0..10).map(|h| legacy_weight(e, h, o)).sum::<f64>() / 10.0);
+                evergaol_default.insert(e.id, mean);
+                let _ = writeln!(block, "{} = {}", e.id, fmt(mean));
+            }
+            if !block.is_empty() {
+                let _ = write!(out, "\n[default.{obj}.effects]\n{block}");
+            }
+        }
         for (h, hero) in HEROES.iter().enumerate() {
             let mut cats = String::new();
             for cat in &used {
@@ -851,8 +962,12 @@ fn main() {
             }
             let mut ids = String::new();
             for e in &effects {
+                let reference = evergaol_default
+                    .get(&e.id)
+                    .copied()
+                    .unwrap_or_else(|| cat_weight(e.category, h, o));
                 if let Some(w) = id_weight(e, h, o)
-                    && (w - cat_weight(e.category, h, o)).abs() > 0.004
+                    && (w - reference).abs() > 0.004
                 {
                     let _ = writeln!(ids, "{} = {}", e.id, fmt(w));
                 }

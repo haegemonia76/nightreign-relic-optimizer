@@ -4,10 +4,12 @@
 //! - [`api`]: handler logic as plain functions over [`api::AppState`].
 //! - [`loadouts_api`]: read-only view of the vessels and presets a save holds.
 //! - [`server`]: the loopback HTTP layer and request guards.
+//! - [`targets_api`]: the Nightlord targets a Damage build can be tuned to.
 //! - [`weights_api`]: weight contributions and the user override file.
 //! - [`cli`]: command-line flags and startup.
 //! - [`session`], [`testpresets`]: terminal-only subcommands (no server).
 
+pub mod ack;
 pub mod api;
 pub mod cli;
 pub mod eac;
@@ -18,5 +20,6 @@ pub mod probe_api;
 pub mod screen_api;
 pub mod server;
 pub mod session;
+pub mod targets_api;
 pub mod testpresets;
 pub mod weights_api;

@@ -15,7 +15,7 @@ See `CONTEXT.md` and `docs/adr/`.
 
 A Rust DLL loaded by me3 as a native. With the app it can apply a build to a vessel in the running game's memory (dry run by default, undo available, nothing written to `.sl2`).
 
-**Offline, Seamless Co-op or private servers only. Never with Easy Anti-Cheat, never via `start_protected_game.exe`; ban safety cannot be guaranteed.** Install, me3 profile, opt-in, troubleshooting: `docs/mod-install.md`. Build: `docs/mod-build.md`. After a game update: `docs/mod-updates.md`.
+**Offline, Seamless Co-op or private servers only. Never with Easy Anti-Cheat, never via `start_protected_game.exe`; ban safety cannot be guaranteed.** Install, me3 profile, confirmation, troubleshooting: `docs/mod-install.md`. Build: `docs/mod-build.md`. After a game update: `docs/mod-updates.md`.
 
 ### Connecting the app and the mod
 
@@ -31,9 +31,9 @@ With the mod connected:
 
 - **Hero:** the picker takes the hero the game shows once, when the mod first connects, and labels it "(from game)". After that the selection is yours; **Use game hero** reads it again on demand.
 - **Apply in game** (next to **Add preset to save** on every build) sends the build to the mod. It is enabled only while the mod is connected and no Easy Anti-Cheat process is detected; the hero is the one chosen in the app, and you apply from the Hold with the Relic Rites screen closed (the mod does not detect screens, ADR 0008). **Dry run** makes the mod check the build and change nothing. The result states that the game path was used and that no save file was modified; `.sl2` is never modified by the app.
-- A real apply needs `allow_apply = true` in `nr-mod.toml` next to the DLL (`docs/mod-install.md`); otherwise the mod refuses and the UI says so. A timeout reads "the mod did not answer"; the UI never shows success it did not get.
+- A real apply (and undo) needs a one-time confirmation in the app that the mod may edit the running game (`mod-ack.toml` in the app's config directory, `docs/mod-install.md`); without it the app answers `confirmation_required` and does not contact the mod. Dry runs never need it. A timeout reads "the mod did not answer"; the UI never shows success it did not get.
 
-`POST /api/mod/apply` takes `{profile, hero, vessel_id, relics: [6], dry_run}` for the loaded profile, and `GET /api/state` has a `mod` object with the connection, versions, latest hero and screen, and the Easy Anti-Cheat scan.
+`POST /api/mod/apply` takes `{profile, hero, vessel_id, relics: [6], dry_run}` for the loaded profile, `GET /api/mod/ack` / `POST /api/mod/ack {accept}` / `DELETE /api/mod/ack` read, give and withdraw the confirmation, and `GET /api/state` has a `mod` object with the connection, versions, latest hero and screen, `apply_confirmed`, and the Easy Anti-Cheat scan.
 
 ## Tuning the weights
 

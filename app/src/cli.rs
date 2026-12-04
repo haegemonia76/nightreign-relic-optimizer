@@ -280,6 +280,9 @@ pub fn build_state(args: &Args, probe: Box<dyn GameProbe + Send>) -> Result<AppS
         eprintln!("weights: {e}");
     }
     let mut state = AppState::new(located, data, weights, info, probe);
+    state.modlink.ack_path = weights_path_for_stacking
+        .as_ref()
+        .map(|p| p.with_file_name(crate::ack::FILE_NAME));
     if let Some(path) = weights_path_for_stacking {
         match load_stacking(&user_stacking_path(&path)) {
             Ok(Some(table)) => {
