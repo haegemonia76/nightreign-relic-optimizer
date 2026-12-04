@@ -1305,6 +1305,7 @@ impl<R: crate::screen::AddressSpace, T: Transport> Driver<R, T> {
         if self.loaded {
             self.relics_auto_done = true;
         }
+        let started = Instant::now();
         let scan = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             crate::gaitem::scan(&self.reader, self.base, self.gaitem_slot)
         }))
@@ -1312,6 +1313,10 @@ impl<R: crate::screen::AddressSpace, T: Transport> Driver<R, T> {
             notes: vec!["relic scan panicked, see the mod log".into()],
             ..Default::default()
         });
+        let took = started.elapsed();
+        if took >= Duration::from_secs(1) {
+            (self.log)(&format!("relics: scan took {} ms", took.as_millis()));
+        }
         let key = format!(
             "{}|{}|{}|{:?}",
             scan.relics.len(),

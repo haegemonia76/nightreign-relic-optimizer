@@ -706,13 +706,25 @@ async function applyInGame(build, hero, btn, out) {
     out.replaceChildren(document.createTextNode(text), ...(extra ? [extra] : []));
   };
   try {
-    const r = await api("/api/mod/apply", {
+    const send = (replace) => api("/api/mod/apply", {
       profile: S.profile,
       hero: hero.key,
       vessel_id: build.vessel_id,
       relics: build.handles,
       dry_run: dry,
+      replace,
     });
+    let r = await send(false);
+    // The mod keeps one undo snapshot. A second real apply needs the first one
+    // to be undone or replaced; offer to replace it.
+    if (!r.ok && !dry && /can still be undone/.test(r.error || "")) {
+      if (window.confirm(
+        "An earlier in-game apply can still be undone.\n\n" +
+        "Applying this build replaces it: the earlier apply stays in the game but can no longer be undone from here. " +
+        "To keep the ability to undo it, cancel and press 'Undo last in-game apply' first.\n\nApply this build anyway?")) {
+        r = await send(true);
+      }
+    }
     const warn = r.warnings && r.warnings.length ? ` ${r.warnings.join(" ")}` : "";
     if (r.ok) {
       say("ok", (dry
