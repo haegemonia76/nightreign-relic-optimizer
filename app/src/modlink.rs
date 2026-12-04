@@ -1352,7 +1352,7 @@ mod tests {
         }
 
         fn client(path: &Path) -> Link {
-            let mut cfg = LinkConfig::new(path, "mod-1", "game-1", "hash-1");
+            let mut cfg = LinkConfig::new(vec![path.to_path_buf()], "mod-1", "game-1", "hash-1");
             cfg.tick = Duration::from_millis(5);
             Link::start_with(cfg, Quick)
         }

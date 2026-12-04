@@ -14,7 +14,6 @@ use nr_core::weights::{BASE_TOML, WeightProfile};
 use crate::api::{AppState, GameData, WeightsInfo};
 use crate::modlink::{ModLink, ModLinkConfig};
 use crate::server::LocalServer;
-use nr_proto::LINK_FILE_NAME;
 
 /// Port used when `--port` is not given.
 pub const DEFAULT_PORT: u16 = 7878;
@@ -112,7 +111,13 @@ impl Args {
 
 /// `<config dir>/nr-optimizer`, when a config dir can be found.
 fn user_config_dir(env: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
-    let base = if cfg!(windows) {
+    config_dir_for(cfg!(windows), env)
+}
+
+/// [`user_config_dir`] for an explicit platform (`%APPDATA%` on Windows,
+/// XDG on the rest), so both can be tested on any host.
+fn config_dir_for(windows: bool, env: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
+    let base = if windows {
         env("APPDATA")
     } else {
         env("XDG_CONFIG_HOME")
@@ -156,11 +161,13 @@ pub fn start_modlink(args: &Args, state: &mut AppState) {
                 link.port(),
                 path.display()
             );
-            if args.link_dir.is_none() {
+            eprintln!(
+                "mod link: the mod finds it automatically when it is in the default folder or next to nr_mod.dll"
+            );
+            if args.link_dir.is_some() || !cfg!(windows) {
                 eprintln!(
-                    "mod link: the mod reads {} from the folder of nr_mod.dll; copy the file there \
-                     or restart with --link-dir <folder of nr_mod.dll> (the file changes on every start)",
-                    LINK_FILE_NAME
+                    "mod link: a custom folder or a Wine/Proton game needs the folder of nr_mod.dll: \
+                     restart with --link-dir <folder of nr_mod.dll> (the file changes on every start)"
                 );
             }
             state.modlink.attach(link, path);
@@ -344,6 +351,8 @@ pub fn run(args: Args) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nr_proto::LINK_FILE_NAME;
+    use std::path::Path;
 
     fn parse(args: &[&str]) -> Result<Args, String> {
         Args::parse(args.iter().map(|s| s.to_string()))
@@ -376,6 +385,20 @@ mod tests {
         assert!(parse(&["--port", "70000"]).is_err());
         assert!(parse(&["--bind", "0.0.0.0"]).is_err());
         assert!(parse(&["--help"]).unwrap().help);
+    }
+
+    #[test]
+    fn link_dir_on_windows_is_appdata_nr_optimizer_mod() {
+        // The mod's second candidate is %APPDATA%\nr-optimizer\mod\nr-link.json.
+        let env =
+            |k: &str| (k == "APPDATA").then(|| PathBuf::from("C:/Users/raven/AppData/Roaming"));
+        let dir = config_dir_for(true, env).unwrap().join("mod");
+        assert_eq!(
+            dir,
+            Path::new("C:/Users/raven/AppData/Roaming/nr-optimizer/mod")
+        );
+        // Unset APPDATA: no default (the app asks for --link-dir).
+        assert_eq!(config_dir_for(true, |_| None), None);
     }
 
     #[test]

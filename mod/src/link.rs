@@ -8,9 +8,10 @@
 //! * [`Link::poll`] drains the [`AppMessage`]s received so far (`Apply` and
 //!   `Refuse`; `Welcome` and `Pong` are consumed by the link itself).
 //!
-//! The thread reads the port and token from the link file the app writes next
-//! to the DLL (`nr-link.json`, see [`nr_proto::LinkFile`]) on **every** connection
-//! attempt, so an app restart (new port, new token) is picked up. It connects
+//! The thread reads the port and token from the first usable of the candidate
+//! link files (next to the DLL, then `%APPDATA%\nr-optimizer\mod`; the most
+//! recently modified wins, a stale one falls through to the next) on **every**
+//! connection attempt, so an app restart (new port, new token) is picked up. It connects
 //! only to `127.0.0.1`: a link file naming any other address is refused. The
 //! token is a guard against other local processes poking the app, not strong
 //! authentication. Reconnects use capped exponential backoff, resets after a
@@ -26,7 +27,7 @@
 //!
 //! ```ignore
 //! let link = link::Link::start(link::LinkConfig::new(
-//!     dll_dir.join(nr_proto::LINK_FILE_NAME),
+//!     link::link_candidates(&dll_dir, appdata.as_deref()),
 //!     env!("CARGO_PKG_VERSION"),
 //!     game_version,
 //!     build_hash,
@@ -103,8 +104,8 @@ impl Sleeper for StdSleeper {
 /// Configuration of the link.
 #[derive(Debug, Clone)]
 pub struct LinkConfig {
-    /// Path of the link file written by the app.
-    pub link_path: PathBuf,
+    /// Candidate link files written by the app, see [`link_candidates`].
+    pub link_candidates: Vec<PathBuf>,
     /// Mod version sent in `Hello`.
     pub mod_version: String,
     /// Game version sent in `Hello`.
@@ -124,18 +125,21 @@ pub struct LinkConfig {
     pub ping_interval: Duration,
     /// Socket poll granularity (also the latency of queued sends).
     pub tick: Duration,
+    /// Receives the link's own log lines (which file it uses, why none works).
+    pub log: fn(&str),
 }
 
 impl LinkConfig {
-    /// Defaults: backoff 500 ms to 30 s, ping every 5 s.
+    /// Defaults: backoff 500 ms to 30 s, ping every 5 s, no logging.
+    /// `link_candidates` is searched again at every connection attempt.
     pub fn new(
-        link_path: impl Into<PathBuf>,
+        link_candidates: Vec<PathBuf>,
         mod_version: impl Into<String>,
         game_version: impl Into<String>,
         build_hash: impl Into<String>,
     ) -> Self {
         Self {
-            link_path: link_path.into(),
+            link_candidates,
             mod_version: mod_version.into(),
             game_version: game_version.into(),
             build_hash: build_hash.into(),
@@ -145,8 +149,50 @@ impl LinkConfig {
             handshake_timeout: Duration::from_secs(5),
             ping_interval: Duration::from_secs(5),
             tick: Duration::from_millis(20),
+            log: |_| {},
         }
     }
+}
+
+/// Name of the app's default link folder under `%APPDATA%` (matches the app's
+/// `<config dir>/nr-optimizer/mod`).
+const APP_LINK_SUBDIR: [&str; 2] = ["nr-optimizer", "mod"];
+
+/// Ordered candidate link files: next to the DLL, then the app's default
+/// Windows location `<appdata>\nr-optimizer\mod\nr-link.json` when `appdata`
+/// is known. Pure, no filesystem access.
+pub fn link_candidates(dll_dir: &Path, appdata: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = vec![dll_dir.join(nr_proto::LINK_FILE_NAME)];
+    if let Some(base) = appdata.filter(|p| !p.as_os_str().is_empty()) {
+        let mut p = base.to_path_buf();
+        p.extend(APP_LINK_SUBDIR);
+        p.push(nr_proto::LINK_FILE_NAME);
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// The candidates that exist as files, most recently modified first (the app
+/// rewrites its link file at every start, so the newest is the live one).
+/// Equal modification times keep the candidate order.
+pub fn existing_newest_first(candidates: &[PathBuf]) -> Vec<PathBuf> {
+    let mut found: Vec<(std::time::SystemTime, &PathBuf)> = candidates
+        .iter()
+        .filter_map(|p| {
+            let meta = std::fs::metadata(p).ok().filter(|m| m.is_file())?;
+            Some((meta.modified().unwrap_or(std::time::UNIX_EPOCH), p))
+        })
+        .collect();
+    found.sort_by_key(|f| std::cmp::Reverse(f.0));
+    found.into_iter().map(|(_, p)| p.clone()).collect()
+}
+
+/// `a, b, c` for log lines.
+pub fn describe_paths(paths: &[PathBuf]) -> String {
+    let parts: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+    parts.join(", ")
 }
 
 /// Reads and validates the link file, returning the loopback address and token.
@@ -197,6 +243,7 @@ impl Link {
             stop: stop.clone(),
             hero: None,
             screen: None,
+            last_logged: None,
         };
         let thread = std::thread::Builder::new()
             .name("nr-link".into())
@@ -270,6 +317,7 @@ struct Worker<S: Sleeper> {
     stop: Arc<AtomicBool>,
     hero: Option<ModMessage>,
     screen: Option<ModMessage>,
+    last_logged: Option<String>,
 }
 
 impl<S: Sleeper> Worker<S> {
@@ -310,8 +358,42 @@ impl<S: Sleeper> Worker<S> {
         true
     }
 
+    /// One round: tries the existing candidate link files, newest first, until
+    /// one completes the handshake. A failure before the handshake (stale file,
+    /// refused connection) falls through to the next candidate; the error kept
+    /// is the newest file's.
     fn session(&mut self, backoff: &mut Backoff) -> Result<(), String> {
-        let (addr, token) = read_link_file(&self.config.link_path)?;
+        let existing = existing_newest_first(&self.config.link_candidates);
+        let mut first_error = None;
+        for path in &existing {
+            match self.session_at(path, backoff) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    if self.connected.load(Ordering::Acquire) {
+                        return Err(e);
+                    }
+                    first_error.get_or_insert(e);
+                }
+            }
+            if self.stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+        }
+        let list = describe_paths(&self.config.link_candidates);
+        self.log_once(format!("link: no usable link file in: {list}"));
+        Err(first_error.unwrap_or_else(|| format!("link file: none of {list} exists")))
+    }
+
+    /// Logs `message` unless it is the one logged last (once per situation).
+    fn log_once(&mut self, message: String) {
+        if self.last_logged.as_deref() != Some(message.as_str()) {
+            (self.config.log)(&message);
+            self.last_logged = Some(message);
+        }
+    }
+
+    fn session_at(&mut self, path: &Path, backoff: &mut Backoff) -> Result<(), String> {
+        let (addr, token) = read_link_file(path)?;
         let mut stream = TcpStream::connect_timeout(&addr, self.config.connect_timeout)
             .map_err(|e| format!("connect {addr}: {e}"))?;
         let _ = stream.set_nodelay(true);
@@ -367,6 +449,7 @@ impl<S: Sleeper> Worker<S> {
 
         backoff.reset();
         self.connected.store(true, Ordering::Release);
+        self.log_once(format!("link: using {}", path.display()));
         if let Ok(mut g) = self.last_error.lock() {
             *g = None;
         }
@@ -479,7 +562,10 @@ mod tests {
         )
         .unwrap();
         let sleeper = FastSleeper::default();
-        let link = Link::start_with(LinkConfig::new(&p, "m", "g", "h"), sleeper.clone());
+        let link = Link::start_with(
+            LinkConfig::new(vec![p.clone()], "m", "g", "h"),
+            sleeper.clone(),
+        );
         let t0 = Instant::now();
         while sleeper.0.lock().unwrap().len() < 3 && t0.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(5));
@@ -496,6 +582,123 @@ mod tests {
                 Duration::from_secs(2)
             ]
         );
+    }
+
+    fn write_link(path: &Path, port: u16, token: &str, age_secs: u64) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, format!(r#"{{"port":{port},"token":"{token}"}}"#)).unwrap();
+        let when = std::time::SystemTime::now() - Duration::from_secs(age_secs);
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+    }
+
+    #[test]
+    fn candidates_are_dll_dir_then_appdata_and_skip_unset() {
+        let dll = Path::new("/g/mod");
+        assert_eq!(
+            link_candidates(dll, None),
+            [PathBuf::from("/g/mod/nr-link.json")]
+        );
+        assert_eq!(link_candidates(dll, Some(Path::new(""))).len(), 1);
+        let both = link_candidates(dll, Some(Path::new("/u/AppData/Roaming")));
+        assert_eq!(both[0], PathBuf::from("/g/mod/nr-link.json"));
+        assert_eq!(
+            both[1],
+            Path::new("/u/AppData/Roaming/nr-optimizer/mod/nr-link.json")
+        );
+        assert_eq!(both.len(), 2);
+    }
+
+    #[test]
+    fn selection_handles_only_a_only_b_both_and_none() {
+        let t = tempfile::tempdir().unwrap();
+        let a = t.path().join("dll").join("nr-link.json");
+        let b = t.path().join("appdata").join("nr-link.json");
+        let cands = vec![a.clone(), b.clone()];
+        assert!(existing_newest_first(&cands).is_empty());
+        write_link(&a, 1, "t", 0);
+        assert_eq!(existing_newest_first(&cands), vec![a.clone()]);
+        std::fs::remove_file(&a).unwrap();
+        write_link(&b, 1, "t", 0);
+        assert_eq!(existing_newest_first(&cands), vec![b.clone()]);
+        write_link(&a, 1, "t", 100);
+        write_link(&b, 1, "t", 10);
+        assert_eq!(existing_newest_first(&cands), [b.clone(), a.clone()]);
+        write_link(&a, 1, "t", 5);
+        assert_eq!(existing_newest_first(&cands), [a, b]);
+        // A directory with the file's name is not a candidate.
+        let d = t.path().join("dir").join("nr-link.json");
+        std::fs::create_dir_all(&d).unwrap();
+        assert!(existing_newest_first(&[d]).is_empty());
+    }
+
+    static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    #[test]
+    fn stale_newest_falls_through_to_the_live_older_file_and_logs_once() {
+        let t = tempfile::tempdir().unwrap();
+        let live = t.path().join("a").join("nr-link.json");
+        let stale = t.path().join("b").join("nr-link.json");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let dead = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        write_link(&live, port, "live-token", 100);
+        write_link(&stale, dead, "stale-token", 1);
+        let server = std::thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            let mut w = s.try_clone().unwrap();
+            let mut r = BufReader::new(s);
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            let hello = nr_proto::decode_mod(line.as_bytes()).unwrap();
+            assert!(matches!(hello, ModMessage::Hello { ref token, .. } if token == "live-token"));
+            w.write_all(
+                &nr_proto::encode(&AppMessage::Welcome {
+                    protocol: 1,
+                    app_version: "a".into(),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        let mut cfg = LinkConfig::new(vec![stale.clone(), live.clone()], "m", "g", "h");
+        cfg.log = |m| LOG.lock().unwrap().push(m.to_owned());
+        let link = Link::start(cfg);
+        let t0 = Instant::now();
+        while !link.is_connected() && t0.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(link.is_connected());
+        server.join().unwrap();
+        link.shutdown();
+        let log = LOG.lock().unwrap().clone();
+        assert_eq!(log, [format!("link: using {}", live.display())]);
+    }
+
+    #[test]
+    fn no_candidate_logs_the_list_once_and_reports_an_error() {
+        let t = tempfile::tempdir().unwrap();
+        let cands = vec![
+            t.path().join("a").join("nr-link.json"),
+            t.path().join("b").join("nr-link.json"),
+        ];
+        let sleeper = FastSleeper::default();
+        let link = Link::start_with(LinkConfig::new(cands, "m", "g", "h"), sleeper.clone());
+        let t0 = Instant::now();
+        while sleeper.0.lock().unwrap().len() < 3 && t0.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!link.is_connected());
+        assert!(link.last_error().unwrap().contains("none of"));
+        link.shutdown();
     }
 
     #[test]
@@ -540,7 +743,7 @@ mod tests {
             r.read_line(&mut line).unwrap();
             nr_proto::decode_mod(line.as_bytes()).unwrap()
         });
-        let link = Link::start(LinkConfig::new(&p, "m", "g", "h"));
+        let link = Link::start(LinkConfig::new(vec![p.clone()], "m", "g", "h"));
         let t0 = Instant::now();
         let mut got = Vec::new();
         while got.is_empty() && t0.elapsed() < Duration::from_secs(5) {

@@ -182,7 +182,12 @@ fn the_mod_connects_reports_and_answers_a_dry_run_apply() {
         );
 
         // The mod starts: the real client reads the link file the app wrote.
-        let mut cfg = LinkConfig::new(&link_file, "0.1.0-test", "1.03.3.0", "deadbeef");
+        let mut cfg = LinkConfig::new(
+            vec![link_file.clone()],
+            "0.1.0-test",
+            "1.03.3.0",
+            "deadbeef",
+        );
         cfg.backoff_base = Duration::from_millis(10);
         cfg.tick = Duration::from_millis(5);
         let client = Link::start(cfg);

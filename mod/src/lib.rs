@@ -130,19 +130,21 @@ mod entry {
             return false;
         };
         let dir = dll.parent().map(PathBuf::from).unwrap_or_default();
-        let link_path = dir.join(nr_proto::LINK_FILE_NAME);
-        let cfg = link::LinkConfig::new(
-            link_path.clone(),
+        let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
+        let candidates = link::link_candidates(&dir, appdata.as_deref());
+        let listed = link::describe_paths(&candidates);
+        let mut cfg = link::LinkConfig::new(
+            candidates,
             env!("CARGO_PKG_VERSION"),
             image.file_version().unwrap_or_default(),
             build.sha256_hex(),
         );
+        cfg.log = log::info;
         if let Ok(mut slot) = LINK.lock() {
             *slot = Some(link::Link::start(cfg));
         }
         log::info(&format!(
-            "link: started; reads {} (start nr-app with --link-dir pointing at this DLL's folder)",
-            link_path.display()
+            "link: started; looks for the link file in (newest wins): {listed}"
         ));
         // 4. Read-only memory probe; it only starts once the link exists and
         //    waits for a connected app before touching game memory.

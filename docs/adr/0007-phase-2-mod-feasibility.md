@@ -181,3 +181,5 @@ All with EAC off (me3 launch), never through the Steam Play button.
 - Cleanup: all spawned Wine/Proton processes ended (no `wineserver`, `xalia` or `winedevice` left); REA target closed; `fromsoftware-rs` clone deleted; `/tmp/modspike` kept.
 
 Superseded in part by [0014](0014-in-app-confirmation-replaces-allow-apply.md): the `nr-mod.toml` opt-in file (`allow_apply = true`) mentioned for real apply no longer exists; a one-time confirmation in the app replaces it.
+
+Superseded in part by ADR 0016: the mod no longer reads the link file only next to the DLL; it also searches the app's default Windows folder and uses the newest file.

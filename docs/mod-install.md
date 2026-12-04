@@ -30,7 +30,7 @@ The mod is a Windows DLL (`nr_mod.dll`) that me3 loads into the running game. To
    cargo xwin build --release --target x86_64-pc-windows-msvc -p nr-mod
    ```
    The result is `target/x86_64-pc-windows-msvc/release/nr_mod.dll` (details: docs/mod-build.md). On Windows the same DLL can be used; building there natively with `cargo build --release -p nr-mod` is UNVERIFIED. No prebuilt download is published by this repository.
-2. **Put it in its own folder**, for example `~/nr-mod/` (Linux) or `C:\nr-mod\` (Windows). The mod writes `nr-mod.log` there and reads `nr-link.json` from there, so the folder must be writable.
+2. **Put it in its own folder**, for example `~/nr-mod/` (Linux) or `C:\nr-mod\` (Windows). The mod writes `nr-mod.log` there (so the folder must be writable) and looks for `nr-link.json` there first (see "How the mod finds the app").
 3. **Add it to an me3 profile.** Use a copy of the profile you normally play with. The shape that works on the maintainer's machine (replace the placeholders):
    ```toml
    [[supports]]
@@ -44,11 +44,11 @@ The mod is a Windows DLL (`nr_mod.dll`) that me3 loads into the running game. To
    path = '<ABSOLUTE-PATH-TO>/nr_mod.dll'
    ```
    Use single quotes for paths so backslashes need no escaping. `load_early` and the `initializer`/`finalizer` settings are not needed; leave them out. Use the `savefile` name of the save you actually play (the `.co2` of Seamless Co-op), and keep `start_online = false`. On Linux profiles live in `~/.config/me3/profiles/`; me3's own documentation applies for the Windows location and for any other profile setting.
-4. **Start the app first**, pointing the link folder at the DLL folder:
+4. **Start the app first**:
    ```sh
-   nr-app --link-dir ~/nr-mod
+   nr-app
    ```
-   The app opens a loopback-only link (`127.0.0.1`) and writes `nr-link.json` (port and a per-run token) into that folder. The file changes at every start of the app, so start the app first, then the game. `--link-port N` fixes the port. In the app, load the save of the character you will play.
+   The app opens a loopback-only link (`127.0.0.1`) and writes `nr-link.json` (port and a per-run token) into its default folder (on Windows `%APPDATA%\nr-optimizer\mod\`, which the mod finds by itself). The file changes at every start of the app; the mod re-reads it at every connection attempt, so the order of app and game does not matter. On Linux with the game under Wine/Proton, add `--link-dir ~/nr-mod` (the DLL folder). `--link-port N` fixes the port. In the app, load the save of the character you will play.
 5. **Start the game** through me3:
    ```sh
    me3 launch --game nightreign -p <profile>
@@ -56,6 +56,19 @@ The mod is a Windows DLL (`nr_mod.dll`) that me3 loads into the running game. To
    or set the Steam launch option of Nightreign to that same command (the maintainer's setup). On Windows run the same `me3 launch` command, or use me3's own launcher with the profile.
 6. **Load your character** and enter the Roundtable Hold. The title screen is not enough: until a character is loaded the game holds defaults and the mod reports "no loaded character".
 7. **Check the header of the app.** It reads `Mod: waiting for the game`, then `Mod: connected (mod <version>, game <version>)`. If it does not connect, see Troubleshooting.
+
+## How the mod finds the app
+
+The app writes `nr-link.json` (loopback port and token) and the mod reads it. At every connection attempt the mod builds this list of candidates and uses the existing ones:
+
+1. next to `nr_mod.dll` (this is where `--link-dir <DLL folder>` puts it);
+2. `%APPDATA%\nr-optimizer\mod\nr-link.json`, the app's default folder on Windows (skipped when `APPDATA` is not set).
+
+If several exist, the **most recently modified one is tried first** (the app rewrites its file at every start, so the newest is the live one). If it is stale or refuses the connection, the mod tries the next existing candidate in the same attempt, and only then waits and retries (0.5 s, doubling, at most 30 s). The app can therefore start before or after the game. `nr-mod.log` says which one was used (`link: using <path>`) or that none worked (`link: no usable link file in: <list>`); each line is written once per change, not per retry, and the `link: started` line lists all candidates.
+
+**Linux/Proton:** the game runs in a Wine prefix whose `%APPDATA%` is not the Linux config directory the app uses (`~/.config/nr-optimizer/mod/`), so candidate 2 does not apply. Start the app with `--link-dir <DLL folder>` as before.
+
+Not verified on a real Windows machine or with a real me3 run; see docs/adr/0016-link-discovery.md.
 
 ## Confirm once in the app before the first real apply
 
@@ -88,7 +101,7 @@ Log lines are in `nr-mod.log`; app messages appear in the result text or the `Mo
 | `init: stopped, the mod stays inert` | A step refused; the lines just before say which | Read those lines |
 | `build: refused: unsupported game build (version ..., size ..., sha256 ...)` | Game updated; this build is not verified | Wait for a mod update (docs/mod-updates.md). Do not bypass. |
 | `build: cannot read ...`, `build: not a PE image` | The mod could not read the game executable | Report with the log |
-| `Mod: waiting for the game` stays | The mod has not connected: it reads `nr-link.json` from its own folder | Start the app with `--link-dir <DLL folder>` before the game; restart the game after restarting the app |
+| `Mod: waiting for the game` stays | The mod has not connected | Check the last `link:` lines in `nr-mod.log`: `link: no usable link file in: ...` means no candidate exists or none accepted the connection (see "How the mod finds the app"). Is the app running? On Linux/Proton start it with `--link-dir <DLL folder>`. The mod retries by itself, no game restart needed |
 | `Mod: link not running (...)` | The app could not open or write the link | Check the folder and port; `--link-port N` |
 | `Mod: Easy Anti-Cheat detected (...)` / `eac_detected` | An EAC process is running on the machine | Close it; use me3 only |
 | `the mod did not answer within N s` | The mod is not responding (frozen or paused game, mod inert, not connected) | See `nr-mod.log`; wait and retry |

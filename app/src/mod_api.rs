@@ -680,7 +680,7 @@ mod tests {
     impl FakeMod {
         fn start(st: &AppState, reply: Reply) -> FakeMod {
             let path = st.modlink.link_file.clone().unwrap();
-            let mut cfg = LinkConfig::new(path, "0.0.1-fake", "1.03.3.0", "ab12");
+            let mut cfg = LinkConfig::new(vec![path], "0.0.1-fake", "1.03.3.0", "ab12");
             cfg.backoff_base = Duration::from_millis(10);
             cfg.tick = Duration::from_millis(5);
             let link = Arc::new(std::sync::Mutex::new(Link::start(cfg)));

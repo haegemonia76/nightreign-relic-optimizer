@@ -53,7 +53,7 @@ fn main() -> Result<(), String> {
         target
     };
     let link = Link::start(LinkConfig::new(
-        link_file,
+        vec![link_file],
         "0.0.0-fake",
         "1.03.3.0",
         "fake-build-hash",
