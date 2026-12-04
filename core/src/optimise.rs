@@ -50,28 +50,46 @@
 //!
 //! # Stacking
 //!
+//! Evidence and status of every rule: `docs/adr/0006-effect-stacking-rules.md`
+//! (evidence tool: `core/examples/stacking_report.rs`).
+//!
 //! An effect belongs to at most one [`StackGroup`]:
 //!
 //! 1. `exclusivity_id >= 0`: [`StackGroup::Exclusive`]. At most one effect per
-//!    group counts per build (the game's "at most one per group").
-//! 2. otherwise `is_strongest_effect` with `compatibility_id >= 0`:
-//!    [`StackGroup::Strongest`]. Only the strongest effect of the compatibility
-//!    group applies.
-//! 3. otherwise the effect is ungrouped and simply adds up.
+//!    group applies at a time, whether the second one is another effect of the
+//!    group or a second copy of the same effect (27 of the 29 groups on the
+//!    reference install hold a single effect: the game's "does not stack with
+//!    itself" flag).
+//! 2. otherwise an effect that is restricted to exactly one hero
+//!    (`allow_heroes`: character-exclusive effects) or that owns a
+//!    `permanent_sp_effect_id` (a counter or permanent state that accumulates
+//!    over the run): [`StackGroup::Single`], keyed by the effect id. A second
+//!    copy of the same effect adds nothing; other tiers (other ids) do add.
+//! 3. otherwise the effect is ungrouped and simply adds up, including several
+//!    copies of the same effect id on several relics.
 //!
 //! In a group, only the **best-scoring positive** effect counts; the others
 //! count `0`. Effects whose score is `<= 0` (curses, negatively weighted
-//! effects) always count in full: stacking never hides a penalty. Identical
-//! effect ids on several relics therefore add up unless their group says
-//! otherwise.
+//! effects) always count in full: stacking never hides a penalty.
 //!
-//! Uncertainty, kept conservative: a bare `compatibility_id` is *not* treated
-//! as "does not stack". On the reference install 1128 effects share
-//! compatibility id 100 (and 182 have `-1`), and the other groups mostly list
-//! the tiers of one effect (`7000000/1/2`), which contradicts "never stacks"
-//! for the common attack/defence effects. `is_lower_value_stronger` is not
-//! used (see `value` above). All 64 effects with an exclusivity id lack the
-//! strongest flag, so the two group kinds never overlap.
+//! Not stacking rules, deliberately ignored:
+//!
+//! * `compatibility_id`: a roll-time constraint (a random relic never carries
+//!   two effects of one compatibility id; 0 of 531 relics of the reference
+//!   save do, while loadouts freely combine them). Sharing it says nothing
+//!   about effects on different relics.
+//! * `is_strongest_effect`: marks the highest tier of a tier family (74 of the
+//!   79 flagged families flag exactly their highest id). It is not a
+//!   "best of the compatibility group" rule.
+//! * `is_lower_value_stronger`: only tells which direction of a value is
+//!   better; see `value` above.
+//!
+//! The exclusive group keeps the best-scoring effect. The game keeps the one
+//! on the left-most relic (clashing effects get a red exclamation mark), so a
+//! build whose best exclusive relic is not placed first can score lower in the
+//! game than here; for single-effect groups, the bulk of them, this is moot.
+//! Whether duplicates of triggered or conditional effects stack is not
+//! readable from the params and is left at "adds up" (ADR 0006, UNKNOWN).
 //!
 //! # Ranking and distinctness
 //!
@@ -172,8 +190,8 @@ const NONE: u32 = u32::MAX;
 pub enum StackGroup {
     /// Shared `exclusivity_id`: one effect per build.
     Exclusive(i32),
-    /// Shared `compatibility_id` of effects flagged `is_strongest_effect`.
-    Strongest(i32),
+    /// The effect id of an effect that does not stack with a copy of itself.
+    Single(i32),
 }
 
 impl StackGroup {
@@ -181,8 +199,10 @@ impl StackGroup {
     pub fn of(effect: &EffectParam) -> Option<StackGroup> {
         if effect.exclusivity_id >= 0 {
             Some(StackGroup::Exclusive(effect.exclusivity_id))
-        } else if effect.is_strongest_effect && effect.compatibility_id >= 0 {
-            Some(StackGroup::Strongest(effect.compatibility_id))
+        } else if effect.permanent_sp_effect_id > 0
+            || effect.allow_heroes.iter().filter(|a| **a).count() == 1
+        {
+            Some(StackGroup::Single(effect.id))
         } else {
             None
         }
@@ -956,11 +976,11 @@ mod tests {
             4 => (0.0, None),
             5 => (4.0, Some(StackGroup::Exclusive(1))),
             6 => (3.0, Some(StackGroup::Exclusive(1))),
-            7 => (2.0, Some(StackGroup::Strongest(9))),
-            8 => (5.0, Some(StackGroup::Strongest(9))),
+            7 => (2.0, Some(StackGroup::Single(7))),
+            8 => (5.0, Some(StackGroup::Single(8))),
             9 => (-1.0, Some(StackGroup::Exclusive(2))),
             10 => (-2.0, None),
-            _ => (-3.0, Some(StackGroup::Strongest(5))),
+            _ => (-3.0, Some(StackGroup::Single(11))),
         };
         ScoredEffect {
             effect_id: id,
@@ -1426,7 +1446,7 @@ mod tests {
 
     #[test]
     fn exclusive_effects_count_once_and_negatives_always() {
-        // 5 and 6 share an exclusivity group; 11 is a curse in a Strongest group.
+        // 5 and 6 share an exclusivity group; 11 is a curse in a Single group.
         let cands = [
             relic(1, 0, false, &[5]),
             relic(2, 1, false, &[6]),
@@ -1452,6 +1472,28 @@ mod tests {
             .map(|p| p.effects[0].counted)
             .collect();
         assert_eq!(counted, [4.0, 0.0]);
+    }
+
+    #[test]
+    fn single_effects_count_once_but_other_effects_still_add() {
+        // 7 does not stack with itself: copy two adds nothing. 8 is another
+        // effect, 1 is ungrouped (copies add), 2 comes along on the same relics.
+        let cands = [
+            relic(1, 0, false, &[7]),
+            relic(2, 1, false, &[7, 1]),
+            relic(3, 0, true, &[8, 1]),
+        ];
+        let b = &best_builds(&cands, &[VESSEL], 1)[0];
+        // 2 (once) + 3 + 3 (ungrouped 1 twice) + 5.
+        assert_eq!(b.score, 13.0);
+        assert_eq!(b.filled(), 3);
+        let counted: Vec<f64> = b
+            .slots
+            .iter()
+            .flatten()
+            .flat_map(|p| p.effects.iter().map(|e| e.counted))
+            .collect();
+        assert_eq!(counted.iter().filter(|c| **c == 0.0).count(), 1);
     }
 
     #[test]
@@ -1491,13 +1533,24 @@ mod tests {
             allow_heroes: [true; 10],
         };
         assert_eq!(StackGroup::of(&e), None);
+        // Sharing a compatibility id, or being flagged strongest, is not a rule.
         e.is_strongest_effect = true;
-        assert_eq!(StackGroup::of(&e), Some(StackGroup::Strongest(100)));
+        assert_eq!(StackGroup::of(&e), None);
+        // Character-exclusive (one hero) and permanent counters count once.
+        e.allow_heroes = [false; 10];
+        e.allow_heroes[3] = true;
+        assert_eq!(StackGroup::of(&e), Some(StackGroup::Single(1)));
+        e.allow_heroes = [true; 10];
+        e.permanent_sp_effect_id = 7_000_001;
+        assert_eq!(StackGroup::of(&e), Some(StackGroup::Single(1)));
+        e.allow_heroes[0] = false;
+        e.permanent_sp_effect_id = -1;
+        assert_eq!(StackGroup::of(&e), None);
+        // An exclusivity id wins over everything else.
+        e.allow_heroes = [false; 10];
+        e.allow_heroes[3] = true;
         e.exclusivity_id = 7;
         assert_eq!(StackGroup::of(&e), Some(StackGroup::Exclusive(7)));
-        e.exclusivity_id = -1;
-        e.compatibility_id = -1;
-        assert_eq!(StackGroup::of(&e), None);
     }
 
     fn real_inputs() -> Option<(Regulation, Profile, PathBuf)> {
