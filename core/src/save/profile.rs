@@ -5,6 +5,7 @@
 //! chunk) is located by walking them. Parsing never panics; every read is
 //! bounds checked.
 
+use std::collections::HashMap;
 use thiserror::Error;
 
 /// Magic of a Profile entry (`u32` at offset 0).
@@ -43,6 +44,17 @@ const NONE_ID: u32 = 0xFFFF_FFFF;
 pub const RELIC_SLOTS: usize = 6;
 /// Real item ids from this value on are deep relics.
 pub const DEEP_RELIC_MIN_ID: u32 = 2_000_000;
+/// Item entry handle type of goods (`0xB000_0000`); the low 24 bits are the
+/// `EquipParamGoods` id.
+const GOODS_HANDLE_TYPE: u32 = 0xB000_0000;
+/// Offset of the event flag block `60000..=60999` from the end of the loadout
+/// chunk payload. Found empirically, see [`Profile::event_flag`].
+const FLAG_BLOCK_FROM_LOADOUT_END: usize = 128_522;
+/// First event flag of the decoded block and the number of flags in it.
+pub const FLAG_BLOCK_BASE: u32 = 60_000;
+const FLAG_BLOCK_FLAGS: u32 = 1000;
+/// Bytes of the flag block (one bit per flag).
+const FLAG_BLOCK_BYTES: usize = 125;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ProfileError {
@@ -150,6 +162,38 @@ impl LoadoutLayout {
     }
 }
 
+/// Whether the player owns something, as far as the save tells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Ownership {
+    /// The save shows the player owns it.
+    Owned,
+    /// The save shows the player does not own it.
+    NotOwned,
+    /// The save does not say reliably; callers should not assume either way.
+    Unknown,
+}
+
+/// What it takes to unlock one vessel, from the game's `AntiqueStandParam`
+/// (kept as plain numbers so this module does not depend on the regulation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VesselUnlock {
+    pub vessel_id: u32,
+    /// Event flag that unlocks the vessel; `0` for vessels owned from the start.
+    pub unlock_flag: u32,
+    /// Goods id of the vessel item.
+    pub goods_id: u32,
+}
+
+/// Raw ownership evidence read from a Profile entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OwnershipData {
+    /// Event flags `60000..=60999`, one bit per flag, MSB first within a byte;
+    /// `None` when the block lies outside the entry.
+    pub flag_block: Option<[u8; FLAG_BLOCK_BYTES]>,
+    /// `EquipParamGoods` ids present in the item entries, sorted.
+    pub goods: Vec<u32>,
+}
+
 /// A parsed Profile entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Profile {
@@ -162,6 +206,8 @@ pub struct Profile {
     pub layout: LoadoutLayout,
     /// Offset of the player name in the entry.
     pub name_offset: usize,
+    /// Evidence for [`Profile::vessel_ownership`].
+    pub ownership: OwnershipData,
 }
 
 struct Reader<'a> {
@@ -282,6 +328,15 @@ impl Profile {
         let entries_start = name_offset + ENTRIES_FROM_NAME + 4;
         let entries_end = entries_start + ENTRY_COUNT * ENTRY_SIZE;
         r.slice(entries_start, ENTRY_COUNT * ENTRY_SIZE, "item entries")?;
+        let mut goods = Vec::new();
+        for i in 0..ENTRY_COUNT {
+            let handle = r.u32(entries_start + i * ENTRY_SIZE, "item entry")?;
+            if handle & 0xF000_0000 == GOODS_HANDLE_TYPE {
+                goods.push(handle & 0x00FF_FFFF);
+            }
+        }
+        goods.sort_unstable();
+        goods.dedup();
 
         // Loadout chunk.
         let chunk_offset = entries_end + LOADOUT_FROM_ENTRIES_END;
@@ -314,6 +369,11 @@ impl Profile {
             return Err(ProfileError::BadLoadout("payload smaller than contents"));
         }
         let per_hero = hero_vessel_count.checked_div(hero_count).unwrap_or(0);
+
+        let flags_at = layout.payload_end() + FLAG_BLOCK_FROM_LOADOUT_END;
+        let flag_block = data
+            .get(flags_at..flags_at + FLAG_BLOCK_BYTES)
+            .map(|b| <[u8; FLAG_BLOCK_BYTES]>::try_from(b).expect("slice has the block length"));
 
         let mut heroes = Vec::with_capacity(hero_count);
         for h in 0..hero_count {
@@ -361,7 +421,76 @@ impl Profile {
             presets,
             layout,
             name_offset,
+            ownership: OwnershipData { flag_block, goods },
         })
+    }
+
+    /// State of event flag `flag`, `None` when it is outside the decoded block
+    /// `60000..=60999` or the block is absent.
+    ///
+    /// Layout (derived from two real saves, see [`Profile::vessel_ownership`]):
+    /// the block starts 128522 bytes after the end of
+    /// the loadout chunk payload, holds 1000 flags in 125 bytes, and flag
+    /// `base + n` is bit `7 - n % 8` (MSB first) of byte `n / 8`. Other flag
+    /// ranges are stored elsewhere in the game's flag array and are not decoded.
+    pub fn event_flag(&self, flag: u32) -> Option<bool> {
+        let n = flag
+            .checked_sub(FLAG_BLOCK_BASE)
+            .filter(|&n| n < FLAG_BLOCK_FLAGS)?;
+        let block = self.ownership.flag_block.as_ref()?;
+        Some(block[(n >> 3) as usize] & (0x80 >> (n & 7)) != 0)
+    }
+
+    /// Ownership of each vessel in `vessels`, keyed by vessel id.
+    ///
+    /// Rules, in order, per vessel:
+    ///
+    /// 1. `unlock_flag == 0`: the vessel is a hero's starting vessel (x000):
+    ///    [`Ownership::Owned`]. These have no item in the save.
+    /// 2. The unlock flag is in the decoded block and the block is *trusted*
+    ///    (see below): flag set is `Owned`, flag clear is `NotOwned`.
+    /// 3. Otherwise the vessel's goods item present in the item entries is
+    ///    `Owned`; absent goods cannot show non-ownership, so `Unknown`.
+    ///
+    /// The flag block sits at a fixed distance after the loadout chunk, which
+    /// held on both reference saves. To avoid trusting a misplaced block, it is
+    /// trusted only if it agrees with the goods: at least one vessel with
+    /// goods has its flag set and none has its flag clear. A vessel whose flag
+    /// is clear while its goods are present never reports `NotOwned`.
+    ///
+    /// Evidence (reference saves, 74 `AntiqueStandParam` rows, 10 starting
+    /// vessels): for the 64 other vessels, flag state equals goods presence
+    /// exactly in both saves. In the older `.sl2` 16 vessels have neither
+    /// flag nor goods (hero 5-8 vessels x005/x006, hero 9/10 x003-x006), in
+    /// the current `.co2` all 64 have both; no vessel in any loadout is
+    /// `NotOwned`.
+    pub fn vessel_ownership(&self, vessels: &[VesselUnlock]) -> HashMap<u32, Ownership> {
+        let has_goods = |g: u32| self.ownership.goods.binary_search(&g).is_ok();
+        let (mut agree, mut conflict) = (0, 0);
+        for v in vessels.iter().filter(|v| v.unlock_flag != 0) {
+            match (self.event_flag(v.unlock_flag), has_goods(v.goods_id)) {
+                (Some(true), true) => agree += 1,
+                (Some(false), true) => conflict += 1,
+                _ => {}
+            }
+        }
+        let flags_trusted = agree > 0 && conflict == 0;
+        vessels
+            .iter()
+            .map(|v| {
+                let state = if v.unlock_flag == 0 {
+                    Ownership::Owned
+                } else {
+                    match self.event_flag(v.unlock_flag).filter(|_| flags_trusted) {
+                        Some(true) => Ownership::Owned,
+                        Some(false) if !has_goods(v.goods_id) => Ownership::NotOwned,
+                        None if has_goods(v.goods_id) => Ownership::Owned,
+                        _ => Ownership::Unknown,
+                    }
+                };
+                (v.vessel_id, state)
+            })
+            .collect()
     }
 
     /// Look up an owned relic by handle.
@@ -472,7 +601,10 @@ mod tests {
         put32(&mut data, name_off + MURK_FROM_NAME, 1234);
         let entries_end = data.len();
         let chunk = entries_end + LOADOUT_FROM_ENTRIES_END;
-        data.resize(chunk + CHUNK_HEADER + 0x2C00, 0);
+        data.resize(
+            chunk + CHUNK_HEADER + 0x2C00 + FLAG_BLOCK_FROM_LOADOUT_END + FLAG_BLOCK_BYTES,
+            0,
+        );
         put16(&mut data, chunk, LOADOUT_ID);
         put16(&mut data, chunk + 2, LOADOUT_VERSION);
         put32(&mut data, chunk + 4, 0x2C00);
@@ -589,6 +721,121 @@ mod tests {
         assert_eq!(p.layout.payload_size, 0x2C00);
     }
 
+    /// Offset of the flag block of a synthetic entry.
+    fn flags_at(p: &Profile) -> usize {
+        p.layout.payload_end() + FLAG_BLOCK_FROM_LOADOUT_END
+    }
+
+    fn set_flag(data: &mut [u8], at: usize, flag: u32) {
+        let n = flag - FLAG_BLOCK_BASE;
+        data[at + (n >> 3) as usize] |= 0x80 >> (n & 7);
+    }
+
+    fn set_goods(data: &mut [u8], p: &Profile, slot: usize, goods: u32) {
+        let entries = p.name_offset + ENTRIES_FROM_NAME + 4;
+        put32(data, entries + slot * ENTRY_SIZE, GOODS_HANDLE_TYPE | goods);
+    }
+
+    fn unlock(vessel_id: u32, unlock_flag: u32, goods_id: u32) -> VesselUnlock {
+        VesselUnlock {
+            vessel_id,
+            unlock_flag,
+            goods_id,
+        }
+    }
+
+    #[test]
+    fn event_flags_are_msb_first_bits_of_the_block() {
+        let mut data = synth().data;
+        let at = flags_at(&Profile::parse(&data).unwrap());
+        for f in [60_000, 60_007, 60_008, 60_010, 60_999] {
+            set_flag(&mut data, at, f);
+        }
+        assert_eq!(data[at], 0x81);
+        assert_eq!(data[at + 1], 0xA0);
+        assert_eq!(data[at + 124], 0x01);
+        let p = Profile::parse(&data).unwrap();
+        for f in [60_000, 60_007, 60_008, 60_010, 60_999] {
+            assert_eq!(p.event_flag(f), Some(true), "{f}");
+        }
+        for f in [60_001, 60_009, 60_011, 60_998] {
+            assert_eq!(p.event_flag(f), Some(false), "{f}");
+        }
+        assert_eq!(p.event_flag(59_999), None);
+        assert_eq!(p.event_flag(61_000), None);
+        // A block cut off by the end of the entry is absent, not an error.
+        let cut = Profile::parse(&data[..at + 100]).unwrap();
+        assert_eq!(cut.event_flag(60_000), None);
+    }
+
+    #[test]
+    fn goods_are_read_from_item_entries() {
+        let mut data = synth().data;
+        let p = Profile::parse(&data).unwrap();
+        set_goods(&mut data, &p, 5, 9601);
+        set_goods(&mut data, &p, 9, 9600);
+        set_goods(&mut data, &p, 10, 9601);
+        // Another item type with a colliding low id is not goods.
+        let entries = p.name_offset + ENTRIES_FROM_NAME + 4;
+        put32(&mut data, entries + 11 * ENTRY_SIZE, 0x8000_0000 | 9700);
+        let p = Profile::parse(&data).unwrap();
+        assert_eq!(p.ownership.goods, vec![9600, 9601]);
+    }
+
+    #[test]
+    fn vessel_ownership_follows_flags_confirmed_by_goods() {
+        let mut data = synth().data;
+        let p = Profile::parse(&data).unwrap();
+        let at = flags_at(&p);
+        set_flag(&mut data, at, 60_010);
+        set_flag(&mut data, at, 60_020);
+        set_goods(&mut data, &p, 0, 9601);
+        set_goods(&mut data, &p, 1, 9602);
+        let p = Profile::parse(&data).unwrap();
+        let vessels = [
+            unlock(1000, 0, 9600),
+            unlock(1001, 60_010, 9601),
+            unlock(1002, 60_020, 9602),
+            unlock(1003, 60_030, 9700),
+            unlock(1004, 12_345, 9800),
+        ];
+        let own = p.vessel_ownership(&vessels);
+        assert_eq!(own[&1000], Ownership::Owned);
+        assert_eq!(own[&1001], Ownership::Owned);
+        assert_eq!(own[&1002], Ownership::Owned);
+        assert_eq!(own[&1003], Ownership::NotOwned);
+        // Flag outside the decoded block and no goods: not decidable.
+        assert_eq!(own[&1004], Ownership::Unknown);
+    }
+
+    #[test]
+    fn untrusted_flag_block_falls_back_to_goods_and_unknown() {
+        // Goods present but no flag set: the block disagrees (misplaced), so
+        // it must not produce `NotOwned` for anything.
+        let mut data = synth().data;
+        let p = Profile::parse(&data).unwrap();
+        set_goods(&mut data, &p, 0, 9601);
+        let p = Profile::parse(&data).unwrap();
+        let own = p.vessel_ownership(&[
+            unlock(1000, 0, 9600),
+            unlock(1001, 60_010, 9601),
+            unlock(1002, 60_020, 9602),
+        ]);
+        assert_eq!(own[&1000], Ownership::Owned);
+        assert_eq!(own[&1001], Ownership::Owned);
+        assert_eq!(own[&1002], Ownership::Unknown);
+        // A flag set for a vessel without goods while another vessel has goods
+        // but a clear flag is a conflict as well.
+        let mut data = synth().data;
+        let p = Profile::parse(&data).unwrap();
+        set_flag(&mut data, flags_at(&p), 60_020);
+        set_goods(&mut data, &p, 0, 9601);
+        let p = Profile::parse(&data).unwrap();
+        let own = p.vessel_ownership(&[unlock(1001, 60_010, 9601), unlock(1002, 60_020, 9602)]);
+        assert_eq!(own[&1001], Ownership::Owned);
+        assert_eq!(own[&1002], Ownership::Unknown);
+    }
+
     #[test]
     fn empty_and_invalid_entries() {
         let mut e = vec![0u8; 0x1000];
@@ -607,7 +854,8 @@ mod tests {
     #[test]
     fn truncated_input_errors() {
         let data = synth().data;
-        for cut in [10, STATES_START + 4, 5000, data.len() / 2, data.len() - 1] {
+        let payload_end = Profile::parse(&data).unwrap().layout.payload_end();
+        for cut in [10, STATES_START + 4, 5000, payload_end / 2, payload_end - 1] {
             assert!(
                 matches!(
                     Profile::parse(&data[..cut]),
@@ -695,6 +943,77 @@ mod tests {
                 Ok(_) | Err(ProfileError::Empty) => {}
                 Err(e) => panic!("entry {n}: {e}"),
             }
+        }
+    }
+
+    /// Real-data report (skipped unless `NR_SAVE` and `NR_GAME_DIR` are set):
+    /// vessel ownership per hero; equipped vessels are never `NotOwned`.
+    #[test]
+    fn real_save_vessel_ownership() {
+        let (Some(path), Some(game)) =
+            (std::env::var_os("NR_SAVE"), std::env::var_os("NR_GAME_DIR"))
+        else {
+            eprintln!("NR_SAVE / NR_GAME_DIR not set, skipping");
+            return;
+        };
+        let reg = crate::gamedata::regulation::Regulation::open(
+            std::path::Path::new(&game).join("regulation.bin"),
+        )
+        .unwrap();
+        let p = Profile::parse(&decrypt_entry(&std::fs::read(path).unwrap(), 0)).unwrap();
+        let unlocks: Vec<VesselUnlock> = reg
+            .vessels()
+            .map(|v| VesselUnlock {
+                vessel_id: v.id as u32,
+                unlock_flag: v.unlock_flag as u32,
+                goods_id: v.goods_id as u32,
+            })
+            .collect();
+        let own = p.vessel_ownership(&unlocks);
+        assert!(p.ownership.flag_block.is_some());
+        for h in &p.heroes {
+            let count = |s| {
+                h.vessels()
+                    .filter(|v| own.get(&v.vessel_id) == Some(&s))
+                    .count()
+            };
+            eprintln!(
+                "hero {}: {} owned, {} not owned, {} unknown of {}",
+                h.hero_type,
+                count(Ownership::Owned),
+                count(Ownership::NotOwned),
+                count(Ownership::Unknown),
+                h.vessels().count()
+            );
+            for v in h.vessels() {
+                if let Some(u) = unlocks.iter().find(|u| u.vessel_id == v.vessel_id)
+                    && u.unlock_flag == 0
+                {
+                    assert_eq!(own[&v.vessel_id], Ownership::Owned);
+                }
+                if v.relics.iter().any(|&r| r != 0) || v.vessel_id == h.cur_vessel_id {
+                    assert_ne!(
+                        own.get(&v.vessel_id),
+                        Some(&Ownership::NotOwned),
+                        "equipped vessel {} of hero {}",
+                        v.vessel_id,
+                        h.hero_type
+                    );
+                }
+            }
+        }
+        for pr in p.presets.iter().filter(|x| x.valid) {
+            assert_ne!(own.get(&pr.vessel_id), Some(&Ownership::NotOwned));
+        }
+        // Flags and goods agree on every vessel that has an unlock flag.
+        for u in unlocks.iter().filter(|u| u.unlock_flag != 0) {
+            let goods = p.ownership.goods.binary_search(&u.goods_id).is_ok();
+            assert_eq!(
+                p.event_flag(u.unlock_flag),
+                Some(goods),
+                "vessel {}",
+                u.vessel_id
+            );
         }
     }
 }

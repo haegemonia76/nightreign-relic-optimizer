@@ -148,6 +148,14 @@ fn state_load_builds_and_apply_on_a_temp_copy() {
                 .unwrap()
                 .starts_with("Effect #")
         );
+        // Only owned vessels are proposed; ownership is reported per vessel.
+        assert!(builds.iter().all(|b| b["vessel_ownership"] == "owned"));
+        let listed = b1["vessels"].as_array().unwrap();
+        assert!(!listed.is_empty());
+        assert!(listed.iter().all(|v| {
+            ["owned", "not_owned", "unknown"].contains(&v["ownership"].as_str().unwrap())
+        }));
+        assert!(b1["ownership_note"].is_null() || b1["ownership_note"].is_string());
         let t = Instant::now();
         let (_, b2) = http(port, "GET", &q, None, None);
         eprintln!("builds (cached): {:?}", t.elapsed());

@@ -197,6 +197,7 @@ async function showBuilds() {
   if (!data.hero_in_profile) {
     box.append(banner("warn", `${data.hero.name} has no loadout in this profile, so no vessels are known for it.`));
   }
+  if (data.ownership_note) box.append(banner("warn", data.ownership_note));
   if (result.builds.length === 0) {
     box.append(el("p", {
       text: "No builds: no usable vessel and relic combination was found for this hero and objective.",

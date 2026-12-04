@@ -84,10 +84,40 @@
 //! the same relic are interchangeable (the lowest `ga_handle`s are used) and the
 //! same relics in two vessels are one build (the first vessel found keeps it).
 //!
+//! # Diversity of the returned builds (issue #13)
+//!
+//! The plain top 3 under the ranking above tends to be three near-copies (one
+//! relic swapped). [`Optimiser`] therefore selects builds **greedily** under a
+//! diversity rule with limit `m` ([`Optimiser::with_max_shared`], default
+//! [`DEFAULT_MAX_SHARED`] = 4):
+//!
+//! * Build 1 is the exact optimum (ranking above).
+//! * Build `k` is the best build, in the same ranking, that is not identical
+//!   to any of the builds `1..k` and satisfies, against **each** earlier build
+//!   `j`: *it uses a different vessel, or it shares at most `m` relics with
+//!   build `j`*.
+//! * Two builds *share* as many relics as the size of the multiset
+//!   intersection of their relic signatures (colour, deep flag, effects,
+//!   curses, the same signature as in distinctness above), so two copies of
+//!   one relic are the same relic and are shared once per copy present in both.
+//!
+//! Rationale: with at most 6 relics, `m = 4` forces every alternative within a
+//! vessel to replace at least 2 relics (a one-relic swap is not an
+//! alternative), while a different vessel (other slot colours, other
+//! ownership) is a real alternative even with similar relics. This is
+//! *greedy*, not globally optimal over triples: the second build is the best
+//! compatible with the first, even if another pair would give a better third.
+//! `m >= 6` disables the overlap limit (only identical builds are excluded),
+//! which is what [`best_builds`] does.
+//!
 //! # Algorithm
 //!
 //! Exact branch and bound, per vessel, with one result list shared by all
-//! vessels so the threshold is global:
+//! vessels so the threshold is global. With diversity, one search runs per
+//! returned build (limit 1), with the earlier builds as constraints: a node is
+//! pruned as soon as its relics share more than `m` with an earlier build of
+//! the same vessel (sharing only grows along a branch), and earlier builds are
+//! never offered again. The bound below is reused unchanged:
 //!
 //! 1. Relics are merged into *classes* of identical signature (a real save has
 //!    528 signatures for 531 relics, so this mostly bounds multiplicity).
@@ -117,6 +147,10 @@ use crate::weights::{Hero, Objective, WeightProfile};
 
 /// Number of builds returned per objective.
 pub const TOP_N: usize = 3;
+
+/// Default limit of relics a returned build may share with a better returned
+/// build of the same vessel; see the module docs.
+pub const DEFAULT_MAX_SHARED: usize = 4;
 
 /// Weight used for a curse whose weight in the profile is exactly `0.0`.
 pub const DEFAULT_CURSE_WEIGHT: f64 = -1.0;
@@ -466,6 +500,8 @@ fn better(a: (f64, usize), b: (f64, usize)) -> bool {
 struct Top {
     limit: usize,
     entries: Vec<Entry>,
+    /// Keys of builds that must not be offered again.
+    forbidden: Vec<[u32; RELIC_SLOTS]>,
 }
 
 impl Top {
@@ -478,7 +514,10 @@ impl Top {
     }
 
     fn offer(&mut self, entry: Entry) {
-        if entry.filled == 0 || self.entries.iter().any(|e| e.key == entry.key) {
+        if entry.filled == 0
+            || self.entries.iter().any(|e| e.key == entry.key)
+            || self.forbidden.contains(&entry.key)
+        {
             return;
         }
         if self.prunes(entry.score, entry.filled) {
@@ -504,11 +543,33 @@ struct Search<'a> {
     stack: Stack,
     chosen: [u32; RELIC_SLOTS],
     used: Vec<u16>,
+    /// Per earlier build of this vessel: copies of each class it uses.
+    limits: Vec<Vec<u16>>,
+    /// Relics shared so far with each of `limits`.
+    shared: Vec<usize>,
+    max_shared: usize,
     top: &'a mut Top,
 }
 
 impl<'a> Search<'a> {
-    fn new(classes: &'a [Class], vessel: VesselSlots, top: &'a mut Top) -> Self {
+    fn new(
+        classes: &'a [Class],
+        vessel: VesselSlots,
+        selected: &[Entry],
+        max_shared: usize,
+        top: &'a mut Top,
+    ) -> Self {
+        let limits: Vec<Vec<u16>> = selected
+            .iter()
+            .filter(|e| e.vessel.vessel_id == vessel.vessel_id)
+            .map(|e| {
+                let mut counts = vec![0u16; classes.len()];
+                for &c in e.chosen.iter().filter(|&&c| c != NONE) {
+                    counts[c as usize] += 1;
+                }
+                counts
+            })
+            .collect();
         let runs = build_runs(classes, &vessel);
         let mut suffix_gain = vec![0.0; runs.len() + 1];
         let mut suffix_fill = vec![0; runs.len() + 1];
@@ -525,6 +586,9 @@ impl<'a> Search<'a> {
             stack: Stack::default(),
             chosen: [NONE; RELIC_SLOTS],
             used: vec![0; classes.len()],
+            shared: vec![0; limits.len()],
+            limits,
+            max_shared,
             top,
         }
     }
@@ -553,14 +617,31 @@ impl<'a> Search<'a> {
             if usize::from(self.used[item]) >= self.classes[item].members.len() {
                 continue;
             }
-            let mark = self.stack.mark();
-            let delta = self.stack.add(&self.classes[item].effects);
-            self.used[item] += 1;
-            self.chosen[self.runs[run].slots[k]] = item as u32;
-            self.dfs(run, k + 1, idx + 1, score + delta, filled + 1);
-            self.chosen[self.runs[run].slots[k]] = NONE;
-            self.used[item] -= 1;
-            self.stack.undo(mark);
+            // Sharing with an earlier build grows by one while this copy of
+            // the class is still within that build's copies.
+            let used = self.used[item];
+            let mut over = false;
+            for (limit, shared) in self.limits.iter().zip(self.shared.iter_mut()) {
+                if used < limit[item] {
+                    *shared += 1;
+                    over |= *shared > self.max_shared;
+                }
+            }
+            if !over {
+                let mark = self.stack.mark();
+                let delta = self.stack.add(&self.classes[item].effects);
+                self.used[item] += 1;
+                self.chosen[self.runs[run].slots[k]] = item as u32;
+                self.dfs(run, k + 1, idx + 1, score + delta, filled + 1);
+                self.chosen[self.runs[run].slots[k]] = NONE;
+                self.used[item] -= 1;
+                self.stack.undo(mark);
+            }
+            for (limit, shared) in self.limits.iter().zip(self.shared.iter_mut()) {
+                if used < limit[item] {
+                    *shared -= 1;
+                }
+            }
         }
         // Empty slot: the rest of the run stays empty.
         if !self.top.prunes(score + tail_gain, filled + tail_fill) {
@@ -645,25 +726,47 @@ fn materialise(classes: &[Class], entry: &Entry) -> Build {
 
 /// The `limit` best distinct builds over all `vessels`, best first.
 ///
-/// This is the exact search described in the module docs; it knows nothing of
-/// game data, only of scored candidates. Empty when `limit` is 0, there is no
-/// vessel, or no build with at least one relic exists.
+/// This is the exact search described in the module docs, without a diversity
+/// limit (only identical builds are excluded); it knows nothing of game data,
+/// only of scored candidates. Empty when `limit` is 0, there is no vessel, or
+/// no build with at least one relic exists.
 pub fn best_builds(candidates: &[Candidate], vessels: &[VesselSlots], limit: usize) -> Vec<Build> {
+    best_builds_diverse(candidates, vessels, limit, RELIC_SLOTS)
+}
+
+/// Greedy diverse selection: build 1 is the optimum, build `k` the best build
+/// that differs from builds `1..k` and, against each of them, either uses
+/// another vessel or shares at most `max_shared` relics (multiset
+/// intersection of relic signatures). See "Diversity" in the module docs.
+///
+/// `max_shared >= 6` disables the overlap limit, which equals
+/// [`best_builds`].
+pub fn best_builds_diverse(
+    candidates: &[Candidate],
+    vessels: &[VesselSlots],
+    limit: usize,
+    max_shared: usize,
+) -> Vec<Build> {
     if limit == 0 {
         return Vec::new();
     }
     let classes = build_classes(candidates);
-    let mut top = Top {
-        limit,
-        entries: Vec::new(),
-    };
-    for &vessel in vessels {
-        Search::new(&classes, vessel, &mut top).dfs(0, 0, 0, 0.0, 0);
+    let mut selected: Vec<Entry> = Vec::new();
+    for _ in 0..limit {
+        let mut top = Top {
+            limit: 1,
+            entries: Vec::new(),
+            forbidden: selected.iter().map(|e| e.key).collect(),
+        };
+        for &vessel in vessels {
+            Search::new(&classes, vessel, &selected, max_shared, &mut top).dfs(0, 0, 0, 0.0, 0);
+        }
+        match top.entries.pop() {
+            Some(entry) => selected.push(entry),
+            None => break,
+        }
     }
-    top.entries
-        .iter()
-        .map(|e| materialise(&classes, e))
-        .collect()
+    selected.iter().map(|e| materialise(&classes, e)).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -677,6 +780,7 @@ pub struct Optimiser<'a> {
     weights: &'a WeightProfile,
     value: Box<dyn Fn(u32) -> f64 + 'a>,
     owned_vessels: Option<HashSet<u32>>,
+    max_shared: usize,
 }
 
 impl<'a> Optimiser<'a> {
@@ -692,6 +796,7 @@ impl<'a> Optimiser<'a> {
             weights,
             value: Box::new(|_| 1.0),
             owned_vessels: None,
+            max_shared: DEFAULT_MAX_SHARED,
         }
     }
 
@@ -704,6 +809,14 @@ impl<'a> Optimiser<'a> {
     /// Restricts the vessels to these `AntiqueStandParam` ids.
     pub fn with_owned_vessels(mut self, owned: HashSet<u32>) -> Self {
         self.owned_vessels = Some(owned);
+        self
+    }
+
+    /// Sets how many relics a returned build may share with a better returned
+    /// build of the same vessel (default [`DEFAULT_MAX_SHARED`]); see the
+    /// module docs. `6` or more disables the limit.
+    pub fn with_max_shared(mut self, max_shared: usize) -> Self {
+        self.max_shared = max_shared;
         self
     }
 
@@ -779,12 +892,14 @@ impl<'a> Optimiser<'a> {
         out
     }
 
-    /// Top [`TOP_N`] builds for one objective over all usable vessels.
+    /// Top [`TOP_N`] builds for one objective over all usable vessels, selected
+    /// under the diversity rule.
     pub fn optimise(&self, hero: Hero, objective: Objective) -> Vec<Build> {
-        best_builds(
+        best_builds_diverse(
             &self.candidates(hero, objective),
             &self.vessels(hero),
             TOP_N,
+            self.max_shared,
         )
     }
 
@@ -795,7 +910,12 @@ impl<'a> Optimiser<'a> {
             .into_iter()
             .filter(|v| v.vessel_id == vessel_id)
             .collect();
-        best_builds(&self.candidates(hero, objective), &vessels, TOP_N)
+        best_builds_diverse(
+            &self.candidates(hero, objective),
+            &vessels,
+            TOP_N,
+            self.max_shared,
+        )
     }
 
     /// Top builds for every objective, in [`OBJECTIVES`] order.
@@ -1041,6 +1161,218 @@ mod tests {
         assert!(nonempty > 400, "generator produced too many empty cases");
     }
 
+    /// Signature multiset of a build, sorted.
+    fn build_sigs(build: &Build, cands: &[Candidate]) -> Vec<String> {
+        let mut v: Vec<String> = build
+            .slots
+            .iter()
+            .flatten()
+            .map(|p| signature(cands.iter().find(|c| c.ga_handle == p.ga_handle).unwrap()))
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// Size of the multiset intersection of two sorted lists.
+    fn shared(a: &[String], b: &[String]) -> usize {
+        let (mut i, mut j, mut n) = (0, 0, 0);
+        while i < a.len() && j < b.len() {
+            match a[i].cmp(&b[j]) {
+                std::cmp::Ordering::Less => i += 1,
+                std::cmp::Ordering::Greater => j += 1,
+                std::cmp::Ordering::Equal => {
+                    n += 1;
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        n
+    }
+
+    /// Every `(vessel, key)` build: `(vessel, key, sigs, score, filled)`.
+    type Cand = (u32, String, Vec<String>, f64, usize);
+
+    fn all_builds(cands: &[Candidate], vessels: &[VesselSlots]) -> Vec<Cand> {
+        fn rec(
+            slot: usize,
+            vessel: &VesselSlots,
+            cands: &[Candidate],
+            used: &mut Vec<usize>,
+            placed: &mut Vec<Option<usize>>,
+            out: &mut HashMap<(u32, String), Cand>,
+        ) {
+            if slot == 6 {
+                let chosen: Vec<&Candidate> = placed.iter().flatten().map(|&i| &cands[i]).collect();
+                if chosen.is_empty() {
+                    return;
+                }
+                let half = |range: std::ops::Range<usize>| {
+                    let mut v: Vec<String> = range
+                        .filter_map(|i| placed[i])
+                        .map(|i| signature(&cands[i]))
+                        .collect();
+                    v.sort();
+                    v
+                };
+                let key = format!("{}#{}", half(0..3).join("|"), half(3..6).join("|"));
+                let mut sigs: Vec<String> = chosen.iter().map(|c| signature(c)).collect();
+                sigs.sort();
+                out.insert(
+                    (vessel.vessel_id, key.clone()),
+                    (
+                        vessel.vessel_id,
+                        key,
+                        sigs,
+                        reference_score(&chosen),
+                        chosen.len(),
+                    ),
+                );
+                return;
+            }
+            placed.push(None);
+            rec(slot + 1, vessel, cands, used, placed, out);
+            placed.pop();
+            for (i, c) in cands.iter().enumerate() {
+                if used.contains(&i) || c.deep != (slot >= 3) || !colour_ok(vessel.colour(slot), c)
+                {
+                    continue;
+                }
+                used.push(i);
+                placed.push(Some(i));
+                rec(slot + 1, vessel, cands, used, placed, out);
+                placed.pop();
+                used.pop();
+            }
+        }
+        let mut out = HashMap::new();
+        for v in vessels {
+            rec(0, v, cands, &mut Vec::new(), &mut Vec::new(), &mut out);
+        }
+        out.into_values().collect()
+    }
+
+    /// Every score sequence a greedy selection can produce (ties broken any
+    /// way) under the diversity rule.
+    fn greedy_sequences(
+        all: &[Cand],
+        picked: &mut Vec<usize>,
+        limit: usize,
+        max_shared: usize,
+        seqs: &mut HashSet<Vec<(i64, usize)>>,
+    ) {
+        let ok = |i: usize| {
+            let c = &all[i];
+            picked.iter().all(|&p| {
+                let q = &all[p];
+                c.1 != q.1 && (c.0 != q.0 || shared(&c.2, &q.2) <= max_shared)
+            })
+        };
+        let mut best: Option<(f64, usize)> = None;
+        let mut ties = Vec::new();
+        if picked.len() < limit {
+            for i in (0..all.len()).filter(|&i| ok(i)) {
+                let k = (all[i].3, all[i].4);
+                match best {
+                    Some(b) if (k.0 - b.0).abs() < 1e-9 && k.1 == b.1 => ties.push(i),
+                    Some(b) if k.0 < b.0 - 1e-9 || ((k.0 - b.0).abs() < 1e-9 && k.1 < b.1) => {}
+                    _ => {
+                        best = Some(k);
+                        ties = vec![i];
+                    }
+                }
+            }
+        }
+        if ties.is_empty() {
+            seqs.insert(
+                picked
+                    .iter()
+                    .map(|&p| ((all[p].3 * 1000.0).round() as i64, all[p].4))
+                    .collect(),
+            );
+            return;
+        }
+        // Ties with the same (vessel-independent) effect are many; distinct
+        // sigs/vessel combinations are enough.
+        let mut seen = HashSet::new();
+        for i in ties {
+            if !seen.insert((all[i].0, all[i].2.clone())) {
+                continue;
+            }
+            picked.push(i);
+            greedy_sequences(all, picked, limit, max_shared, seqs);
+            picked.pop();
+        }
+    }
+
+    #[test]
+    fn diverse_selection_matches_greedy_brute_force() {
+        let mut rng = Rng(0x1234_5678_9ABC_DEF1);
+        let mut multi = 0;
+        for case in 0..150 {
+            let (cands, vessels) = random_inventory(&mut rng);
+            let all = all_builds(&cands, &vessels);
+            for max_shared in [0, 1, 2, 4, 6] {
+                let got = best_builds_diverse(&cands, &vessels, TOP_N, max_shared);
+                let mut seqs = HashSet::new();
+                greedy_sequences(&all, &mut Vec::new(), TOP_N, max_shared, &mut seqs);
+                let seq: Vec<(i64, usize)> = got
+                    .iter()
+                    .map(|b| ((b.score * 1000.0).round() as i64, b.filled()))
+                    .collect();
+                assert!(
+                    seqs.contains(&seq),
+                    "case {case} m {max_shared}: {seq:?} not in {seqs:?}"
+                );
+                // Build 1 is the exact optimum.
+                let top = best_builds(&cands, &vessels, 1);
+                assert_eq!(top.first().map(|b| b.score), got.first().map(|b| b.score));
+                // The constraint holds on every returned pair.
+                for (j, b) in got.iter().enumerate() {
+                    check_build(b, &cands, &vessels);
+                    let sb = build_sigs(b, &cands);
+                    for a in &got[..j] {
+                        assert_ne!(build_key(a, &cands), build_key(b, &cands));
+                        assert!(
+                            a.vessel_id != b.vessel_id
+                                || shared(&build_sigs(a, &cands), &sb) <= max_shared,
+                            "case {case} m {max_shared}: overlap"
+                        );
+                    }
+                }
+                multi += usize::from(got.len() > 1);
+            }
+        }
+        assert!(multi > 200, "generator rarely gave several builds");
+    }
+
+    #[test]
+    fn diversity_limit_replaces_one_relic_swaps() {
+        // Four normal relics fit, best three share most relics without a limit.
+        let v = VesselSlots {
+            vessel_id: 1,
+            normal: [4, 4, 4],
+            deep: [4, 4, 4],
+        };
+        let cands = [
+            relic(1, 0, false, &[1]),
+            relic(2, 0, false, &[1]),
+            relic(3, 0, false, &[1, 3]),
+            relic(4, 0, false, &[2]),
+            relic(5, 0, false, &[3]),
+        ];
+        let plain = best_builds_diverse(&cands, &[v], TOP_N, 6);
+        let diverse = best_builds_diverse(&cands, &[v], TOP_N, 1);
+        assert_eq!(plain[0].score, diverse[0].score);
+        for (j, b) in diverse.iter().enumerate() {
+            for a in &diverse[..j] {
+                assert!(shared(&build_sigs(a, &cands), &build_sigs(b, &cands)) <= 1);
+            }
+        }
+        let first = build_sigs(&plain[1], &cands);
+        assert!(shared(&build_sigs(&plain[0], &cands), &first) >= 2);
+    }
+
     fn relic(handle: u32, colour: u8, deep: bool, effects: &[u32]) -> Candidate {
         Candidate {
             ga_handle: handle,
@@ -1267,6 +1599,80 @@ mod tests {
             path.display(),
             started.elapsed()
         );
+    }
+
+    /// Three diverse builds per objective for three heroes: relic type names,
+    /// shared counts and timings.
+    #[test]
+    fn real_data_diverse_builds_report() {
+        let Some((reg, profile, _)) = real_inputs() else {
+            eprintln!("NR_SAVE / NR_GAME_DIR not set, skipping");
+            return;
+        };
+        let (weights, _) = WeightProfile::builtin(None).unwrap();
+        let opt = Optimiser::new(&profile, &reg, &weights);
+        let game = std::env::var_os("NR_GAME_DIR").unwrap();
+        let texts = crate::gamedata::texts::Texts::load(Path::new(&game)).unwrap();
+        let name_of = |ga: u32| {
+            let id = profile.relic(ga).unwrap().real_item_id;
+            texts
+                .relic_name(id as i32)
+                .map_or_else(|| id.to_string(), str::to_owned)
+        };
+        let started = Instant::now();
+        let mut runs = 0;
+        for hero in Hero::ALL.into_iter().take(3) {
+            for objective in OBJECTIVES {
+                let cands = opt.candidates(hero, objective);
+                let t = Instant::now();
+                let builds = opt.optimise(hero, objective);
+                let elapsed = t.elapsed();
+                assert!(!builds.is_empty());
+                let sig_of = |b: &Build| {
+                    let mut v: Vec<String> = b
+                        .slots
+                        .iter()
+                        .flatten()
+                        .map(|p| {
+                            signature(cands.iter().find(|c| c.ga_handle == p.ga_handle).unwrap())
+                        })
+                        .collect();
+                    v.sort();
+                    v
+                };
+                eprintln!("{hero:?} {objective:?} ({elapsed:?}):");
+                for (j, b) in builds.iter().enumerate() {
+                    let sb = sig_of(b);
+                    let shares: Vec<usize> = builds[..j]
+                        .iter()
+                        .map(|a| shared(&sig_of(a), &sb))
+                        .collect();
+                    for (a, n) in builds[..j].iter().zip(&shares) {
+                        assert!(
+                            a.vessel_id != b.vessel_id || *n <= DEFAULT_MAX_SHARED,
+                            "overlap {n} in one vessel"
+                        );
+                    }
+                    let names: Vec<String> = b
+                        .slots
+                        .iter()
+                        .flatten()
+                        .map(|p| name_of(p.ga_handle))
+                        .collect();
+                    eprintln!(
+                        "  #{} vessel {} score {:.2} shared with earlier {:?} relic types {}",
+                        j + 1,
+                        b.vessel_id,
+                        b.score,
+                        shares,
+                        names.join(",")
+                    );
+                }
+                runs += 1;
+            }
+        }
+        assert_eq!(runs, 9);
+        eprintln!("diverse report: {:?}", started.elapsed());
     }
 
     /// Stress with a dense synthetic weight profile (every effect of the

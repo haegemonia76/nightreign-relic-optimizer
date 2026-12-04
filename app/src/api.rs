@@ -15,7 +15,7 @@ use nr_core::locate::{GameInstall, LocateError, Located, SaveCandidate, SaveKind
 use nr_core::optimise::{Build, OBJECTIVES, Optimiser};
 use nr_core::save::apply::{ApplyError, BuildRequest, GameProbe, apply_to_file};
 use nr_core::save::container::Container;
-use nr_core::save::profile::{Profile, ProfileError, RELIC_SLOTS};
+use nr_core::save::profile::{Ownership, Profile, ProfileError, RELIC_SLOTS, VesselUnlock};
 use nr_core::weights::{Hero, Objective, WeightProfile};
 use serde_json::{Value, json};
 
@@ -164,13 +164,74 @@ pub struct AppState {
     pub loaded: Option<LoadedSave>,
 }
 
-/// The single place where the optimiser is configured.
+/// Ownership of every vessel of the regulation in `profile`.
+fn vessel_states(profile: &Profile, data: &GameData) -> HashMap<u32, Ownership> {
+    let unlocks: Vec<VesselUnlock> = data
+        .regulation
+        .vessels()
+        .map(|v| VesselUnlock {
+            vessel_id: v.id as u32,
+            unlock_flag: v.unlock_flag as u32,
+            goods_id: v.goods_id as u32,
+        })
+        .collect();
+    profile.vessel_ownership(&unlocks)
+}
+
+/// The single place where the optimiser is configured: only vessels the
+/// save shows as owned are used; `Unknown` ones are excluded (and reported
+/// by [`vessel_report`]).
 fn make_optimiser<'a>(
     profile: &'a Profile,
     data: &'a GameData,
     weights: &'a WeightProfile,
 ) -> Optimiser<'a> {
-    Optimiser::new(profile, &data.regulation, weights).with_values(data.values.as_fn())
+    let owned = vessel_states(profile, data)
+        .into_iter()
+        .filter(|&(_, state)| state == Ownership::Owned)
+        .map(|(id, _)| id)
+        .collect();
+    Optimiser::new(profile, &data.regulation, weights)
+        .with_owned_vessels(owned)
+        .with_values(data.values.as_fn())
+}
+
+fn ownership_key(state: Ownership) -> &'static str {
+    match state {
+        Ownership::Owned => "owned",
+        Ownership::NotOwned => "not_owned",
+        Ownership::Unknown => "unknown",
+    }
+}
+
+/// Vessels `hero` could use with their ownership, and a note when some are
+/// left out because ownership is unknown (`None` otherwise).
+fn vessel_report(
+    profile: &Profile,
+    data: &GameData,
+    weights: &WeightProfile,
+    hero: Hero,
+) -> (Vec<Value>, Option<String>) {
+    let states = vessel_states(profile, data);
+    let all = Optimiser::new(profile, &data.regulation, weights).vessels(hero);
+    let mut unknown = 0;
+    let vessels = all
+        .iter()
+        .map(|v| {
+            let state = states
+                .get(&v.vessel_id)
+                .copied()
+                .unwrap_or(Ownership::Unknown);
+            unknown += usize::from(state == Ownership::Unknown);
+            json!({"vessel_id": v.vessel_id, "ownership": ownership_key(state)})
+        })
+        .collect();
+    let note = (unknown > 0).then(|| {
+        format!(
+            "{unknown} vessel(s) were left out because the save does not show whether you own them."
+        )
+    });
+    (vessels, note)
 }
 
 /// Lower-case key of a hero (`"wylder"`), as used by the API and weight files.
@@ -438,7 +499,9 @@ impl AppState {
             .iter()
             .find(|lp| lp.index == profile)
             .ok_or_else(|| no_such_profile(profile))?;
+        let (vessels, ownership_note) = vessel_report(&lp.profile, data, &self.weights, hero);
         let objectives: Vec<Objective> = objective.map_or_else(|| OBJECTIVES.to_vec(), |o| vec![o]);
+        let states = vessel_states(&lp.profile, data);
         let mut results = Vec::new();
         for o in objectives {
             let key = (profile, hero, o);
@@ -452,7 +515,7 @@ impl AppState {
             let builds: Vec<Value> = cache[&key]
                 .iter()
                 .enumerate()
-                .map(|(i, b)| build_json(i + 1, b, data, &lp.profile))
+                .map(|(i, b)| build_json(i + 1, b, data, &lp.profile, &states))
                 .collect();
             results.push(json!({
                 "objective": objective_key(o),
@@ -465,6 +528,8 @@ impl AppState {
             "profile": profile,
             "hero": {"id": hero.hero_type(), "key": hero_key(hero), "name": format!("{hero:?}")},
             "hero_in_profile": lp.profile.hero(hero.hero_type()).is_some(),
+            "vessels": vessels,
+            "ownership_note": ownership_note,
             "results": results,
         }))
     }
@@ -582,7 +647,13 @@ fn effect_name(data: &GameData, effect_id: u32) -> String {
 /// JSON of one build: vessel, slot colours and per-slot relics with names,
 /// effects (curses flagged) and scores. `counted` is the score kept after the
 /// game's stacking rules; `stacked` marks an effect that does not add up.
-fn build_json(rank: usize, build: &Build, data: &GameData, profile: &Profile) -> Value {
+fn build_json(
+    rank: usize,
+    build: &Build,
+    data: &GameData,
+    profile: &Profile,
+    states: &HashMap<u32, Ownership>,
+) -> Value {
     let vessel = data.regulation.vessel(build.vessel_id as i32);
     let normal: Vec<Value> = vessel
         .map(|v| {
@@ -643,6 +714,9 @@ fn build_json(rank: usize, build: &Build, data: &GameData, profile: &Profile) ->
         "rank": rank,
         "vessel_id": build.vessel_id,
         "vessel_label": format!("Vessel #{}", build.vessel_id),
+        "vessel_ownership": ownership_key(
+            states.get(&build.vessel_id).copied().unwrap_or(Ownership::Unknown),
+        ),
         "slot_colours": {"normal": normal, "deep": deep},
         "score": build.score,
         "slots": slots,
@@ -709,6 +783,7 @@ mod tests {
                 preset_count: 0,
             },
             name_offset: 0,
+            ownership: Default::default(),
         }
     }
 
