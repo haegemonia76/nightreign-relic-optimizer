@@ -1,0 +1,195 @@
+# Effect stacking overrides (format version 1), keyed by AttachEffectParam id.
+#
+# Consulted before the data heuristic of `StackGroup::of` (core/src/optimise.rs).
+# Only ids, modes, sources and numbers; no game text. Users can layer a file with the same
+# format next to the weights override (`stacking.toml`); its entries win per id.
+#
+# mode:   once      count once per effect id (StackGroup::Single)
+#         add       copies add; overrides the exclusivity / single-hero heuristic
+#         multiply  copies multiply (product over the copies' rate field, see optimise.rs)
+# source: measured  measured in game by the maintainer (docs/adr/0011-measured-stacking.md)
+#         research  community compilations or testers (docs/adr/0006-research-addendum.md), unmeasured
+#
+# `research` entries are weaker than `measured` ones and may be wrong; fix them with a measurement.
+
+version = 1
+
+[effects]
+# Measured (docs/adr/0011-measured-stacking.md)
+7012200 = { mode = "once", source = "measured", comment = "second copy: regeneration 0.0076 vs 0.0077 of max HP per second" }
+7001100 = { mode = "add", source = "measured", comment = "4.8 HP/s with one relic, 7.2 with two" }
+7001402 = { mode = "multiply", source = "measured", comment = "weapon attack 56/59/63/67 with 0/1/2/3 copies of rate 1.06" }
+6851300 = { mode = "add", source = "measured", comment = "two copies fill the gauge 2.7x faster than one" }
+
+# Research, multiply: attack-rate tiers on the physics/magic/fire/thunder/dark rate fields (addendum T1)
+6001400 = { mode = "multiply", source = "research" }
+6001401 = { mode = "multiply", source = "research" }
+6001500 = { mode = "multiply", source = "research" }
+6001501 = { mode = "multiply", source = "research" }
+6001600 = { mode = "multiply", source = "research" }
+6001601 = { mode = "multiply", source = "research" }
+6001700 = { mode = "multiply", source = "research" }
+6001701 = { mode = "multiply", source = "research" }
+6001800 = { mode = "multiply", source = "research" }
+6001801 = { mode = "multiply", source = "research" }
+7001400 = { mode = "multiply", source = "research" }
+7001401 = { mode = "multiply", source = "research" }
+7001500 = { mode = "multiply", source = "research" }
+7001501 = { mode = "multiply", source = "research" }
+7001502 = { mode = "multiply", source = "research" }
+7001600 = { mode = "multiply", source = "research" }
+7001601 = { mode = "multiply", source = "research" }
+7001602 = { mode = "multiply", source = "research" }
+7001700 = { mode = "multiply", source = "research" }
+7001701 = { mode = "multiply", source = "research" }
+7001702 = { mode = "multiply", source = "research" }
+7001800 = { mode = "multiply", source = "research" }
+7001801 = { mode = "multiply", source = "research" }
+7001802 = { mode = "multiply", source = "research" }
+8850500 = { mode = "multiply", source = "research" }
+8850550 = { mode = "multiply", source = "research" }
+
+# Research, multiply: single-field damage-cut rates 0.9 (addendum T1)
+7002600 = { mode = "multiply", source = "research" }
+7002700 = { mode = "multiply", source = "research" }
+7002800 = { mode = "multiply", source = "research" }
+7002900 = { mode = "multiply", source = "research" }
+
+# Research, once: T2 triggered effects reported as non-stacking (7032200 and its 10001 twin, 7090000 and tier 6090000)
+7032200 = { mode = "once", source = "research" }
+10001 = { mode = "once", source = "research" }
+7090000 = { mode = "once", source = "research" }
+6090000 = { mode = "once", source = "research" }
+
+# Research, once: T2 weapon-set conditionals, rows 7080000-7082900
+7080000 = { mode = "once", source = "research" }
+7080100 = { mode = "once", source = "research" }
+7080200 = { mode = "once", source = "research" }
+7080300 = { mode = "once", source = "research" }
+7080400 = { mode = "once", source = "research" }
+7080500 = { mode = "once", source = "research" }
+7080600 = { mode = "once", source = "research" }
+7080700 = { mode = "once", source = "research" }
+7080800 = { mode = "once", source = "research" }
+7080900 = { mode = "once", source = "research" }
+7081000 = { mode = "once", source = "research" }
+7081100 = { mode = "once", source = "research" }
+7081200 = { mode = "once", source = "research" }
+7081300 = { mode = "once", source = "research" }
+7081400 = { mode = "once", source = "research" }
+7081500 = { mode = "once", source = "research" }
+7081700 = { mode = "once", source = "research" }
+7081800 = { mode = "once", source = "research" }
+7081900 = { mode = "once", source = "research" }
+7082000 = { mode = "once", source = "research" }
+7082100 = { mode = "once", source = "research" }
+7082200 = { mode = "once", source = "research" }
+7082300 = { mode = "once", source = "research" }
+7082400 = { mode = "once", source = "research" }
+7082500 = { mode = "once", source = "research" }
+7082600 = { mode = "once", source = "research" }
+7082700 = { mode = "once", source = "research" }
+7082800 = { mode = "once", source = "research" }
+7082900 = { mode = "once", source = "research" }
+
+# Research, once: T2 per-weapon-type restoration, rows 7340000-7342400 and 7350000-7352400
+7340000 = { mode = "once", source = "research" }
+7340100 = { mode = "once", source = "research" }
+7340200 = { mode = "once", source = "research" }
+7340300 = { mode = "once", source = "research" }
+7340400 = { mode = "once", source = "research" }
+7340500 = { mode = "once", source = "research" }
+7340600 = { mode = "once", source = "research" }
+7340700 = { mode = "once", source = "research" }
+7340800 = { mode = "once", source = "research" }
+7340900 = { mode = "once", source = "research" }
+7341000 = { mode = "once", source = "research" }
+7341100 = { mode = "once", source = "research" }
+7341200 = { mode = "once", source = "research" }
+7341300 = { mode = "once", source = "research" }
+7341400 = { mode = "once", source = "research" }
+7341500 = { mode = "once", source = "research" }
+7341700 = { mode = "once", source = "research" }
+7341800 = { mode = "once", source = "research" }
+7341900 = { mode = "once", source = "research" }
+7342000 = { mode = "once", source = "research" }
+7342100 = { mode = "once", source = "research" }
+7342200 = { mode = "once", source = "research" }
+7342300 = { mode = "once", source = "research" }
+7342400 = { mode = "once", source = "research" }
+7350000 = { mode = "once", source = "research" }
+7350100 = { mode = "once", source = "research" }
+7350200 = { mode = "once", source = "research" }
+7350300 = { mode = "once", source = "research" }
+7350400 = { mode = "once", source = "research" }
+7350500 = { mode = "once", source = "research" }
+7350600 = { mode = "once", source = "research" }
+7350700 = { mode = "once", source = "research" }
+7350800 = { mode = "once", source = "research" }
+7350900 = { mode = "once", source = "research" }
+7351000 = { mode = "once", source = "research" }
+7351100 = { mode = "once", source = "research" }
+7351200 = { mode = "once", source = "research" }
+7351300 = { mode = "once", source = "research" }
+7351400 = { mode = "once", source = "research" }
+7351500 = { mode = "once", source = "research" }
+7351700 = { mode = "once", source = "research" }
+7351800 = { mode = "once", source = "research" }
+7351900 = { mode = "once", source = "research" }
+7352000 = { mode = "once", source = "research" }
+7352100 = { mode = "once", source = "research" }
+7352200 = { mode = "once", source = "research" }
+7352300 = { mode = "once", source = "research" }
+7352400 = { mode = "once", source = "research" }
+
+# Research, once: T2 guard recovery 7036100, critical-hit gain 7031900
+7036100 = { mode = "once", source = "research" }
+7031900 = { mode = "once", source = "research" }
+
+# Research, once: T6 behaviour B, status-conditional attack tiers (726xxxx base, 626xxxx tiers)
+7260000 = { mode = "once", source = "research" }
+7260300 = { mode = "once", source = "research" }
+7260400 = { mode = "once", source = "research" }
+6260000 = { mode = "once", source = "research" }
+6260001 = { mode = "once", source = "research" }
+6260300 = { mode = "once", source = "research" }
+6260301 = { mode = "once", source = "research" }
+6260400 = { mode = "once", source = "research" }
+6260401 = { mode = "once", source = "research" }
+
+# Research, once: T6 behaviour B, 7030900 and tiers 6030900-6030901
+7030900 = { mode = "once", source = "research" }
+6030900 = { mode = "once", source = "research" }
+6030901 = { mode = "once", source = "research" }
+
+# Research, once: T6 behaviour B, 6600000-6600101
+6600000 = { mode = "once", source = "research" }
+6600001 = { mode = "once", source = "research" }
+6600100 = { mode = "once", source = "research" }
+6600101 = { mode = "once", source = "research" }
+
+# Research, once: T6 behaviour B, 7160000 and tier 6160000
+7160000 = { mode = "once", source = "research" }
+6160000 = { mode = "once", source = "research" }
+
+# Research, once: T6 behaviour B, unique +1 tiers 7040201 and 7100110
+7040201 = { mode = "once", source = "research" }
+7100110 = { mode = "once", source = "research" }
+
+# Research, once: T4 flat max HP/FP/stamina 7000090/7000190/7000290 and 7120900 (reported non-stacking by the maintainer)
+7000090 = { mode = "once", source = "research" }
+7000190 = { mode = "once", source = "research" }
+7000290 = { mode = "once", source = "research" }
+7120900 = { mode = "once", source = "research" }
+
+# Research, once: T7/T8 counters (permanentSpEffectId set)
+7060000 = { mode = "once", source = "research" }
+7060100 = { mode = "once", source = "research" }
+7060200 = { mode = "once", source = "research" }
+6060300 = { mode = "once", source = "research" }
+6060400 = { mode = "once", source = "research" }
+6060500 = { mode = "once", source = "research" }
+6060600 = { mode = "once", source = "research" }
+
+# Research, add: T2 reported adding
+7036000 = { mode = "add", source = "research" }

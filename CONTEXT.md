@@ -21,6 +21,9 @@ A relic that fits the deep slots of a vessel. Carries curses.
 **Effect**:
 An `AttachEffectParam` ID on a relic. Has a tier (value), a name and, possibly, stacking rules, all read from the game's own data.
 
+**Stacking table**:
+Data file `core/data/stacking.toml` mapping an effect id to `once` (a second copy adds nothing), `add` or `multiply`, with a `source` (`measured` in game, or `research`). The player can supply `stacking.toml` next to the weights override; it wins per id. Ids only, no game text. See ADR 0011.
+
 **Curse**:
 A negative effect carried by a deep relic. Scored with a negative weight.
 
@@ -38,7 +41,7 @@ A named, saved vessel-and-relics assignment stored per hero in the save (up to 1
 What a build is optimised for: damage, survivability or support. Selects a weight profile.
 
 **Weight profile**:
-Versioned TOML data file mapping effects to weights, per hero and objective (shipped base in `core/data/weights/base.toml`, a first guess to be tuned). The player can supply an override file in the same format; it is merged on top key by key and wins. Scoring is the sum of `weight x value` over effects, curses negative, with the game's stacking rules where they exist. Format (`version = 1`): `[effects]` maps an effect id to a category name; `[scale]` maps an effect id to a factor (its tier) that multiplies any weight found through the effect's category (per-effect weights are used as written); `[default.<objective>]` and `[heroes.<hero>.<objective>]` each take an `effects` table (id = weight) and a `categories` table (category = weight). Hero keys are lowercase names, objective keys `damage`, `survivability`, `support`. Lookup for a hero, objective and effect: hero effect, hero category, default effect, default category, else 0. Effect ids unknown to the game data are returned as warnings, not errors; syntax and schema errors report line and column.
+Versioned TOML data file mapping effects to weights, per hero and objective (shipped base in `core/data/weights/base.toml`, a first guess to be tuned). The player can supply an override file in the same format; it is merged on top key by key and wins. Scoring is the sum of `weight x value` over effects, curses negative, with the stacking rules: a **Stacking table** by effect id, then the data heuristic (ADR 0006, 0011); copies of a `multiply` effect multiply instead of adding. Format (`version = 1`): `[effects]` maps an effect id to a category name; `[scale]` maps an effect id to a factor (its tier) that multiplies any weight found through the effect's category (per-effect weights are used as written); `[default.<objective>]` and `[heroes.<hero>.<objective>]` each take an `effects` table (id = weight) and a `categories` table (category = weight). Hero keys are lowercase names, objective keys `damage`, `survivability`, `support`. Lookup for a hero, objective and effect: hero effect, hero category, default effect, default category, else 0. Effect ids unknown to the game data are returned as warnings, not errors; syntax and schema errors report line and column.
 
 **Profile (save)**:
 One populated entry (0-9) of a Nightreign save file; holds all heroes' relics and loadouts. The player picks which save file to work on.

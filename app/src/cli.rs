@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use nr_core::locate::{self, Env, Overrides};
 use nr_core::save::apply::{GameProbe, SystemProbe};
+use nr_core::stacking::{self, StackTable};
 use nr_core::weights::{BASE_TOML, WeightProfile};
 
 use crate::api::{AppState, GameData, WeightsInfo};
@@ -204,6 +205,26 @@ pub fn load_weights(
     (profile, info)
 }
 
+/// The stacking override file next to the weights file: `stacking.toml` in
+/// the same folder.
+pub fn user_stacking_path(weights_path: &std::path::Path) -> PathBuf {
+    weights_path.with_file_name("stacking.toml")
+}
+
+/// The shipped stacking table with the user file merged on top. `Ok(None)`
+/// when there is no file; a broken file is an error (the caller keeps the
+/// shipped table).
+pub fn load_stacking(path: &std::path::Path) -> Result<Option<StackTable>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    StackTable::load(stacking::BASE_TOML, Some(&text))
+        .map(Some)
+        .map_err(|e| format!("ignoring {}: {e}", path.display()))
+}
+
 /// Discovers files, loads game data and weights, and builds the app state.
 /// Progress goes to stderr. `probe` tells whether the game runs: the binary
 /// passes [`SystemProbe`]; tests inject their own.
@@ -241,6 +262,7 @@ pub fn build_state(args: &Args, probe: Box<dyn GameProbe + Send>) -> Result<AppS
         .clone()
         .or_else(|| user_weights_path(|k| std::env::var_os(k).map(PathBuf::from)));
     let known = data.as_ref().ok().map(GameData::effect_ids);
+    let weights_path_for_stacking = weights_path.clone();
     let (weights, info) = load_weights(known.as_ref(), weights_path);
     match &info.path {
         Some(p) => eprintln!(
@@ -257,7 +279,21 @@ pub fn build_state(args: &Args, probe: Box<dyn GameProbe + Send>) -> Result<AppS
     if let Some(e) = &info.error {
         eprintln!("weights: {e}");
     }
-    Ok(AppState::new(located, data, weights, info, probe))
+    let mut state = AppState::new(located, data, weights, info, probe);
+    if let Some(path) = weights_path_for_stacking {
+        match load_stacking(&user_stacking_path(&path)) {
+            Ok(Some(table)) => {
+                eprintln!(
+                    "stacking: user file {} merged",
+                    user_stacking_path(&path).display()
+                );
+                state.stacking = table;
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!("stacking: {e}"),
+        }
+    }
+    Ok(state)
 }
 
 /// Opens `url` in the default browser; failure is not fatal.
@@ -432,6 +468,23 @@ mod tests {
             Some("/home/u/.config/nr-optimizer/weights.toml".into())
         );
         assert_eq!(user_weights_path(env(None, None)), None);
+    }
+
+    #[test]
+    fn user_stacking_file_sits_next_to_the_weights_and_wins_per_id() {
+        use nr_core::stacking::StackMode;
+        let dir = tempfile::tempdir().unwrap();
+        let weights = dir.path().join("weights.toml");
+        let path = user_stacking_path(&weights);
+        assert_eq!(path, dir.path().join("stacking.toml"));
+        assert_eq!(load_stacking(&path), Ok(None));
+        std::fs::write(&path, "[effects]\n7001402 = { mode = \"add\" }\n").unwrap();
+        let t = load_stacking(&path).unwrap().unwrap();
+        assert_eq!(t.mode(7001402), Some(StackMode::Add));
+        // The shipped entries are still there.
+        assert_eq!(t.mode(7012200), Some(StackMode::Once));
+        std::fs::write(&path, "[effects").unwrap();
+        assert!(load_stacking(&path).is_err());
     }
 
     #[test]

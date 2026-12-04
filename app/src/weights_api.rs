@@ -572,6 +572,7 @@ mod tests {
                     base: counted,
                     counted,
                     inert: false,
+                    stack: None,
                 })
                 .collect(),
         }

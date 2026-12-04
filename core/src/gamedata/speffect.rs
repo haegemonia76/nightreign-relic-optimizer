@@ -652,6 +652,13 @@ pub struct Modifier {
 }
 
 impl Modifier {
+    /// Whether the field is a rate (neutral `1.0`) rather than an additive one.
+    pub fn is_rate(&self) -> bool {
+        MAGNITUDE_FIELDS
+            .iter()
+            .any(|(n, k)| *n == self.field && *k == Neutral::One)
+    }
+
     /// Strength of the field: percentage points for rates, points otherwise.
     pub fn strength(&self) -> f64 {
         let neutral = MAGNITUDE_FIELDS
@@ -663,6 +670,17 @@ impl Modifier {
             _ => f64::from(self.value).abs(),
         }
     }
+}
+
+/// A rate field (neutral `1.0`) of an effect and its per-copy factor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rate {
+    /// Paramdef field name, e.g. `physicsAttackRate`: the family copies of
+    /// different effects multiply in.
+    pub field: &'static str,
+    /// Raw value of the field, e.g. `1.06` for +6 % attack, `0.9` for 10 %
+    /// less damage taken. Never `1.0`.
+    pub factor: f64,
 }
 
 /// The decoded part of a `SpEffectParam` row that matters for scoring.
@@ -895,6 +913,33 @@ impl EffectValues {
             Some((base, _)) if *base > 0.0 => entry.magnitude / base,
             _ => 1.0,
         }
+    }
+
+    /// The strongest rate field behind the effect's magnitude and its raw
+    /// factor, `None` when the effect has no SpEffect rate field (additive
+    /// fields, displayed values). Ties keep the first field in row order.
+    pub fn rate(&self, effect_id: u32) -> Option<Rate> {
+        let entry = self.entries.get(&effect_id)?;
+        if entry.source != Source::SpEffect {
+            return None;
+        }
+        let mut best: Option<(f64, &Modifier)> = None;
+        for m in entry.modifiers.iter().filter(|m| m.is_rate()) {
+            let strength = m.strength();
+            if best.is_none_or(|(b, _)| strength > b) {
+                best = Some((strength, m));
+            }
+        }
+        best.map(|(_, m)| Rate {
+            field: m.field,
+            factor: f64::from(m.value),
+        })
+    }
+
+    /// [`rate`](Self::rate) as a closure, the shape `Optimiser::with_rates`
+    /// takes.
+    pub fn rate_fn(&self) -> impl Fn(u32) -> Option<Rate> + '_ {
+        move |effect_id| self.rate(effect_id)
     }
 
     /// [`value`](Self::value) as a closure, the shape `Optimiser::with_values`

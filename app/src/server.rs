@@ -454,6 +454,7 @@ mod tests {
         assert_eq!(route(&mut st, &get("/style.css", ""), 7878).status, 200);
         assert_eq!(route(&mut st, &get("/weights.js", ""), 7878).status, 200);
         assert_eq!(route(&mut st, &get("/weights.css", ""), 7878).status, 200);
+        assert_eq!(route(&mut st, &get("/loadouts.js", ""), 7878).status, 200);
         assert_eq!(route(&mut st, &get("/nope", ""), 7878).status, 404);
     }
 

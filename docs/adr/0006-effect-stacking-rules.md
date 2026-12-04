@@ -79,3 +79,7 @@ Use the stats screen (attack rating / damage negation / max HP) or a training du
 - `compatibilityId` and `isStrongestEffect` no longer influence scores. If T5 shows the flag does matter, add a group kind then.
 - The ranking never hides a positive effect without evidence (rule 8 stays at "adds up" until T2 is done), so a build that repeats a triggered effect is optimistic.
 - `StackGroup::Strongest` is removed from the public enum and replaced by `StackGroup::Single(effect_id)`.
+
+## Superseded in part by 0011
+
+`0011-measured-stacking.md` adds a per-effect table (`core/data/stacking.toml`) consulted before the rules above, multiplicative scoring for effects whose copies multiply, and the measured left-most rule (1a). The rules above remain the fallback for effect ids without a table entry.

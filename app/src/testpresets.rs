@@ -28,6 +28,7 @@ use nr_core::save::apply::{
     BuildRequest, PRESET_NAME_MAX_UNITS, RemoveOutcome, apply_builds, remove_presets,
 };
 use nr_core::save::profile::{Ownership, Profile, RELIC_SLOTS, Relic};
+use nr_core::stacking::StackTable;
 use nr_core::weights::{Hero, WeightProfile};
 
 use crate::api::{GameData, LoadedProfile, parse_save, vessel_states};
@@ -1129,7 +1130,9 @@ impl<'a> Ctx<'a> {
         for r in self.profile.relics.iter().filter(|r| self.known(r)) {
             let mut seen = HashSet::new();
             for &e in r.effects.iter().flatten().filter(|e| seen.insert(**e)) {
-                let free = self.effect(e).is_some_and(|p| StackGroup::of(p).is_none());
+                let free = self
+                    .effect(e)
+                    .is_some_and(|p| StackGroup::of(p, StackTable::builtin()).is_none());
                 if free && self.phys_rate(e).is_some() {
                     by.entry(e).or_default().push(r);
                 }
@@ -1287,7 +1290,7 @@ impl<'a> Ctx<'a> {
         let Some(p) = self.effect(id) else {
             return false;
         };
-        if StackGroup::of(p).is_some() {
+        if StackGroup::of(p, StackTable::builtin()).is_some() {
             return false;
         }
         let n = self.lex.effect_name(id).to_ascii_lowercase();

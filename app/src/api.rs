@@ -17,6 +17,7 @@ use nr_core::optimise::{Build, OBJECTIVES, Optimiser};
 use nr_core::save::apply::{ApplyError, BuildRequest, GameProbe, apply_to_file};
 use nr_core::save::container::Container;
 use nr_core::save::profile::{Ownership, Profile, ProfileError, RELIC_SLOTS, VesselUnlock};
+use nr_core::stacking::{StackMode, StackTable};
 use nr_core::weights::{Hero, Objective, WeightProfile};
 use serde_json::{Value, json};
 
@@ -161,6 +162,8 @@ pub struct AppState {
     pub weights: WeightProfile,
     /// Provenance of the weight profile.
     pub weights_info: WeightsInfo,
+    /// Stacking mode per effect id: the shipped table plus the user file.
+    pub stacking: StackTable,
     /// Tells whether the game runs. Production uses the real process list.
     pub probe: Box<dyn GameProbe + Send>,
     /// The save loaded by the last successful `/api/load`.
@@ -190,6 +193,7 @@ fn make_optimiser<'a>(
     profile: &'a Profile,
     data: &'a GameData,
     weights: &'a WeightProfile,
+    stacking: &'a StackTable,
 ) -> Optimiser<'a> {
     let owned = vessel_states(profile, data)
         .into_iter()
@@ -199,6 +203,8 @@ fn make_optimiser<'a>(
     Optimiser::new(profile, &data.regulation, weights)
         .with_owned_vessels(owned)
         .with_values(data.values.as_fn())
+        .with_rates(data.values.rate_fn())
+        .with_stacking(stacking)
 }
 
 fn ownership_key(state: Ownership) -> &'static str {
@@ -214,7 +220,7 @@ fn ownership_key(state: Ownership) -> &'static str {
 /// optimisation because ownership is unknown (`None` otherwise). Each entry
 /// has the id, the game's name, whether it is universal, the slot colours,
 /// the ownership and how many relics the save has equipped in it.
-fn vessel_report(
+pub(crate) fn vessel_report(
     profile: &Profile,
     data: &GameData,
     weights: &WeightProfile,
@@ -332,7 +338,7 @@ fn colour_label(texts: &Texts, id: i64) -> (String, bool) {
     (label, false)
 }
 
-fn colour_json(texts: &Texts, id: i64) -> Value {
+pub(crate) fn colour_json(texts: &Texts, id: i64) -> Value {
     json!({"id": id, "name": colour_name(id), "label": colour_label(texts, id).0})
 }
 
@@ -459,6 +465,7 @@ impl AppState {
             data,
             weights,
             weights_info,
+            stacking: StackTable::builtin().clone(),
             probe,
             loaded: None,
             modlink: ModIntegration::default(),
@@ -562,8 +569,11 @@ impl AppState {
                 });
                 if let Some((data, p)) = selected {
                     v["in_profile"] = json!(p.hero(hero.hero_type()).is_some());
-                    v["vessels"] =
-                        json!(make_optimiser(p, data, &self.weights).vessels(hero).len());
+                    v["vessels"] = json!(
+                        make_optimiser(p, data, &self.weights, &self.stacking)
+                            .vessels(hero)
+                            .len()
+                    );
                 }
                 v
             })
@@ -639,7 +649,7 @@ impl AppState {
             let cached = cache.contains_key(&key);
             let started = Instant::now();
             if !cached {
-                let optimiser = make_optimiser(&lp.profile, data, &self.weights);
+                let optimiser = make_optimiser(&lp.profile, data, &self.weights, &self.stacking);
                 let builds = match vessel {
                     None => optimiser.optimise(hero, o),
                     Some(id) => optimiser.optimise_vessel(hero, o, id),
@@ -796,7 +806,9 @@ fn equipped_elsewhere(profile: &Profile, hero: Hero) -> HashMap<u32, Vec<Hero>> 
 
 /// JSON of one build: vessel, slot colours and per-slot relics with names,
 /// effects (curses flagged) and scores. `counted` is the score kept after the
-/// game's stacking rules; `stacked` marks an effect that does not add up.
+/// game's stacking rules; `stacked` marks an effect that does not add up and
+/// `stack` is how copies of it combine (`add`, `once`, `multiply`, `null` for
+/// an exclusivity group or an inert effect).
 fn build_json(
     rank: usize,
     build: &Build,
@@ -843,7 +855,8 @@ fn build_json(
                         "curse": e.curse,
                         "score": e.base,
                         "counted": e.counted,
-                        "stacked": e.counted != e.base,
+                        "stacked": e.counted < e.base,
+                        "stack": e.stack.map(StackMode::as_str),
                         "inert": e.inert,
                     })
                 })
@@ -1273,6 +1286,7 @@ mod tests {
                 base: 1.0,
                 counted: 1.0,
                 inert: false,
+                stack: None,
             }],
         }
     }

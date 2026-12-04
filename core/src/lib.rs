@@ -4,4 +4,5 @@ pub mod gamedata;
 pub mod locate;
 pub mod optimise;
 pub mod save;
+pub mod stacking;
 pub mod weights;
