@@ -12,6 +12,7 @@ use nr_core::stacking::{self, StackTable};
 use nr_core::weights::{BASE_TOML, WeightProfile};
 
 use crate::api::{AppState, GameData, WeightsInfo};
+use crate::applog;
 use crate::modlink::{ModLink, ModLinkConfig};
 use crate::server::LocalServer;
 
@@ -132,6 +133,18 @@ pub fn user_weights_path(env: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBu
     Some(user_config_dir(env)?.join("weights.toml"))
 }
 
+/// The weight override file: `--weights`, else the default in the config
+/// directory.
+pub fn weights_path(args: &Args, env: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
+    args.weights.clone().or_else(|| user_weights_path(env))
+}
+
+/// `nr-app.log`, next to the weights file (so `--weights` moves it like it
+/// moves `mod-ack.toml`).
+pub fn log_path(args: &Args, env: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
+    weights_path(args, env).map(|p| p.with_file_name(crate::applog::FILE_NAME))
+}
+
 /// Where the link file goes: `--link-dir`, else `<config dir>/nr-optimizer/mod/`.
 pub fn link_dir(args: &Args, env: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
     args.link_dir
@@ -144,7 +157,7 @@ pub fn link_dir(args: &Args, env: impl Fn(&str) -> Option<PathBuf>) -> Option<Pa
 pub fn start_modlink(args: &Args, state: &mut AppState) {
     let Some(dir) = link_dir(args, |k| std::env::var_os(k).map(PathBuf::from)) else {
         let why = "no config directory for the mod link; pass --link-dir".to_owned();
-        eprintln!("mod link: {why}");
+        applog::say(&format!("mod link: {why}"));
         state.modlink.error = Some(why);
         return;
     };
@@ -156,24 +169,24 @@ pub fn start_modlink(args: &Args, state: &mut AppState) {
         .and_then(|()| ModLink::start(config).map_err(|e| e.to_string()));
     match started {
         Ok(link) => {
-            eprintln!(
+            applog::say(&format!(
                 "mod link: listening on 127.0.0.1:{}; link file {}",
                 link.port(),
                 path.display()
-            );
-            eprintln!(
-                "mod link: the mod finds it automatically when it is in the default folder or next to nr_mod.dll"
+            ));
+            applog::say(
+                "mod link: the mod finds it automatically when it is in the default folder or next to nr_mod.dll",
             );
             if args.link_dir.is_some() || !cfg!(windows) {
-                eprintln!(
+                applog::say(
                     "mod link: a custom folder or a Wine/Proton game needs the folder of nr_mod.dll: \
-                     restart with --link-dir <folder of nr_mod.dll> (the file changes on every start)"
+                     restart with --link-dir <folder of nr_mod.dll> (the file changes on every start)",
                 );
             }
             state.modlink.attach(link, path);
         }
         Err(why) => {
-            eprintln!("mod link: not started: {why}");
+            applog::say(&format!("mod link: not started: {why}"));
             state.modlink.error = Some(why);
         }
     }
@@ -248,34 +261,34 @@ pub fn build_state(args: &Args, probe: Box<dyn GameProbe + Send>) -> Result<AppS
     )
     .map_err(|e| e.to_string())?;
     match &located.game {
-        Some(g) => eprintln!("install: {}", g.game_dir.display()),
-        None => eprintln!("install: not found (use --game-dir)"),
+        Some(g) => applog::say(&format!("install: {}", g.game_dir.display())),
+        None => applog::say("install: not found (use --game-dir)"),
     }
-    eprintln!("saves found: {}", located.saves.len());
+    applog::say(&format!("saves found: {}", located.saves.len()));
+    for s in &located.saves {
+        applog::info(&format!("save: {} ({:?})", s.path.display(), s.kind));
+    }
 
     let data = match &located.game {
         Some(game) => {
-            eprintln!("loading game data (a few seconds)...");
+            applog::say("loading game data (a few seconds)...");
             let started = Instant::now();
             let data = GameData::load(game);
             match &data {
-                Ok(_) => eprintln!("game data loaded in {:.1?}", started.elapsed()),
-                Err(e) => eprintln!("game data unavailable: {e}"),
+                Ok(_) => applog::say(&format!("game data loaded in {:.1?}", started.elapsed())),
+                Err(e) => applog::warn(&format!("game data unavailable: {e}")),
             }
             data
         }
         None => Err("no Nightreign install found; pass --game-dir".to_owned()),
     };
 
-    let weights_path = args
-        .weights
-        .clone()
-        .or_else(|| user_weights_path(|k| std::env::var_os(k).map(PathBuf::from)));
+    let weights_path = weights_path(args, |k| std::env::var_os(k).map(PathBuf::from));
     let known = data.as_ref().ok().map(GameData::effect_ids);
     let weights_path_for_stacking = weights_path.clone();
     let (weights, info) = load_weights(known.as_ref(), weights_path);
     match &info.path {
-        Some(p) => eprintln!(
+        Some(p) => applog::say(&format!(
             "weights: built-in profile; user override file {} ({})",
             p.display(),
             if info.user_file_loaded {
@@ -283,10 +296,11 @@ pub fn build_state(args: &Args, probe: Box<dyn GameProbe + Send>) -> Result<AppS
             } else {
                 "not used"
             }
-        ),
-        None => eprintln!("weights: built-in profile; no config directory for an override"),
+        )),
+        None => applog::say("weights: built-in profile; no config directory for an override"),
     }
     if let Some(e) = &info.error {
+        applog::warn(&format!("weights: {e}"));
         eprintln!("weights: {e}");
     }
     let mut state = AppState::new(located, data, weights, info, probe);
@@ -296,14 +310,17 @@ pub fn build_state(args: &Args, probe: Box<dyn GameProbe + Send>) -> Result<AppS
     if let Some(path) = weights_path_for_stacking {
         match load_stacking(&user_stacking_path(&path)) {
             Ok(Some(table)) => {
-                eprintln!(
+                applog::say(&format!(
                     "stacking: user file {} merged",
                     user_stacking_path(&path).display()
-                );
+                ));
                 state.stacking = table;
             }
             Ok(None) => {}
-            Err(e) => eprintln!("stacking: {e}"),
+            Err(e) => {
+                applog::warn(&format!("stacking: {e}"));
+                eprintln!("stacking: {e}");
+            }
         }
     }
     Ok(state)
@@ -328,18 +345,66 @@ pub fn open_browser(url: &str) {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     if cmd.spawn().is_err() {
+        applog::warn(&format!("could not open a browser; open {url} yourself"));
         eprintln!("could not open a browser; open {url} yourself");
     }
 }
 
+/// The first log lines: version, OS, executable, flags and resolved paths.
+fn log_startup(args: &Args) {
+    let env = |k: &str| std::env::var_os(k).map(PathBuf::from);
+    let show = |p: &Option<PathBuf>| {
+        p.as_ref()
+            .map_or_else(|| "-".to_owned(), |p| p.display().to_string())
+    };
+    applog::info(&format!(
+        "nightreign-relic-optimizer {} started, os={} {}, exe={}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        std::env::current_exe().map_or_else(|_| "?".to_owned(), |p| p.display().to_string()),
+    ));
+    applog::info(&format!(
+        "args: port={} game_dir={} save={} weights={} link_dir={} link_port={} no_open={}",
+        args.port,
+        show(&args.game_dir),
+        show(&args.save),
+        show(&args.weights),
+        show(&args.link_dir),
+        args.link_port,
+        args.no_open
+    ));
+    applog::info(&format!(
+        "paths: config_dir={} weights={} log={} link_dir={}",
+        show(&user_config_dir(env)),
+        show(&weights_path(args, env)),
+        show(&log_path(args, env)),
+        show(&link_dir(args, env)),
+    ));
+}
+
 /// Runs the app until the process is killed.
 pub fn run(args: Args) -> Result<(), String> {
-    let mut state = build_state(&args, Box::new(SystemProbe))?;
+    let env = |k: &str| std::env::var_os(k).map(PathBuf::from);
+    applog::init(log_path(&args, env));
+    log_startup(&args);
+    let mut state = match build_state(&args, Box::new(SystemProbe)) {
+        Ok(s) => s,
+        Err(e) => {
+            applog::warn(&format!("startup failed: {e}"));
+            return Err(e);
+        }
+    };
     start_modlink(&args, &mut state);
-    let server = LocalServer::bind(args.port)
-        .map_err(|e| format!("cannot listen on 127.0.0.1:{}: {e}", args.port))?;
+    let server = LocalServer::bind(args.port).map_err(|e| {
+        let why = format!("cannot listen on 127.0.0.1:{}: {e}", args.port);
+        applog::warn(&why);
+        why
+    })?;
     let url = format!("http://127.0.0.1:{}/", server.port());
-    eprintln!("serving {url} (loopback only); press Ctrl+C to stop");
+    applog::say(&format!(
+        "serving {url} (loopback only); press Ctrl+C to stop"
+    ));
     if !args.no_open {
         open_browser(&url);
     }
@@ -535,5 +600,25 @@ mod tests {
         let (w, info) = load_weights(None, Some(path));
         assert!(!info.user_file_loaded && info.error.is_some());
         assert_eq!(w.weight(Hero::Wylder, Objective::Damage, 7), 0.0);
+    }
+
+    #[test]
+    fn log_file_sits_next_to_the_weights_file_like_the_ack() {
+        let env = |k: &str| (k == "HOME").then(|| PathBuf::from("/home/u"));
+        let args = Args::parse(Vec::<String>::new()).unwrap();
+        assert_eq!(
+            log_path(&args, env),
+            Some(PathBuf::from("/home/u/.config/nr-optimizer/nr-app.log"))
+        );
+        let args = Args::parse(["--weights".to_owned(), "/w/my.toml".to_owned()]).unwrap();
+        assert_eq!(
+            log_path(&args, env),
+            Some(PathBuf::from("/w/nr-app.log")),
+            "--weights moves it"
+        );
+        assert_eq!(
+            log_path(&Args::parse(Vec::<String>::new()).unwrap(), |_| None),
+            None
+        );
     }
 }

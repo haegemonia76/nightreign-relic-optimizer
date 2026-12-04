@@ -10,12 +10,13 @@
 use std::io::{self, Read};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tiny_http::{Header, Method, Response};
 
 use crate::api::{ApiError, AppState, parse_hero, parse_objective};
+use crate::applog::{self, Level};
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
 const APP_JS: &str = include_str!("../assets/app.js");
@@ -171,6 +172,7 @@ fn api(state: &mut AppState, req: &HttpRequest) -> Result<Value, ApiError> {
     let bad = |m: &str| ApiError::new(400, "bad_request", m);
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/state") => Ok(state.state()),
+        ("GET", "/api/diagnostics") => Ok(state.diagnostics()),
         ("POST", "/api/load") => {
             let body = parse_body(req)?;
             let path = body
@@ -259,6 +261,7 @@ fn api(state: &mut AppState, req: &HttpRequest) -> Result<Value, ApiError> {
         (
             _,
             "/api/state"
+            | "/api/diagnostics"
             | "/api/load"
             | "/api/heroes"
             | "/api/builds"
@@ -284,9 +287,55 @@ fn api(state: &mut AppState, req: &HttpRequest) -> Result<Value, ApiError> {
     }
 }
 
-/// Routes one request against `state`. `port` is the port this server listens
-/// on, used by the request guards.
+/// A GET that the UI polls: logged only when it fails or is slow.
+const SLOW_POLL: Duration = Duration::from_secs(1);
+
+/// The log line of one finished request, or `None` when it is not logged:
+/// only `/api/*` is, and the polled GETs (`/api/state`, `/api/mod/*`) only
+/// when they fail (status 400 and up) or take a second or more. Paths only:
+/// query strings and bodies are never logged.
+pub fn request_log_line(
+    method: &str,
+    path: &str,
+    status: u16,
+    took: Duration,
+) -> Option<(Level, String)> {
+    if !path.starts_with("/api/") {
+        return None;
+    }
+    let polled = method == "GET" && (path == "/api/state" || path.starts_with("/api/mod/"));
+    if polled && status < 400 && took < SLOW_POLL {
+        return None;
+    }
+    let level = if status >= 400 {
+        Level::Warn
+    } else {
+        Level::Info
+    };
+    Some((
+        level,
+        format!(
+            "http: {method} {path} -> {status} in {} ms",
+            took.as_millis()
+        ),
+    ))
+}
+
+/// Routes one request against `state` and logs it (see
+/// [`request_log_line`]). `port` is the port this server listens on, used by
+/// the request guards.
 pub fn route(state: &mut AppState, req: &HttpRequest, port: u16) -> HttpResponse {
+    let started = Instant::now();
+    let resp = route_inner(state, req, port);
+    if let Some((level, line)) =
+        request_log_line(&req.method, &req.path, resp.status, started.elapsed())
+    {
+        applog::log(level, &line);
+    }
+    resp
+}
+
+fn route_inner(state: &mut AppState, req: &HttpRequest, port: u16) -> HttpResponse {
     if let Err(e) = guard(req, port) {
         return HttpResponse::error(&e);
     }
@@ -677,5 +726,69 @@ mod tests {
         let mut foreign = post("/api/mod/apply", body);
         foreign.host = Some("evil.example".into());
         assert_eq!(route(&mut st, &foreign, 7878).status, 403);
+    }
+
+    #[test]
+    fn request_log_lines_skip_assets_and_quiet_polls() {
+        let ms = Duration::from_millis;
+        assert_eq!(request_log_line("GET", "/app.js", 200, ms(1)), None);
+        assert_eq!(request_log_line("GET", "/api/state", 200, ms(999)), None);
+        assert_eq!(request_log_line("GET", "/api/mod/probe", 200, ms(5)), None);
+        // Slow or failing polls are logged.
+        assert_eq!(
+            request_log_line("GET", "/api/state", 200, ms(1000)),
+            Some((Level::Info, "http: GET /api/state -> 200 in 1000 ms".into()))
+        );
+        assert_eq!(
+            request_log_line("GET", "/api/mod/probe", 409, ms(3)),
+            Some((
+                Level::Warn,
+                "http: GET /api/mod/probe -> 409 in 3 ms".into()
+            ))
+        );
+        // Writes and other endpoints always are; the query is never logged.
+        assert_eq!(
+            request_log_line("POST", "/api/mod/apply", 200, ms(12)),
+            Some((
+                Level::Info,
+                "http: POST /api/mod/apply -> 200 in 12 ms".into()
+            ))
+        );
+        assert_eq!(
+            request_log_line("GET", "/api/builds", 200, ms(1)),
+            Some((Level::Info, "http: GET /api/builds -> 200 in 1 ms".into()))
+        );
+    }
+
+    #[test]
+    fn diagnostics_is_a_read_only_get_with_the_documented_shape() {
+        let mut st = state();
+        let req = |method: &str| HttpRequest {
+            method: method.into(),
+            path: "/api/diagnostics".into(),
+            host: Some("127.0.0.1:7878".into()),
+            content_type: Some("application/json".into()),
+            ..HttpRequest::default()
+        };
+        let r = route(&mut st, &req("GET"), 7878);
+        assert_eq!(r.status, 200);
+        let v: Value = serde_json::from_slice(&r.body).unwrap();
+        for key in [
+            "app_version",
+            "os",
+            "install_dir",
+            "config_dir",
+            "log",
+            "link",
+            "mod",
+            "recent_log",
+        ] {
+            assert!(v.get(key).is_some(), "missing {key}: {v}");
+        }
+        assert_eq!(v["app_version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(v["mod"]["connected"], false);
+        assert!(v["recent_log"].is_array());
+        assert!(v["link"]["files"].as_array().unwrap().is_empty());
+        assert_eq!(route(&mut st, &req("POST"), 7878).status, 405);
     }
 }

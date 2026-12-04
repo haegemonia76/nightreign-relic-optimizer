@@ -40,10 +40,14 @@ use nr_proto::{
 };
 use serde::Serialize;
 
+use crate::applog;
+
 /// Consecutive undecodable lines after which a connection is closed.
 const MAX_CONSECUTIVE_BAD: u32 = 16;
 /// Maximum unclaimed apply outcomes kept.
 const MAX_FINISHED: usize = 64;
+/// Most unanswered requests whose send time is remembered for the log.
+const MAX_SENT: usize = 64;
 
 /// Settings of the listener.
 #[derive(Debug, Clone)]
@@ -233,6 +237,29 @@ struct Inner {
     objects_asm: ObjectsAssembler,
     objects: HashMap<u64, ObjectsSnapshot>,
     captures: Vec<CaptureRecord>,
+    /// Kind and send time of requests still waiting for an answer, for the
+    /// latency in the log.
+    sent: HashMap<u64, (&'static str, Instant)>,
+}
+
+impl Inner {
+    /// Remembers that request `id` of `kind` was queued and logs it.
+    fn note_sent(&mut self, id: u64, kind: &'static str) {
+        if self.sent.len() >= MAX_SENT
+            && let Some(&oldest) = self.sent.keys().min()
+        {
+            self.sent.remove(&oldest);
+        }
+        self.sent.insert(id, (kind, Instant::now()));
+        applog::info(&format!("mod link: queued {kind} id={id}"));
+    }
+
+    /// The kind and the milliseconds since request `id` was queued, once.
+    fn take_sent(&mut self, id: u64) -> Option<(&'static str, u128)> {
+        self.sent
+            .remove(&id)
+            .map(|(kind, at)| (kind, at.elapsed().as_millis()))
+    }
 }
 
 struct Shared {
@@ -330,6 +357,7 @@ impl ModLink {
         inner.next_id += 1;
         let request_id = inner.next_id;
         inner.pending.insert(request_id);
+        inner.note_sent(request_id, "apply");
         inner.outgoing.push_back(AppMessage::Apply {
             request_id,
             hero_type,
@@ -352,6 +380,7 @@ impl ModLink {
         inner.next_id += 1;
         let request_id = inner.next_id;
         inner.pending.insert(request_id);
+        inner.note_sent(request_id, "undo");
         inner.outgoing.push_back(AppMessage::Undo {
             request_id,
             confirmed,
@@ -368,6 +397,7 @@ impl ModLink {
         }
         inner.next_id += 1;
         let request_id = inner.next_id;
+        inner.note_sent(request_id, "screen");
         inner
             .outgoing
             .push_back(AppMessage::ScreenRequest { request_id, dump });
@@ -405,6 +435,7 @@ impl ModLink {
         }
         inner.next_id += 1;
         let request_id = inner.next_id;
+        inner.note_sent(request_id, "objects");
         inner.outgoing.push_back(AppMessage::ObjectsRequest {
             request_id,
             max_per_object: 0,
@@ -422,6 +453,7 @@ impl ModLink {
         }
         inner.next_id += 1;
         let request_id = inner.next_id;
+        inner.note_sent(request_id, "stack");
         inner
             .outgoing
             .push_back(AppMessage::StackRequest { request_id });
@@ -637,8 +669,25 @@ impl Server {
     fn run(self, listener: TcpListener) {
         while !self.shared.stop.load(Ordering::Relaxed) {
             match listener.accept() {
-                Ok((stream, _)) => {
-                    let _ = self.serve(stream);
+                Ok((stream, peer)) => {
+                    let mut end = End::default();
+                    let result = self.serve(stream, &mut end);
+                    match (end.since, result) {
+                        (Some(since), result) => {
+                            let reason = match result {
+                                Err(e) => format!("i/o error: {e}"),
+                                Ok(()) => end.reason,
+                            };
+                            applog::info(&format!(
+                                "mod link: mod disconnected after {} s: {reason}",
+                                since.elapsed().as_secs()
+                            ));
+                        }
+                        (None, Err(e)) => applog::warn(&format!(
+                            "mod link: connection from {peer} failed before the handshake: {e}"
+                        )),
+                        (None, Ok(())) => {}
+                    }
                     self.disconnect();
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -658,6 +707,14 @@ impl Server {
         inner.objects_asm = ObjectsAssembler::default();
         inner.outgoing.clear();
         let pending: Vec<u64> = inner.pending.drain().collect();
+        inner.sent.clear();
+        if !pending.is_empty() {
+            applog::warn(&format!(
+                "mod link: {} pending request(s) failed because the mod disconnected: ids {:?}",
+                pending.len(),
+                pending
+            ));
+        }
         for id in pending {
             finish(&mut inner, id, ApplyOutcome::failed("mod disconnected"));
         }
@@ -665,7 +722,12 @@ impl Server {
         self.shared.results.notify_all();
     }
 
-    fn serve(&self, stream: TcpStream) -> io::Result<()> {
+    /// Serves one connection. `end` tells the caller how a connected session
+    /// ended (the `Ok` cases carry no reason of their own).
+    fn serve(&self, stream: TcpStream, end: &mut End) -> io::Result<()> {
+        let peer = stream
+            .peer_addr()
+            .map_or_else(|_| "?".to_owned(), |a| a.to_string());
         stream.set_nonblocking(false)?;
         stream.set_nodelay(true)?;
         stream.set_read_timeout(Some(self.config.tick))?;
@@ -676,7 +738,14 @@ impl Server {
         // Handshake.
         let deadline = Instant::now() + self.config.handshake_timeout;
         let info = loop {
-            if self.shared.stop.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            if self.shared.stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                applog::warn(&format!(
+                    "mod link: dropped {peer}: no hello within {} s",
+                    self.config.handshake_timeout.as_secs()
+                ));
                 return Ok(());
             }
             match reader.next_frame() {
@@ -712,7 +781,10 @@ impl Server {
                     Err(_) => return refuse(&mut writer, "invalid hello"),
                 },
                 Ok(Some(Frame::Oversize)) => return refuse(&mut writer, "oversize line"),
-                Ok(None) => return Ok(()),
+                Ok(None) => {
+                    applog::info(&format!("mod link: {peer} closed before the hello"));
+                    return Ok(());
+                }
                 Err(e) if nr_proto::is_timeout(&e) => {}
                 Err(e) => return Err(e),
             }
@@ -724,6 +796,11 @@ impl Server {
                 app_version: self.config.app_version.clone(),
             },
         )?;
+        applog::info(&format!(
+            "mod link: mod connected: peer={peer} mod_version={} game_version={} build_hash={} protocol={PROTOCOL_VERSION}",
+            info.mod_version, info.game_version, info.build_hash
+        ));
+        end.since = Some(Instant::now());
         {
             let mut inner = self.shared.lock();
             inner.state = ModState {
@@ -748,6 +825,10 @@ impl Server {
                 send(&mut writer, m)?;
             }
             if last_rx.elapsed() > self.config.idle_timeout {
+                end.reason = format!(
+                    "the mod was silent for more than {} s",
+                    self.config.idle_timeout.as_secs()
+                );
                 return Ok(());
             }
             match reader.next_frame() {
@@ -774,14 +855,19 @@ impl Server {
                     last_rx = Instant::now();
                     bad += 1;
                 }
-                Ok(None) => return Ok(()),
+                Ok(None) => {
+                    end.reason = "the mod closed the connection".to_owned();
+                    return Ok(());
+                }
                 Err(e) if nr_proto::is_timeout(&e) => {}
                 Err(e) => return Err(e),
             }
             if bad >= MAX_CONSECUTIVE_BAD {
+                end.reason = "too many invalid lines".to_owned();
                 return refuse(&mut writer, "too many invalid lines");
             }
         }
+        end.reason = "the app is stopping".to_owned();
         Ok(())
     }
 
@@ -794,6 +880,11 @@ impl Server {
                 snapshot,
             } => {
                 let mut inner = self.shared.lock();
+                if let Some((kind, ms)) = inner.take_sent(request_id) {
+                    applog::info(&format!(
+                        "mod link: answer {kind} id={request_id} after {ms} ms"
+                    ));
+                }
                 if inner.screens.len() >= MAX_SCREENS
                     && let Some(&oldest) = inner.screens.keys().min()
                 {
@@ -806,6 +897,9 @@ impl Server {
             m @ ModMessage::ObjectsCapture { .. } => {
                 let mut inner = self.shared.lock();
                 if let Some((id, done)) = inner.objects_asm.push(&m) {
+                    if let Some((kind, ms)) = inner.take_sent(id) {
+                        applog::info(&format!("mod link: answer {kind} id={id} after {ms} ms"));
+                    }
                     if inner.objects.len() >= MAX_SCREENS
                         && let Some(&oldest) = inner.objects.keys().min()
                     {
@@ -880,6 +974,18 @@ impl Server {
     /// Stores the answer to a pending apply or undo and wakes its waiter.
     fn finish_apply(&self, request_id: u64, outcome: ApplyOutcome) {
         let mut inner = self.shared.lock();
+        let sent = inner.take_sent(request_id);
+        applog::info(&format!(
+            "mod link: answer {} id={request_id} ok={} undo_available={} after {} ms{}",
+            sent.map_or("apply/undo", |(k, _)| k),
+            outcome.ok,
+            outcome.undo_available,
+            sent.map_or_else(|| "?".to_owned(), |(_, ms)| ms.to_string()),
+            outcome
+                .error
+                .as_deref()
+                .map_or_else(String::new, |e| format!(", error: {e}"))
+        ));
         if inner.pending.remove(&request_id) {
             inner.state.undo_available = outcome.undo_available;
             finish(&mut inner, request_id, outcome);
@@ -904,7 +1010,22 @@ fn send(stream: &mut TcpStream, message: &AppMessage) -> io::Result<()> {
     stream.flush()
 }
 
+/// How a connected session ended, for the disconnect line.
+#[derive(Default)]
+struct End {
+    /// When the handshake completed; `None` if it never did.
+    since: Option<Instant>,
+    /// Why a session that ended without an I/O error ended.
+    reason: String,
+}
+
 fn refuse(stream: &mut TcpStream, reason: &str) -> io::Result<()> {
+    applog::warn(&format!(
+        "mod link: refused {}: {reason}",
+        stream
+            .peer_addr()
+            .map_or_else(|_| "a connection".to_owned(), |a| a.to_string())
+    ));
     send(
         stream,
         &AppMessage::Refuse {

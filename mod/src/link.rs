@@ -210,9 +210,26 @@ pub fn read_link_file(path: &Path) -> Result<(SocketAddr, String), String> {
     Ok((addr, link.token))
 }
 
+/// An app message with the moment the link thread read it from the socket.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Inbound {
+    /// The message.
+    pub message: AppMessage,
+    /// When the link thread received it.
+    pub received_at: Instant,
+}
+
+impl Inbound {
+    /// How long the message waited in the inbox at `now` (zero if `now` is
+    /// earlier than the receive time).
+    pub fn age(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.received_at)
+    }
+}
+
 /// Handle to the background link. Dropping it stops the thread.
 pub struct Link {
-    inbox: Receiver<AppMessage>,
+    inbox: Receiver<Inbound>,
     outbox: Sender<ModMessage>,
     connected: Arc<AtomicBool>,
     last_error: Arc<Mutex<Option<String>>>,
@@ -244,6 +261,8 @@ impl Link {
             hero: None,
             screen: None,
             last_logged: None,
+            connected_since: None,
+            failures: 0,
         };
         let thread = std::thread::Builder::new()
             .name("nr-link".into())
@@ -266,9 +285,9 @@ impl Link {
         let _ = self.outbox.send(message);
     }
 
-    /// Drains the messages received from the app since the last call
-    /// (`Apply` and `Refuse`); never blocks.
-    pub fn poll(&self) -> Vec<AppMessage> {
+    /// Drains the messages received from the app since the last call, each
+    /// with the time the link thread read it; never blocks.
+    pub fn poll_timed(&self) -> Vec<Inbound> {
         let mut out = Vec::new();
         loop {
             match self.inbox.try_recv() {
@@ -276,6 +295,11 @@ impl Link {
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => return out,
             }
         }
+    }
+
+    /// Like [`Link::poll_timed`] without the receive times.
+    pub fn poll(&self) -> Vec<AppMessage> {
+        self.poll_timed().into_iter().map(|i| i.message).collect()
     }
 
     /// Whether the handshake with the app is currently established.
@@ -310,7 +334,7 @@ impl Drop for Link {
 struct Worker<S: Sleeper> {
     config: LinkConfig,
     sleeper: S,
-    inbox: Sender<AppMessage>,
+    inbox: Sender<Inbound>,
     outbox: Receiver<ModMessage>,
     connected: Arc<AtomicBool>,
     last_error: Arc<Mutex<Option<String>>>,
@@ -318,18 +342,51 @@ struct Worker<S: Sleeper> {
     hero: Option<ModMessage>,
     screen: Option<ModMessage>,
     last_logged: Option<String>,
+    /// Start of the current connected session, for the disconnect line.
+    connected_since: Option<Instant>,
+    /// Consecutive rounds that ended without a connection.
+    failures: u32,
+}
+
+/// Whether the `failures`-th consecutive failed round is logged as a
+/// "still not connected" summary: the 5th, the 20th, then every 100th.
+fn log_failure_count(failures: u32) -> bool {
+    failures == 5 || failures == 20 || (failures > 0 && failures.is_multiple_of(100))
 }
 
 impl<S: Sleeper> Worker<S> {
     fn run(mut self) {
         let mut backoff = Backoff::new(self.config.backoff_base, self.config.backoff_max);
         while !self.stop.load(Ordering::Relaxed) {
-            if let Err(e) = self.session(&mut backoff)
+            let result = self.session(&mut backoff);
+            let was_connected = self.connected_since.take();
+            self.connected.store(false, Ordering::Release);
+            if let Some(since) = was_connected {
+                let reason = match &result {
+                    Ok(()) => "the mod is stopping".to_owned(),
+                    Err(e) => e.clone(),
+                };
+                (self.config.log)(&format!(
+                    "link: disconnected after {} s: {reason}",
+                    since.elapsed().as_secs()
+                ));
+                self.last_logged = None;
+                self.failures = 0;
+            } else if let Err(e) = &result {
+                self.failures = self.failures.saturating_add(1);
+                self.log_once(format!("link: attempt failed: {e}"));
+                if log_failure_count(self.failures) {
+                    (self.config.log)(&format!(
+                        "link: not connected after {} attempts, last error: {e}",
+                        self.failures
+                    ));
+                }
+            }
+            if let Err(e) = result
                 && let Ok(mut g) = self.last_error.lock()
             {
                 *g = Some(e);
             }
-            self.connected.store(false, Ordering::Release);
             self.drain_outbox(None);
             if self.stop.load(Ordering::Relaxed) {
                 break;
@@ -380,7 +437,6 @@ impl<S: Sleeper> Worker<S> {
             }
         }
         let list = describe_paths(&self.config.link_candidates);
-        self.log_once(format!("link: no usable link file in: {list}"));
         Err(first_error.unwrap_or_else(|| format!("link file: none of {list} exists")))
     }
 
@@ -417,7 +473,7 @@ impl<S: Sleeper> Worker<S> {
 
         // Handshake: the first valid frame must be Welcome or Refuse.
         let deadline = Instant::now() + self.config.handshake_timeout;
-        loop {
+        let app_protocol = loop {
             if self.stop.load(Ordering::Relaxed) {
                 return Ok(());
             }
@@ -427,14 +483,17 @@ impl<S: Sleeper> Worker<S> {
             match reader.next_frame() {
                 Ok(Some(Frame::Line(line))) => match nr_proto::decode_app(&line) {
                     Ok(AppMessage::Welcome { protocol, .. }) if protocol == PROTOCOL_VERSION => {
-                        break;
+                        break protocol;
                     }
                     Ok(AppMessage::Welcome { protocol, .. }) => {
                         return Err(format!("app speaks protocol {protocol}"));
                     }
                     Ok(AppMessage::Refuse { reason }) => {
-                        let _ = self.inbox.send(AppMessage::Refuse {
-                            reason: reason.clone(),
+                        let _ = self.inbox.send(Inbound {
+                            message: AppMessage::Refuse {
+                                reason: reason.clone(),
+                            },
+                            received_at: Instant::now(),
                         });
                         return Err(format!("refused by app: {reason}"));
                     }
@@ -445,11 +504,18 @@ impl<S: Sleeper> Worker<S> {
                 Err(e) if nr_proto::is_timeout(&e) => {}
                 Err(e) => return Err(format!("handshake read: {e}")),
             }
-        }
+        };
 
         backoff.reset();
         self.connected.store(true, Ordering::Release);
-        self.log_once(format!("link: using {}", path.display()));
+        self.connected_since = Some(Instant::now());
+        self.failures = 0;
+        // Never the token. Not `log_once`: every reconnect is an event.
+        (self.config.log)(&format!(
+            "link: connected peer={addr} protocol={app_protocol} file={}",
+            path.display()
+        ));
+        self.last_logged = None;
         if let Ok(mut g) = self.last_error.lock() {
             *g = None;
         }
@@ -480,7 +546,11 @@ impl<S: Sleeper> Worker<S> {
                     match nr_proto::decode_app(&line) {
                         Ok(AppMessage::Pong | AppMessage::Welcome { .. }) | Err(_) => {}
                         Ok(m) => {
-                            if self.inbox.send(m).is_err() {
+                            let inbound = Inbound {
+                                message: m,
+                                received_at: Instant::now(),
+                            };
+                            if self.inbox.send(inbound).is_err() {
                                 return Ok(());
                             }
                         }
@@ -680,7 +750,75 @@ mod tests {
         server.join().unwrap();
         link.shutdown();
         let log = LOG.lock().unwrap().clone();
-        assert_eq!(log, [format!("link: using {}", live.display())]);
+        // The stale file is not logged as a failure (the round succeeded);
+        // the token never appears.
+        assert_eq!(
+            log[0],
+            format!(
+                "link: connected peer=127.0.0.1:{port} protocol=1 file={}",
+                live.display()
+            )
+        );
+        assert!(log.iter().all(|l| !l.contains("live-token")));
+        assert!(!log.iter().any(|l| l.contains("attempt failed: connect")));
+    }
+
+    #[test]
+    fn failure_summaries_are_logged_at_5_20_then_every_100() {
+        let hits: Vec<u32> = (0..=300).filter(|&n| log_failure_count(n)).collect();
+        assert_eq!(hits, [5, 20, 100, 200, 300]);
+    }
+
+    #[test]
+    fn inbound_age_is_measured_from_the_receive_time() {
+        let t0 = Instant::now();
+        let m = Inbound {
+            message: AppMessage::ProbeRequest,
+            received_at: t0,
+        };
+        assert_eq!(
+            m.age(t0 + Duration::from_millis(250)),
+            Duration::from_millis(250)
+        );
+        assert_eq!(m.age(t0), Duration::ZERO);
+    }
+
+    #[test]
+    fn poll_timed_stamps_messages_when_the_thread_read_them() {
+        let t = tempfile::tempdir().unwrap();
+        let file = t.path().join("nr-link.json");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        write_link(&file, listener.local_addr().unwrap().port(), "tok", 1);
+        let server = std::thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            let mut w = s.try_clone().unwrap();
+            let mut r = BufReader::new(s);
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            for m in [
+                AppMessage::Welcome {
+                    protocol: 1,
+                    app_version: "a".into(),
+                },
+                AppMessage::StackRequest { request_id: 9 },
+            ] {
+                w.write_all(&nr_proto::encode(&m).unwrap()).unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(400));
+        });
+        let before = Instant::now();
+        let link = Link::start(LinkConfig::new(vec![file], "m", "g", "h"));
+        let mut got = Vec::new();
+        while got.is_empty() && before.elapsed() < Duration::from_secs(5) {
+            got = link.poll_timed();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let polled_at = Instant::now();
+        server.join().unwrap();
+        link.shutdown();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].message, AppMessage::StackRequest { request_id: 9 });
+        assert!(got[0].received_at >= before && got[0].received_at <= polled_at);
     }
 
     #[test]

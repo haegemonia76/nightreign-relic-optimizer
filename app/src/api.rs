@@ -8,6 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use crate::applog;
 use crate::mod_api::ModIntegration;
 use nr_core::gamedata::regulation::Regulation;
 use nr_core::gamedata::speffect::EffectValues;
@@ -525,6 +526,28 @@ impl AppState {
     /// `POST /api/load`: reads and parses the save afresh, replacing any
     /// previously loaded one together with its optimiser cache.
     pub fn load(&mut self, path: &str) -> Result<Value, ApiError> {
+        let result = self.load_inner(path);
+        match &result {
+            Ok(_) => {
+                if let Some(l) = &self.loaded {
+                    applog::info(&format!(
+                        "load: {} ({}) -> {} profile(s), {} unreadable entr(ies)",
+                        l.path.display(),
+                        kind_key(l.kind),
+                        l.profiles.len(),
+                        l.errors.len()
+                    ));
+                }
+            }
+            Err(e) => applog::warn(&format!(
+                "load: {path} -> {} ({}): {}",
+                e.code, e.status, e.message
+            )),
+        }
+        result
+    }
+
+    fn load_inner(&mut self, path: &str) -> Result<Value, ApiError> {
         self.loaded = None;
         let path = Path::new(path);
         let cand = SaveCandidate::from_path(path).map_err(|e| match e {
@@ -716,6 +739,55 @@ impl AppState {
     /// itself carries `accept_ban_risk: true` (ADR 0015); the acceptance is
     /// never stored. The `.co2` ignores the field.
     pub fn apply(&mut self, body: &Value) -> Result<Value, ApiError> {
+        let kind = self.loaded.as_ref().map(|l| l.kind);
+        let result = self.apply_inner(body);
+        let hero = hero_field(body).map_or_else(|_| "?".to_owned(), |h| h.hero_type().to_string());
+        let vessel = body
+            .get("vessel_id")
+            .and_then(Value::as_u64)
+            .map_or_else(|| "?".to_owned(), |v| v.to_string());
+        let name_len = body
+            .get("name")
+            .and_then(Value::as_str)
+            .map_or(0, |n| n.trim().chars().count());
+        let risk = if kind == Some(SaveKind::Sl2) {
+            format!(
+                " risk_accepted={}",
+                if body.get("accept_ban_risk") == Some(&Value::Bool(true)) {
+                    "yes"
+                } else {
+                    "no"
+                }
+            )
+        } else {
+            String::new()
+        };
+        let (level, outcome) = match &result {
+            Ok(v) => (
+                applog::Level::Info,
+                format!("ok backup={}", v["backup"].as_str().unwrap_or("?")),
+            ),
+            Err(e) if e.code == "risk_acceptance_required" => (
+                applog::Level::Warn,
+                "risk_acceptance_required (the .sl2 was not touched)".to_owned(),
+            ),
+            Err(e) => (
+                applog::Level::Warn,
+                format!("failed {} ({}): {}", e.code, e.status, e.message),
+            ),
+        };
+        applog::log(
+            level,
+            &format!(
+                "add preset: path={} kind={} hero={hero} vessel={vessel} name_len={name_len}{risk} -> {outcome}",
+                body.get("path").and_then(Value::as_str).unwrap_or("?"),
+                kind.map_or("?", kind_key),
+            ),
+        );
+        result
+    }
+
+    fn apply_inner(&mut self, body: &Value) -> Result<Value, ApiError> {
         let path = string_field(body, "path")?;
         let profile = uint_field(body, "profile")? as usize;
         let hero = hero_field(body)?;

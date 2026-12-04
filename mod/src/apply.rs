@@ -198,6 +198,8 @@ impl MemoryWriter for ProcessWriter {
 /// An apply request, as received from the app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ApplyRequest {
+    /// Id the app gave the request, echoed in the answer and the log.
+    pub request_id: u64,
     /// Hero the build is for (1-10).
     pub hero_type: u8,
     /// Vessel id.
@@ -367,12 +369,14 @@ impl Applier {
     ) -> Outcome {
         let out = self.apply_inner(env, req);
         (env.log)(&format!(
-            "apply: hero {} vessel {} relics {:x?} dry_run={} replace={}: {}",
+            "apply: id={} hero {} vessel {} relics {:x?} dry_run={} replace={} confirmed={}: {}",
+            req.request_id,
             req.hero_type,
             req.vessel_id,
             req.relics,
             req.dry_run,
             req.replace,
+            req.confirmed,
             match (&out.ok, &out.error) {
                 (true, _) if req.dry_run => "dry run ok (nothing written)".to_owned(),
                 (true, _) => "applied".to_owned(),
@@ -917,6 +921,7 @@ mod tests {
     /// A request the app confirmed.
     fn req(hero: u8, vessel: u32, relics: [u32; 6], dry: bool) -> ApplyRequest {
         ApplyRequest {
+            request_id: 1,
             hero_type: hero,
             vessel_id: vessel,
             relics,
@@ -1138,7 +1143,7 @@ mod tests {
         assert!(!nothing.ok && nothing.error.unwrap().contains("nothing to undo"));
         // The log shows plan, old and new values.
         let log = fx.log.borrow().join("\n");
-        assert!(log.contains("apply: hero 4 vessel 4000"));
+        assert!(log.contains("apply: id=1 hero 4 vessel 4000"));
         assert!(log.contains("write 0x") && log.contains("-> 0xc0800002"));
         assert!(log.contains("undo: restored"));
     }

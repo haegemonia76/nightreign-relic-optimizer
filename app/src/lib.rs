@@ -2,6 +2,7 @@
 //! and serves a loopback-only web UI.
 //!
 //! - [`api`]: handler logic as plain functions over [`api::AppState`].
+//! - [`applog`]: the app's log file, `nr-app.log`.
 //! - [`loadouts_api`]: read-only view of the vessels and presets a save holds.
 //! - [`server`]: the loopback HTTP layer and request guards.
 //! - [`targets_api`]: the Nightlord targets a Damage build can be tuned to.
@@ -11,6 +12,7 @@
 
 pub mod ack;
 pub mod api;
+pub mod applog;
 pub mod cli;
 pub mod eac;
 pub mod loadouts_api;

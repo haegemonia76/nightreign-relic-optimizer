@@ -171,18 +171,34 @@ mod entry {
                 return out;
             };
             // Other app messages (`Refuse`, `Welcome`) have no consumer here.
-            for m in link.poll() {
-                match m {
-                    crate::link::AppMessage::ProbeRequest => out.probe = true,
-                    crate::link::AppMessage::RelicsRequest => out.relics = true,
+            let now = std::time::Instant::now();
+            for inbound in link.poll_timed() {
+                let age = inbound.age(now);
+                let mut note = |kind: &'static str, id: Option<u64>| {
+                    out.received.push(crate::probe::Received { kind, id, age });
+                };
+                match inbound.message {
+                    crate::link::AppMessage::ProbeRequest => {
+                        note("probe", None);
+                        out.probe = true;
+                    }
+                    crate::link::AppMessage::RelicsRequest => {
+                        note("relics", None);
+                        out.relics = true;
+                    }
                     crate::link::AppMessage::StackRequest { request_id } => {
+                        note("stack", Some(request_id));
                         out.stack = Some(request_id)
                     }
                     crate::link::AppMessage::ObjectsRequest {
                         request_id,
                         max_per_object,
-                    } => out.objects = Some((request_id, max_per_object)),
+                    } => {
+                        note("objects", Some(request_id));
+                        out.objects = Some((request_id, max_per_object))
+                    }
                     crate::link::AppMessage::ScreenRequest { request_id, dump } => {
+                        note("screen", Some(request_id));
                         out.screen = Some((request_id, dump))
                     }
                     crate::link::AppMessage::Apply {
@@ -193,23 +209,27 @@ mod entry {
                         dry_run,
                         replace,
                         confirmed,
-                    } => out.ops.push(crate::probe::ApplyOp::Apply(
-                        request_id,
-                        crate::apply::ApplyRequest {
-                            hero_type,
-                            vessel_id,
-                            relics,
-                            dry_run,
-                            confirmed,
-                            replace,
-                        },
-                    )),
+                    } => {
+                        note("apply", Some(request_id));
+                        out.ops
+                            .push(crate::probe::ApplyOp::Apply(crate::apply::ApplyRequest {
+                                request_id,
+                                hero_type,
+                                vessel_id,
+                                relics,
+                                dry_run,
+                                confirmed,
+                                replace,
+                            }))
+                    }
                     crate::link::AppMessage::Undo {
                         request_id,
                         confirmed,
-                    } => out
-                        .ops
-                        .push(crate::probe::ApplyOp::Undo(request_id, confirmed)),
+                    } => {
+                        note("undo", Some(request_id));
+                        out.ops
+                            .push(crate::probe::ApplyOp::Undo(request_id, confirmed))
+                    }
                     _ => {}
                 }
             }
@@ -238,10 +258,15 @@ mod entry {
     /// Init thread body: runs outside the loader lock.
     unsafe extern "system" fn init_thread(param: *mut c_void) -> u32 {
         let hinst = param as usize;
-        let _ = catch_unwind(|| {
+        if let Err(payload) = catch_unwind(|| {
             record_path(hinst);
             crate::init();
-        });
+        }) {
+            crate::log::warn(&format!(
+                "init: panicked: {}",
+                crate::log::panic_message(&*payload)
+            ));
+        }
         0
     }
 

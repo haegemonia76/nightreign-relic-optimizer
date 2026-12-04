@@ -19,7 +19,7 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nr_core::save::profile::Ownership;
 use nr_core::weights::Hero;
@@ -31,6 +31,7 @@ use crate::api::{
     ApiError, AppState, find_profile, hero_field, hero_key, not_loaded, relics_field, uint_field,
     vessel_states,
 };
+use crate::applog;
 use crate::eac::{EacState, eac_running};
 use crate::modlink::{ApplyOutcome, ModLink};
 use crate::probe_api::handle_map::Translation;
@@ -86,6 +87,33 @@ fn hero_json(hero_type: Option<u8>) -> Value {
     )
 }
 
+/// Log level of an apply or undo answer: a refusal or error is a warning.
+fn outcome_level(result: &Result<Value, ApiError>) -> applog::Level {
+    match result {
+        Ok(v) if v["ok"].as_bool() == Some(true) => applog::Level::Info,
+        _ => applog::Level::Warn,
+    }
+}
+
+/// The outcome part of the apply/undo log line: `ok id=N`, `refused by mod
+/// id=N: <the mod's error>`, or the app's own rejection by code and status.
+fn describe_outcome(result: &Result<Value, ApiError>) -> String {
+    match result {
+        Ok(v) => {
+            let id = v["request_id"].as_u64().unwrap_or(0);
+            if v["ok"].as_bool() == Some(true) {
+                format!("ok id={id}")
+            } else {
+                format!(
+                    "refused by mod id={id}: {}",
+                    v["error"].as_str().unwrap_or("no reason given")
+                )
+            }
+        }
+        Err(e) => format!("rejected {} ({})", e.code, e.status),
+    }
+}
+
 fn eac_json(state: &EacState) -> Value {
     match state {
         EacState::NotRunning => {
@@ -110,6 +138,49 @@ fn eac_json(state: &EacState) -> Value {
 }
 
 impl AppState {
+    /// `GET /api/diagnostics`: what to attach to a problem report. Read-only;
+    /// paths and versions only, never the link token.
+    pub fn diagnostics(&self) -> Value {
+        let m = &self.modlink;
+        let state = m.link.as_ref().map(ModLink::state).unwrap_or_default();
+        let info = state.mod_info.as_ref();
+        let log_path = applog::path();
+        let path_str = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        json!({
+            "app_version": env!("CARGO_PKG_VERSION"),
+            "os": {"name": std::env::consts::OS, "arch": std::env::consts::ARCH},
+            "install_dir": self.install.as_ref().map(|g| path_str(&g.game_dir)),
+            "config_dir": self
+                .weights_info
+                .path
+                .as_deref()
+                .and_then(std::path::Path::parent)
+                .map(path_str),
+            "log": {
+                "enabled": log_path.is_some(),
+                "path": log_path.as_deref().map(path_str),
+                "size_bytes": log_path
+                    .as_deref()
+                    .and_then(|p| std::fs::metadata(p).ok())
+                    .map(|md| md.len()),
+            },
+            "link": {
+                "active": m.link.is_some(),
+                "port": m.link.as_ref().map(ModLink::port),
+                "files": m.link_file.iter().map(|p| path_str(p)).collect::<Vec<_>>(),
+                "error": m.error,
+            },
+            "mod": {
+                "connected": state.connected,
+                "mod_version": info.map(|i| i.mod_version.as_str()),
+                "game_version": info.map(|i| i.game_version.as_str()),
+                "build_hash": info.map(|i| i.build_hash.as_str()),
+                "undo_available": state.undo_available,
+            },
+            "recent_log": applog::tail(20),
+        })
+    }
+
     /// The `mod` object of `/api/state`: link, connection, identity, the
     /// hero the game has selected (information only), whether a character is
     /// loaded, whether an undo is pending, EAC scan and a one-word `status`
@@ -163,6 +234,7 @@ impl AppState {
         if self.apply_confirmed() {
             Ok(())
         } else {
+            applog::warn("mod: confirmation_required, the mod was not contacted");
             Err(ApiError::new(
                 409,
                 "confirmation_required",
@@ -205,6 +277,11 @@ impl AppState {
             .get("accept")
             .and_then(Value::as_bool)
             .ok_or_else(|| ApiError::bad("`accept` must be true or false"))?;
+        applog::info(if accept {
+            "mod ack: accepting"
+        } else {
+            "mod ack: revoking"
+        });
         if accept {
             ack::accept(
                 self.ack_path()?,
@@ -215,14 +292,20 @@ impl AppState {
         } else {
             self.mod_ack_revoke_file()
         }
-        .map_err(|e| ApiError::new(500, "ack_failed", e))?;
+        .map_err(|e| {
+            applog::warn(&format!("mod ack: failed: {e}"));
+            ApiError::new(500, "ack_failed", e)
+        })?;
         self.mod_ack()
     }
 
     /// `DELETE /api/mod/ack`: revokes the acknowledgement.
     pub fn mod_ack_delete(&self) -> Result<Value, ApiError> {
-        self.mod_ack_revoke_file()
-            .map_err(|e| ApiError::new(500, "ack_failed", e))?;
+        applog::info("mod ack: revoking");
+        self.mod_ack_revoke_file().map_err(|e| {
+            applog::warn(&format!("mod ack: failed: {e}"));
+            ApiError::new(500, "ack_failed", e)
+        })?;
         self.mod_ack()
     }
 
@@ -369,6 +452,28 @@ impl AppState {
     /// not answer in time yields `504 mod_timeout`; a refusal by the mod is an
     /// `ok: false` answer, not an HTTP error. The save file is not involved.
     pub fn mod_apply(&self, body: &Value) -> Result<Value, ApiError> {
+        let started = Instant::now();
+        let flag =
+            |key: &str, default: bool| body.get(key).and_then(Value::as_bool).unwrap_or(default);
+        let result = self.mod_apply_inner(body);
+        applog::log(
+            outcome_level(&result),
+            &format!(
+                "mod apply: hero={} vessel={} dry_run={} replace={} -> {} in {} ms",
+                hero_field(body).map_or_else(|_| "?".to_owned(), |h| h.hero_type().to_string()),
+                body.get("vessel_id")
+                    .and_then(Value::as_u64)
+                    .map_or_else(|| "?".to_owned(), |v| v.to_string()),
+                flag("dry_run", true),
+                flag("replace", false),
+                describe_outcome(&result),
+                started.elapsed().as_millis()
+            ),
+        );
+        result
+    }
+
+    fn mod_apply_inner(&self, body: &Value) -> Result<Value, ApiError> {
         let profile_index = uint_field(body, "profile")? as usize;
         let hero = hero_field(body)?;
         let vessel_id = u32::try_from(uint_field(body, "vessel_id")?)
@@ -517,6 +622,20 @@ impl AppState {
     /// acknowledgement as a real apply (`409 confirmation_required`
     /// otherwise, mod not contacted), a connected mod and no Easy Anti-Cheat.
     pub fn mod_undo(&self) -> Result<Value, ApiError> {
+        let started = Instant::now();
+        let result = self.mod_undo_inner();
+        applog::log(
+            outcome_level(&result),
+            &format!(
+                "mod undo: -> {} in {} ms",
+                describe_outcome(&result),
+                started.elapsed().as_millis()
+            ),
+        );
+        result
+    }
+
+    fn mod_undo_inner(&self) -> Result<Value, ApiError> {
         self.require_confirmation()?;
         let link = self.connected_link()?;
         let mut warnings = Vec::new();
@@ -530,7 +649,14 @@ impl AppState {
 
     fn wait_outcome(&self, link: &ModLink, request_id: u64) -> Result<ApplyOutcome, ApiError> {
         let timeout = self.modlink.apply_timeout;
+        let started = Instant::now();
         link.wait_apply_result(request_id, timeout).ok_or_else(|| {
+            applog::warn(&format!(
+                "mod: mod_timeout, request id={request_id} got no answer within {} ms \
+                 (limit {} s); the mod may still be busy",
+                started.elapsed().as_millis(),
+                timeout.as_secs_f32()
+            ));
             ApiError::new(
                 504,
                 "mod_timeout",

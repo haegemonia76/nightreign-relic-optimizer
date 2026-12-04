@@ -899,13 +899,118 @@ pub struct Requests {
     pub stack: Option<u64>,
     /// Apply and undo requests, in arrival order.
     pub ops: Vec<ApplyOp>,
+    /// One note per message taken from the link, for the log.
+    pub received: Vec<Received>,
+}
+
+/// A request as the link delivered it, for the `request: ... received` line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Received {
+    /// Request kind: `probe`, `relics`, `stack`, `objects`, `screen`, `apply`
+    /// or `undo`.
+    pub kind: &'static str,
+    /// The request id; probe and relics requests carry none.
+    pub id: Option<u64>,
+    /// How long it waited between the link thread reading it and the probe
+    /// loop taking it.
+    pub age: Duration,
+}
+
+impl Received {
+    /// The log line announcing the request.
+    pub fn line(&self) -> String {
+        format!(
+            "request: {} id={} received (queue age {} ms)",
+            self.kind,
+            fmt_id(self.id),
+            self.age.as_millis()
+        )
+    }
+}
+
+fn fmt_id(id: Option<u64>) -> String {
+    id.map_or_else(|| "-".to_owned(), |i| i.to_string())
+}
+
+fn fmt_hero(hero: Option<u8>) -> String {
+    hero.map_or_else(|| "-".to_owned(), |h| h.to_string())
+}
+
+/// One `Driver::tick` taking this long or longer is logged.
+pub const TICK_OVERRUN: Duration = Duration::from_secs(2);
+/// A probe taking this long or longer is logged.
+pub const SLOW_PROBE: Duration = Duration::from_millis(200);
+/// A relic scan taking this long or longer is logged.
+pub const SLOW_RELICS: Duration = Duration::from_millis(200);
+/// Interval of the `status:` line while connected.
+pub const STATUS_INTERVAL: Duration = Duration::from_secs(300);
+
+/// The `tick:` line when a tick of `total` overran, else `None`. `other` is
+/// what the three named parts do not explain.
+pub fn tick_overrun_line(
+    total: Duration,
+    probe: Duration,
+    relics: Duration,
+    ops: Duration,
+) -> Option<String> {
+    (total >= TICK_OVERRUN).then(|| {
+        let other = total.saturating_sub(probe + relics + ops);
+        format!(
+            "tick: took {} ms (probe {}, relics {}, ops {}, other {})",
+            total.as_millis(),
+            probe.as_millis(),
+            relics.as_millis(),
+            ops.as_millis(),
+            other.as_millis()
+        )
+    })
+}
+
+/// Request bookkeeping for the periodic `status:` line.
+#[derive(Debug, Default)]
+struct Stats {
+    handled: u64,
+    last: Option<(&'static str, Instant)>,
+    connected_since: Option<Instant>,
+    last_status: Option<Instant>,
+}
+
+impl Stats {
+    /// Follows the link state; returns the status line when one is due.
+    fn status_line(&mut self, now: Instant, connected: bool, undo: bool) -> Option<String> {
+        if !connected {
+            self.connected_since = None;
+            self.last_status = None;
+            return None;
+        }
+        let since = *self.connected_since.get_or_insert(now);
+        let last = *self.last_status.get_or_insert(now);
+        if now.saturating_duration_since(last) < STATUS_INTERVAL {
+            return None;
+        }
+        self.last_status = Some(now);
+        let last_request = self.last.map_or_else(
+            || "none".to_owned(),
+            |(kind, at)| {
+                format!(
+                    "{kind} {} s ago",
+                    now.saturating_duration_since(at).as_secs()
+                )
+            },
+        );
+        Some(format!(
+            "status: connected for {} s, requests handled {}, last request {last_request}, undo available {undo}",
+            now.saturating_duration_since(since).as_secs(),
+            self.handled
+        ))
+    }
 }
 
 /// An in-memory apply request or undo request (issue #29).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApplyOp {
-    /// Validate and apply (or dry-run) a build: request id and the request.
-    Apply(u64, crate::apply::ApplyRequest),
+    /// Validate and apply (or dry-run) a build (the request carries its id).
+    Apply(crate::apply::ApplyRequest),
     /// Undo the last real apply: request id and whether the app confirmed.
     Undo(u64, bool),
 }
@@ -944,6 +1049,11 @@ pub struct Driver<R, T> {
     last_objects: Vec<(usize, u64)>,
     applier: crate::apply::Applier,
     writer: Box<dyn crate::apply::MemoryWriter>,
+    hero: Option<u8>,
+    logged_state: Option<(bool, Option<u8>, bool)>,
+    stats: Stats,
+    probe_requested_at: Option<Instant>,
+    relics_requested_at: Option<Instant>,
 }
 
 impl<R: crate::screen::AddressSpace, T: Transport> Driver<R, T> {
@@ -967,6 +1077,11 @@ impl<R: crate::screen::AddressSpace, T: Transport> Driver<R, T> {
             last_objects: Vec::new(),
             applier: crate::apply::Applier::new(),
             writer: Box::new(crate::apply::RefuseWriter),
+            hero: None,
+            logged_state: None,
+            stats: Stats::default(),
+            probe_requested_at: None,
+            relics_requested_at: None,
         }
     }
 
@@ -995,34 +1110,94 @@ impl<R: crate::screen::AddressSpace, T: Transport> Driver<R, T> {
     /// One step: poll the transport, probe and scan relics when the schedule
     /// says so. Never panics: a panic inside is turned into a note.
     pub fn tick(&mut self, now: Instant) {
+        let started = Instant::now();
         let requests = self.transport.take_requests();
         let connected = self.transport.connected();
+        for r in &requests.received {
+            (self.log)(&r.line());
+        }
+        if !connected && !requests.received.is_empty() {
+            (self.log)(&format!(
+                "request: {} request(s) ignored, the link is not connected",
+                requests.received.len()
+            ));
+        }
+        if connected && requests.probe {
+            self.probe_requested_at.get_or_insert(started);
+        } else if !connected {
+            self.probe_requested_at = None;
+        }
         // Apply and undo first: a relic scan can take many seconds on a slow
         // machine (9 s seen on Windows), and the app waits for the answer.
+        let ops_started = Instant::now();
         if connected {
             for op in requests.ops {
                 self.apply_op(op);
             }
         }
+        let ops_took = ops_started.elapsed();
+        let mut probe_took = Duration::ZERO;
         if self.scheduler.tick(now, connected, requests.probe) {
+            let t = Instant::now();
             self.run_probe(now);
+            probe_took = t.elapsed();
         }
+        let relics_started = Instant::now();
         self.relics_tick(now, connected, requests.relics);
+        let relics_took = relics_started.elapsed();
         if let (true, Some((id, dump))) = (connected, requests.screen) {
-            self.screen_scan(id, dump);
+            let t = Instant::now();
+            let ok = self.screen_scan(id, dump);
+            self.answered("screen", Some(id), ok, t);
         }
         if let (true, Some((id, max))) = (connected, requests.objects) {
-            self.objects_capture(id, max);
+            let t = Instant::now();
+            let ok = self.objects_capture(id, max);
+            self.answered("objects", Some(id), ok, t);
         }
         if let (true, Some(id)) = (connected, requests.stack) {
+            let t = Instant::now();
             self.stack_request(id);
+            self.answered("stack", Some(id), true, t);
         }
+        let state = (self.loaded, self.hero, connected);
+        if self.logged_state != Some(state) {
+            self.logged_state = Some(state);
+            (self.log)(&format!(
+                "state: loaded={} hero={} connected={}",
+                state.0,
+                fmt_hero(state.1),
+                state.2
+            ));
+        }
+        if let Some(line) = self
+            .stats
+            .status_line(now, connected, self.applier.undo_available())
+        {
+            (self.log)(&line);
+        }
+        if let Some(line) = tick_overrun_line(started.elapsed(), probe_took, relics_took, ops_took)
+        {
+            (self.log)(&line);
+        }
+    }
+
+    /// Logs the `answered` line of a handled request and counts it.
+    fn answered(&mut self, kind: &'static str, id: Option<u64>, ok: bool, since: Instant) {
+        self.stats.handled += 1;
+        self.stats.last = Some((kind, Instant::now()));
+        (self.log)(&format!(
+            "request: {kind} id={} answered ok={ok} in {} ms",
+            fmt_id(id),
+            Instant::now().saturating_duration_since(since).as_millis()
+        ));
     }
 
     /// Runs one apply or undo request and answers it. A panic is an error
     /// answer, never a crash.
     fn apply_op(&mut self, op: ApplyOp) {
         use crate::apply::{ApplyEnv, ApplyRequest, Outcome};
+        let started = Instant::now();
         let slot = match &self.slot {
             Some(s) => s.clone(),
             None => {
@@ -1053,14 +1228,17 @@ impl<R: crate::screen::AddressSpace, T: Transport> Driver<R, T> {
                 };
                 let applier = &mut self.applier;
                 let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match op {
-                    ApplyOp::Apply(_, req) => {
+                    ApplyOp::Apply(req) => {
                         let req: ApplyRequest = req;
                         applier.apply(&env, &req)
                     }
                     ApplyOp::Undo(_, confirmed) => applier.undo(&env, confirmed),
                 }));
-                run.unwrap_or_else(|_| {
-                    (self.log)("apply: panicked");
+                run.unwrap_or_else(|payload| {
+                    (self.log)(&format!(
+                        "apply: panicked: {}",
+                        crate::log::panic_message(&*payload)
+                    ));
                     fail(
                         "the mod panicked while handling the request (see nr-mod.log)".into(),
                         false,
@@ -1071,9 +1249,13 @@ impl<R: crate::screen::AddressSpace, T: Transport> Driver<R, T> {
         // A panic may have left the snapshot in an unknown state; it is only
         // ever set after a fully verified write, so it stays as it is.
         let undo_available = self.applier.undo_available();
+        let (kind, id, ok) = match op {
+            ApplyOp::Apply(req) => ("apply", req.request_id, outcome.ok),
+            ApplyOp::Undo(id, _) => ("undo", id, outcome.ok),
+        };
         let msg = match op {
-            ApplyOp::Apply(request_id, req) => ModMessage::ApplyResult {
-                request_id,
+            ApplyOp::Apply(req) => ModMessage::ApplyResult {
+                request_id: req.request_id,
                 ok: outcome.ok,
                 error: outcome.error,
                 dry_run: req.dry_run,
@@ -1089,15 +1271,29 @@ impl<R: crate::screen::AddressSpace, T: Transport> Driver<R, T> {
             },
         };
         self.transport.send_messages(vec![msg]);
+        self.answered(kind, Some(id), ok, started);
     }
 
     fn run_probe(&mut self, now: Instant) {
+        let log = self.log;
+        let started = Instant::now();
         let snapshot = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run()))
-            .unwrap_or_else(|_| ProbeSnapshot {
-                notes: vec!["probe panicked, see the mod log".into()],
-                ..ProbeSnapshot::default()
+            .unwrap_or_else(|payload| {
+                log(&format!(
+                    "probe: panicked: {}",
+                    crate::log::panic_message(&*payload)
+                ));
+                ProbeSnapshot {
+                    notes: vec!["probe panicked, see the mod log".into()],
+                    ..ProbeSnapshot::default()
+                }
             });
+        let took = started.elapsed();
+        if took >= SLOW_PROBE {
+            log(&format!("probe: took {} ms", took.as_millis()));
+        }
         self.loaded = snapshot.character_loaded == Some(true);
+        self.hero = snapshot.hero_type;
         let outcome = self.scheduler.finished(now, &snapshot);
         if outcome.log {
             (self.log)(&format!(
@@ -1112,8 +1308,14 @@ impl<R: crate::screen::AddressSpace, T: Transport> Driver<R, T> {
                 snapshot.notes,
             ));
         }
+        let ok = snapshot.game_data_man_ok;
         if outcome.send {
             self.transport.send(fit_for_wire(snapshot));
+        }
+        if self.scheduler.running_for_request
+            && let Some(at) = self.probe_requested_at.take()
+        {
+            self.answered("probe", None, ok, at);
         }
     }
 
@@ -1140,10 +1342,18 @@ impl<R: crate::screen::AddressSpace, T: Transport> Driver<R, T> {
         let stacks = self.reader.thread_stacks();
         let ranges = screen::stack_ranges(&stacks);
         let mut pace = screen::RealPace::new();
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             screen::scan(&self.reader, &targets, &excluded, &ranges, &mut pace)
-        }))
-        .ok()?;
+        })) {
+            Ok(r) => r,
+            Err(payload) => {
+                (self.log)(&format!(
+                    "screen: scan panicked: {}",
+                    crate::log::panic_message(&*payload)
+                ));
+                return None;
+            }
+        };
         self.last_objects = result
             .hits
             .iter()
@@ -1156,10 +1366,9 @@ impl<R: crate::screen::AddressSpace, T: Transport> Driver<R, T> {
     /// Runs one relic-screen scan for the app (read-only, bounded, see
     /// [`crate::screen`]) and sends its snapshot. A count never decides
     /// whether the relic list is open, so no `Screen` state is published.
-    fn screen_scan(&mut self, request_id: u64, dump: bool) {
+    fn screen_scan(&mut self, request_id: u64, dump: bool) -> bool {
         let Some((targets, result, stacks)) = self.run_scan() else {
-            (self.log)("screen: scan panicked");
-            return;
+            return false;
         };
         let snapshot = crate::screen::snapshot(
             &self.reader,
@@ -1193,6 +1402,7 @@ impl<R: crate::screen::AddressSpace, T: Transport> Driver<R, T> {
             request_id,
             snapshot,
         }]);
+        true
     }
 
     /// The fast stack-only scan: stack-resident dialog objects with their
@@ -1249,13 +1459,12 @@ impl<R: crate::screen::AddressSpace, T: Transport> Driver<R, T> {
     /// Reads the persistent dialog objects found by the last scan (scanning
     /// first when there is none), plus the stack-resident ones, and sends them
     /// as capture fragments.
-    fn objects_capture(&mut self, request_id: u64, max_per_object: u32) {
+    fn objects_capture(&mut self, request_id: u64, max_per_object: u32) -> bool {
         let mut notes = Vec::new();
         if self.last_objects.is_empty() {
             notes.push("no earlier scan: scanned first".to_owned());
             if self.run_scan().is_none() {
-                (self.log)("screen: scan panicked");
-                return;
+                return false;
             }
         }
         let targets = crate::screen::targets(self.base);
@@ -1279,6 +1488,7 @@ impl<R: crate::screen::AddressSpace, T: Transport> Driver<R, T> {
             snap.notes
         ));
         self.transport.send_messages(snap.to_messages(request_id));
+        true
     }
 
     /// Scans the relic inventory on request and once after each character
@@ -1287,9 +1497,13 @@ impl<R: crate::screen::AddressSpace, T: Transport> Driver<R, T> {
         if !connected {
             self.relics_pending = false;
             self.relics_auto_done = false;
+            self.relics_requested_at = None;
             return;
         }
         self.relics_pending |= requested;
+        if requested {
+            self.relics_requested_at.get_or_insert(now);
+        }
         if !self.loaded {
             self.relics_auto_done = false;
         }
@@ -1305,18 +1519,25 @@ impl<R: crate::screen::AddressSpace, T: Transport> Driver<R, T> {
         if self.loaded {
             self.relics_auto_done = true;
         }
+        let log = self.log;
         let started = Instant::now();
-        let scan = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::gaitem::scan(&self.reader, self.base, self.gaitem_slot)
+        let (scan, timings) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::gaitem::scan_timed(&self.reader, self.base, self.gaitem_slot)
         }))
-        .unwrap_or_else(|_| nr_proto::RelicsSnapshot {
-            notes: vec!["relic scan panicked, see the mod log".into()],
-            ..Default::default()
+        .unwrap_or_else(|payload| {
+            log(&format!(
+                "relics: scan panicked: {}",
+                crate::log::panic_message(&*payload)
+            ));
+            (
+                nr_proto::RelicsSnapshot {
+                    notes: vec!["relic scan panicked, see the mod log".into()],
+                    ..Default::default()
+                },
+                crate::gaitem::ScanTimings::default(),
+            )
         });
         let took = started.elapsed();
-        if took >= Duration::from_secs(1) {
-            (self.log)(&format!("relics: scan took {} ms", took.as_millis()));
-        }
         let key = format!(
             "{}|{}|{}|{:?}",
             scan.relics.len(),
@@ -1335,8 +1556,23 @@ impl<R: crate::screen::AddressSpace, T: Transport> Driver<R, T> {
             self.last_relics_key = Some(key);
         }
         self.relics_generation = self.relics_generation.wrapping_add(1);
+        let send_started = Instant::now();
         self.transport
             .send_messages(scan.to_chunks(self.relics_generation));
+        let send_took = send_started.elapsed();
+        if took + send_took >= SLOW_RELICS {
+            (self.log)(&format!(
+                "relics: scan took {} ms (table read {} ms, objects read {} ms, {} reads, chunk send {} ms)",
+                took.as_millis(),
+                timings.table.as_millis(),
+                timings.objects.as_millis(),
+                timings.reads,
+                send_took.as_millis()
+            ));
+        }
+        if let Some(at) = self.relics_requested_at.take() {
+            self.answered("relics", None, scan.notes.is_empty(), at);
+        }
     }
 
     fn run(&mut self) -> ProbeSnapshot {
@@ -2418,6 +2654,7 @@ mod tests {
             objects: None,
             stack: None,
             ops: Vec::new(),
+            received: Vec::new(),
         });
         d.tick(t0 + Duration::from_secs(6));
         assert_eq!(t.sent.borrow().len(), 2);
@@ -2449,6 +2686,7 @@ mod tests {
             objects: None,
             stack: None,
             ops: Vec::new(),
+            received: Vec::new(),
         });
         d.tick(t0 + Duration::from_millis(10_200));
         assert_eq!(t.relics.borrow().len(), 2);
@@ -2459,6 +2697,7 @@ mod tests {
             objects: None,
             stack: None,
             ops: Vec::new(),
+            received: Vec::new(),
         });
         d.tick(t0 + Duration::from_millis(10_400));
         assert_eq!(t.relics.borrow().len(), 2, "within one second of the last");
@@ -2478,6 +2717,7 @@ mod tests {
         let t = FakeTransport::new();
         let mut d = Driver::with_slot(m, &t, slot, 0, 0, |_| {});
         let req = crate::apply::ApplyRequest {
+            request_id: 11,
             hero_type: 3,
             vessel_id: 3000,
             relics: [0; 6],
@@ -2486,7 +2726,7 @@ mod tests {
             replace: false,
         };
         t.request.set(Requests {
-            ops: vec![ApplyOp::Apply(11, req), ApplyOp::Undo(12, false)],
+            ops: vec![ApplyOp::Apply(req), ApplyOp::Undo(12, false)],
             ..Requests::default()
         });
         d.tick(Instant::now());
@@ -2541,6 +2781,7 @@ mod tests {
             objects: None,
             stack: None,
             ops: Vec::new(),
+            received: Vec::new(),
         });
         let mut d = Driver::new(Mem::new(), &t, 0x1_4000_0000, |_| {});
         d.tick(Instant::now());
@@ -2637,5 +2878,99 @@ mod tests {
         );
         assert!(fitted.notes.iter().any(|n| n.contains("trimmed")));
         assert_eq!(fitted.per_hero.len(), 32, "heroes are kept");
+    }
+
+    static LOG: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    fn capture(l: &str) {
+        LOG.lock().unwrap().push(l.to_owned());
+    }
+
+    #[test]
+    fn driver_logs_requests_state_changes_and_status_once() {
+        let (m, slot, _) = world();
+        let t = FakeTransport::new();
+        let mut d = Driver::with_slot(m, &t, slot, 0, 0, capture);
+        let t0 = Instant::now();
+        d.tick(t0);
+        d.tick(t0 + Duration::from_secs(2));
+        t.request.set(Requests {
+            probe: true,
+            received: vec![Received {
+                kind: "probe",
+                id: None,
+                age: Duration::from_millis(42),
+            }],
+            ..Requests::default()
+        });
+        d.tick(t0 + Duration::from_secs(3));
+        d.tick(t0 + STATUS_INTERVAL + Duration::from_secs(3));
+        let log = LOG.lock().unwrap().clone();
+        let states: Vec<&String> = log.iter().filter(|l| l.starts_with("state:")).collect();
+        assert_eq!(states.len(), 1, "{log:?}");
+        assert_eq!(states[0], "state: loaded=true hero=4 connected=true");
+        assert!(log.contains(&"request: probe id=- received (queue age 42 ms)".to_owned()));
+        assert!(
+            log.iter()
+                .any(|l| l.starts_with("request: probe id=- answered ok=true in "))
+        );
+        let status: Vec<&String> = log.iter().filter(|l| l.starts_with("status:")).collect();
+        assert_eq!(status.len(), 1, "{log:?}");
+        assert!(status[0].contains("requests handled 1, last request probe"));
+        assert!(status[0].ends_with("undo available false"));
+    }
+
+    #[test]
+    fn received_line_and_tick_overrun_shapes() {
+        let r = Received {
+            kind: "apply",
+            id: Some(7),
+            age: Duration::from_millis(1500),
+        };
+        assert_eq!(r.line(), "request: apply id=7 received (queue age 1500 ms)");
+        let ms = Duration::from_millis;
+        assert_eq!(tick_overrun_line(ms(1999), ms(1), ms(1), ms(1)), None);
+        assert_eq!(
+            tick_overrun_line(ms(2500), ms(100), ms(2000), ms(50)).unwrap(),
+            "tick: took 2500 ms (probe 100, relics 2000, ops 50, other 350)"
+        );
+    }
+
+    #[test]
+    fn status_line_waits_for_the_interval_and_resets_on_disconnect() {
+        let t0 = Instant::now();
+        let mut st = Stats::default();
+        assert!(st.status_line(t0, true, false).is_none());
+        assert!(
+            st.status_line(t0 + Duration::from_secs(299), true, false)
+                .is_none()
+        );
+        st.handled = 3;
+        st.last = Some(("relics", t0 + Duration::from_secs(100)));
+        let line = st
+            .status_line(t0 + Duration::from_secs(300), true, true)
+            .unwrap();
+        assert_eq!(
+            line,
+            "status: connected for 300 s, requests handled 3, last request relics 200 s ago, undo available true"
+        );
+        assert!(
+            st.status_line(t0 + Duration::from_secs(400), true, true)
+                .is_none()
+        );
+        assert!(
+            st.status_line(t0 + Duration::from_secs(500), false, true)
+                .is_none()
+        );
+        assert!(st.connected_since.is_none());
+    }
+
+    #[test]
+    fn relic_scan_reports_timings_and_read_count() {
+        let m = Mem::new();
+        let (snap, timings) = crate::gaitem::scan_timed(&m, 0, 0x1000);
+        assert!(!snap.notes.is_empty());
+        assert_eq!(timings.reads, 1, "only the global was tried");
+        assert_eq!(timings.objects, Duration::ZERO);
     }
 }

@@ -37,6 +37,8 @@
 use nr_proto::{RelicEntry, RelicsSnapshot};
 
 use crate::probe::{MemoryReader, plausible_pointer};
+use std::cell::Cell;
+use std::time::{Duration, Instant};
 
 /// RVA of the global holding the `CSGaitemImp` instance pointer.
 pub const GAITEM_IMP_GLOBAL_RVA: u64 = 0x3c1_31c8;
@@ -101,11 +103,59 @@ impl Notes {
 /// the `CSGaitemImp` global (`base + GAITEM_IMP_GLOBAL_RVA`). Total: failures
 /// become notes and an empty or partial list.
 pub fn scan<R: MemoryReader>(reader: &R, base: u64, slot: u64) -> RelicsSnapshot {
+    scan_timed(reader, base, slot).0
+}
+
+/// Where a relic scan spent its time.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScanTimings {
+    /// Locating and reading the item table.
+    pub table: Duration,
+    /// Reading the objects the table points to.
+    pub objects: Duration,
+    /// Memory reads performed in total.
+    pub reads: u32,
+}
+
+/// Counts the reads made through it; used only by [`scan_timed`].
+struct CountingReader<'a, R> {
+    inner: &'a R,
+    reads: Cell<u32>,
+}
+
+impl<R: MemoryReader> MemoryReader for CountingReader<'_, R> {
+    fn read(&self, addr: u64, buf: &mut [u8]) -> bool {
+        self.reads.set(self.reads.get().saturating_add(1));
+        self.inner.read(addr, buf)
+    }
+}
+
+/// [`scan`] plus its [`ScanTimings`].
+pub fn scan_timed<R: MemoryReader>(
+    reader: &R,
+    base: u64,
+    slot: u64,
+) -> (RelicsSnapshot, ScanTimings) {
+    let counting = CountingReader {
+        inner: reader,
+        reads: Cell::new(0),
+    };
     let mut snap = RelicsSnapshot::default();
     let mut notes = Notes(Vec::new());
-    scan_into(reader, base, slot, &mut snap, &mut notes);
+    let started = Instant::now();
+    let table = locate_table(&counting, base, slot, &mut notes);
+    let mut timings = ScanTimings {
+        table: started.elapsed(),
+        ..ScanTimings::default()
+    };
+    if let Some(table) = table {
+        let objects_started = Instant::now();
+        read_objects(&counting, base, &table, &mut snap, &mut notes);
+        timings.objects = objects_started.elapsed();
+    }
+    timings.reads = counting.reads.get();
     snap.notes = notes.0;
-    snap
+    (snap, timings)
 }
 
 fn read_u64<R: MemoryReader>(r: &R, at: u64) -> Option<u64> {
@@ -113,24 +163,25 @@ fn read_u64<R: MemoryReader>(r: &R, at: u64) -> Option<u64> {
     r.read(at, &mut b).then(|| u64::from_le_bytes(b))
 }
 
-fn scan_into<R: MemoryReader>(
+/// Validates `CSGaitemImp` and reads its item table; `None` (with a note)
+/// when anything is off.
+fn locate_table<R: MemoryReader>(
     r: &R,
     base: u64,
     slot: u64,
-    snap: &mut RelicsSnapshot,
     notes: &mut Notes,
-) {
+) -> Option<Vec<u8>> {
     let Some(imp) = read_u64(r, slot) else {
         notes.add(format!("CSGaitemImp global at {slot:#x} is not readable"));
-        return;
+        return None;
     };
     if imp == 0 {
         notes.add("CSGaitemImp is not allocated yet".into());
-        return;
+        return None;
     }
     if !plausible_pointer(imp) {
         notes.add(format!("CSGaitemImp pointer {imp:#x} is implausible"));
-        return;
+        return None;
     }
     let want = base + GAITEM_IMP_VTABLE_RVA;
     match read_u64(r, imp) {
@@ -139,11 +190,11 @@ fn scan_into<R: MemoryReader>(
             notes.add(format!(
                 "CSGaitemImp at {imp:#x} has vtable {v:#x}, expected {want:#x}: refusing to read"
             ));
-            return;
+            return None;
         }
         None => {
             notes.add(format!("CSGaitemImp at {imp:#x} is not readable"));
-            return;
+            return None;
         }
     }
     let mut table = vec![0u8; TABLE_SLOTS * 8];
@@ -152,8 +203,19 @@ fn scan_into<R: MemoryReader>(
             "item table at {:#x} is not readable",
             imp + IMP_TABLE
         ));
-        return;
+        return None;
     }
+    Some(table)
+}
+
+/// Reads the relic objects the item `table` points to into `snap`.
+fn read_objects<R: MemoryReader>(
+    r: &R,
+    base: u64,
+    table: &[u8],
+    snap: &mut RelicsSnapshot,
+    notes: &mut Notes,
+) {
     let relic_vtable = base + ATQ_GAITEM_VTABLE_RVA;
     snap.slots_scanned = TABLE_SLOTS as u32;
     let mut unreadable = 0u32;

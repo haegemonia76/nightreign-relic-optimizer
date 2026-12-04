@@ -5,12 +5,14 @@
 //! dropped. The file is `nr-mod.log`, next to the DLL. Formatting is pure and
 //! platform independent so it is unit-tested on the host.
 
+use std::any::Any;
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// File name of the log, created next to the DLL.
 pub const LOG_FILE_NAME: &str = "nr-mod.log";
@@ -95,17 +97,106 @@ pub fn format_line(
     )
 }
 
-/// Appends one line to the log next to the DLL. Does nothing when the DLL path
-/// is unknown. Never panics and ignores I/O errors.
+/// An identical line is written at most once per this window.
+pub const REPEAT_WINDOW: Duration = Duration::from_secs(60);
+
+/// Most distinct messages the limiter remembers at once; further new messages
+/// are written unlimited rather than tracked.
+const MAX_TRACKED: usize = 256;
+
+#[derive(Debug)]
+struct Tracked {
+    level: Level,
+    since: Instant,
+    suppressed: u32,
+}
+
+/// Collapses identical messages: the first is written, repeats inside
+/// [`REPEAT_WINDOW`] are counted, and the next write after the window (of any
+/// message) emits `<message> (repeated N times)` for the counted ones. Pure:
+/// time is passed in.
+#[derive(Debug, Default)]
+pub struct RateLimiter {
+    tracked: HashMap<String, Tracked>,
+}
+
+impl RateLimiter {
+    /// New limiter that has seen nothing.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The lines to write now for `message` at `now`, in order: summaries of
+    /// expired windows that suppressed repeats, then `message` itself unless it
+    /// is a repeat inside its window.
+    pub fn admit(&mut self, now: Instant, level: Level, message: &str) -> Vec<(Level, String)> {
+        let mut out = Vec::new();
+        let expired: Vec<String> = self
+            .tracked
+            .iter()
+            .filter(|(_, t)| now.saturating_duration_since(t.since) >= REPEAT_WINDOW)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in expired {
+            if let Some(t) = self.tracked.remove(&key)
+                && t.suppressed > 0
+            {
+                out.push((t.level, format!("{key} (repeated {} times)", t.suppressed)));
+            }
+        }
+        if let Some(t) = self.tracked.get_mut(message) {
+            t.suppressed = t.suppressed.saturating_add(1);
+            return out;
+        }
+        if self.tracked.len() < MAX_TRACKED {
+            self.tracked.insert(
+                message.to_owned(),
+                Tracked {
+                    level,
+                    since: now,
+                    suppressed: 0,
+                },
+            );
+        }
+        out.push((level, message.to_owned()));
+        out
+    }
+}
+
+static LIMITER: Mutex<Option<RateLimiter>> = Mutex::new(None);
+
+/// Appends one line to the log next to the DLL. Identical lines are limited
+/// by [`RateLimiter`]. Does nothing when the DLL path is unknown. Never panics
+/// and ignores I/O errors.
 pub fn log(level: Level, message: &str) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let Some(dll) = dll_path() else { return };
+        let lines = match LIMITER.lock() {
+            Ok(mut g) => {
+                g.get_or_insert_with(RateLimiter::new)
+                    .admit(Instant::now(), level, message)
+            }
+            Err(_) => vec![(level, message.to_owned())],
+        };
         let secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let line = format_line(secs, level, std::process::id(), Some(dll), message);
-        append_line(&log_path_for(dll), &line);
+        let path = log_path_for(dll);
+        for (level, message) in lines {
+            let line = format_line(secs, level, std::process::id(), Some(dll), &message);
+            append_line(&path, &line);
+        }
     }));
+}
+
+/// The message of a caught panic when its payload is a string, else a fixed
+/// text.
+pub fn panic_message(payload: &(dyn Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "non-string panic payload".to_owned())
 }
 
 /// Logs an informational line (see [`log`]).
@@ -167,6 +258,73 @@ mod tests {
     fn log_path_is_next_to_dll() {
         let p = log_path_for(Path::new("/a/b/nr_mod.dll"));
         assert_eq!(p, Path::new("/a/b").join(LOG_FILE_NAME));
+    }
+
+    #[test]
+    fn rate_limiter_collapses_repeats_and_summarises() {
+        let t0 = Instant::now();
+        let mut rl = RateLimiter::new();
+        let msgs = |v: Vec<(Level, String)>| v.into_iter().map(|(_, m)| m).collect::<Vec<_>>();
+        assert_eq!(msgs(rl.admit(t0, Level::Info, "a")), ["a"]);
+        assert!(
+            rl.admit(t0 + Duration::from_secs(1), Level::Info, "a")
+                .is_empty()
+        );
+        assert!(
+            rl.admit(t0 + Duration::from_secs(59), Level::Info, "a")
+                .is_empty()
+        );
+        // A different message is not affected.
+        assert_eq!(
+            msgs(rl.admit(t0 + Duration::from_secs(30), Level::Warn, "b")),
+            ["b"]
+        );
+        // After the window: summary of the 2 suppressed, then the line again.
+        assert_eq!(
+            msgs(rl.admit(t0 + Duration::from_secs(61), Level::Info, "a")),
+            ["a (repeated 2 times)", "a"]
+        );
+        // `b` had no repeats: no summary, and it is written afresh.
+        assert_eq!(
+            msgs(rl.admit(t0 + Duration::from_secs(95), Level::Warn, "b")),
+            ["b"]
+        );
+    }
+
+    #[test]
+    fn rate_limiter_flushes_a_summary_on_any_later_line() {
+        let t0 = Instant::now();
+        let mut rl = RateLimiter::new();
+        rl.admit(t0, Level::Warn, "x");
+        rl.admit(t0, Level::Warn, "x");
+        let out = rl.admit(t0 + Duration::from_secs(120), Level::Info, "other");
+        assert_eq!(
+            out,
+            [
+                (Level::Warn, "x (repeated 1 times)".to_owned()),
+                (Level::Info, "other".to_owned())
+            ]
+        );
+    }
+
+    #[test]
+    fn rate_limiter_memory_is_bounded() {
+        let t0 = Instant::now();
+        let mut rl = RateLimiter::new();
+        for i in 0..(MAX_TRACKED + 50) {
+            assert_eq!(rl.admit(t0, Level::Info, &format!("m{i}")).len(), 1);
+        }
+        assert_eq!(rl.tracked.len(), MAX_TRACKED);
+    }
+
+    #[test]
+    fn panic_message_reads_string_payloads() {
+        let a = catch_unwind(|| panic!("boom {}", 1)).unwrap_err();
+        assert_eq!(panic_message(&*a), "boom 1");
+        let b = catch_unwind(|| panic!("static")).unwrap_err();
+        assert_eq!(panic_message(&*b), "static");
+        let c = catch_unwind(|| std::panic::panic_any(7u8)).unwrap_err();
+        assert_eq!(panic_message(&*c), "non-string panic payload");
     }
 
     #[test]

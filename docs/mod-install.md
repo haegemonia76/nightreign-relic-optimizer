@@ -104,7 +104,7 @@ Log lines are in `nr-mod.log`; app messages appear in the result text or the `Mo
 | `Mod: waiting for the game` stays | The mod has not connected | Check the last `link:` lines in `nr-mod.log`: `link: no usable link file in: ...` means no candidate exists or none accepted the connection (see "How the mod finds the app"). Is the app running? On Linux/Proton start it with `--link-dir <DLL folder>`. The mod retries by itself, no game restart needed |
 | `Mod: link not running (...)` | The app could not open or write the link | Check the folder and port; `--link-port N` |
 | `Mod: Easy Anti-Cheat detected (...)` / `eac_detected` | An EAC process is running on the machine | Close it; use me3 only |
-| `the mod did not answer within N s` | The mod is not responding (frozen or paused game, mod inert, not connected) | See `nr-mod.log`; wait and retry |
+| `the mod did not answer within N s` | The mod is not responding (frozen or paused game, mod inert, not connected), is busy (a relic scan can take many seconds) | See "Which log says what": the mod's `request:` and `relics:` lines show whether it received the request, how long it waited and what was slow; wait and retry |
 | `confirmation_required` | The one-time confirmation in the app is missing | Confirm in the app that the mod may edit the running game (`POST /api/mod/ack`), then retry |
 | `the game has no loaded character` / `character_not_loaded` | The mod sees defaults only | Load the character, stand in the Hold, retry |
 | `relic_ambiguous` | The build has relics with identical copies; the game's copy cannot be identified by content | Not applied in game; use another build or a different copy |
@@ -113,18 +113,36 @@ Log lines are in `nr-mod.log`; app messages appear in the result text or the `Mo
 
 ## Where the logs are
 
-- `nr-mod.log` in the DLL folder: one line per event (UTC time, level, version, process id, DLL path, message). Every apply step (plan, old value, new value, result) is logged.
+- `nr-mod.log` in the DLL folder: one line per event (UTC time, level, version, process id, DLL path, message). Every apply step (plan, old value, new value, result) is logged. An identical line repeats at most once a minute; the next line after that minute adds `(repeated N times)`.
+- `nr-app.log` in the app's config folder, next to `weights.toml` and `mod-ack.toml`: `%APPDATA%\nr-optimizer\nr-app.log` on Windows, `~/.config/nr-optimizer/nr-app.log` on Linux (`$XDG_CONFIG_HOME` is honoured). With `--weights FILE` it sits in that file's folder. Lines look like `2026-12-04T19:17:28Z INFO <message>`. It is appended to, and when it passes 2 MiB it is renamed to `nr-app.log.1` (the older copy is replaced) and a new file starts. The app's console window may close at once; this file keeps what it printed. `GET http://127.0.0.1:7878/api/diagnostics` shows its path, size and last 20 lines.
 - me3 log: on Linux `~/.local/share/me3/logs/<profile>/`. The Windows location is UNKNOWN here; see me3's documentation.
-- `nr-app` output in the terminal that started it.
 
-## Reporting a bug
+### Which log says what
 
-Send, with a short description of what you did and what happened:
+| Question | Look in | Line shapes |
+|---|---|---|
+| Did the app start, which install, saves, weights, link file, address? | `nr-app.log` | `nightreign-relic-optimizer ... started, os=...`, `install:`, `saves found:`, `game data loaded in`, `weights:`, `mod link: listening on ...; link file ...`, `serving http://...` |
+| Is the mod connected, when did it drop and why? | both | mod: `link: connected peer=127.0.0.1:PORT protocol=N file=PATH`, `link: disconnected after N s: <reason>`, `link: attempt failed: <error>` (once per distinct error), `link: not connected after N attempts, last error: ...` (5th, 20th, then every 100th); app: `mod link: mod connected: peer=... mod_version=... game_version=... build_hash=...`, `mod link: mod disconnected after N s: <reason>`, `mod link: refused ...: <reason>` |
+| Did the request reach the mod, and how long did the mod take? | `nr-mod.log` | `request: <kind> id=<n> received (queue age <ms> ms)` and `request: <kind> id=<n> answered ok=<true/false> in <ms> ms`, kind is `probe`, `relics`, `stack`, `objects`, `screen`, `apply` or `undo` (`id=-` for probe and relics, which have none). A large queue age means the mod's probe loop was busy with something else |
+| What was a slow step? | `nr-mod.log` | `probe: took <ms> ms` (200 ms or more), `relics: scan took <ms> ms (table read <ms> ms, objects read <ms> ms, <n> reads, chunk send <ms> ms)` (200 ms or more), `tick: took <ms> ms (probe <a>, relics <b>, ops <c>, other <d>)` (2 s or more) |
+| What does the mod think the game state is? | `nr-mod.log` | `state: loaded=<bool> hero=<n or -> connected=<bool>` (only when it changes), `status: connected for N s, requests handled N, last request <kind> N s ago, undo available <bool>` every 5 minutes while connected |
+| Why was a real apply refused? | `nr-mod.log` and `nr-app.log` | mod: `apply: id=<n> hero ... dry_run=<b> replace=<b> confirmed=<b>: refused/failed: <reason>` (for example "an earlier apply can still be undone"); app: `mod apply: hero=<n> vessel=<id> dry_run=<b> replace=<b> -> refused by mod id=<n>: <the mod's reason> in <ms> ms`, `mod apply: ... -> rejected <code> (<status>)`, `mod: confirmation_required ...`, `mod: mod_timeout, request id=<n> got no answer within <ms> ms` |
+| Did the app wait too long, or did the answer come late? | `nr-app.log` | `mod link: queued <kind> id=<n>` and `mod link: answer <kind> id=<n> ... after <ms> ms`; compare with the `mod_timeout` line and the mod's `request:` lines |
+| What did the app do on the save? | `nr-app.log` | `load: <path> (<sl2/co2>) -> N profile(s)`, `add preset: path=... kind=... hero=<n> vessel=<id> name_len=<n> [risk_accepted=yes/no] -> ok backup=<path>` or `failed <code> ...`, `risk_acceptance_required` for an `.sl2` without acceptance |
+| What HTTP calls were made? | `nr-app.log` | `http: <METHOD> /api/... -> <status> in <ms> ms`. The polled GETs (`/api/state`, `/api/mod/*`) appear only when they fail or take a second or more. Query strings and bodies are never logged. |
+| A crash inside the mod | `nr-mod.log` | `probe: panicked: <message>`, `apply: panicked: <message>`, `relics: scan panicked: <message>`, `screen: scan panicked: <message>`, `init: panicked: <message>` |
 
-- `nr-mod.log` (it contains your DLL folder path; remove it if you mind),
-- the me3 log of that run,
-- the terminal output of `nr-app` and the text of the app's result message,
-- the game version (the `Mod:` header shows it) and the mod version.
+The mod's log never holds relic names or game text, only ids and numbers, and neither log holds the link token.
+
+## What to send when reporting a problem
+
+Send, with a short description of what you did, what you expected and what happened (and roughly when, in your own time zone):
+
+1. `nr-mod.log` (it contains your DLL folder path; remove it if you mind).
+2. `nr-app.log`, and `nr-app.log.1` if it exists.
+3. The output of `GET http://127.0.0.1:7878/api/diagnostics` (versions, paths, link and mod state, last app log lines).
+4. The me3 log of that run.
+5. The text of the app's result message or the `Mod:` header, the game version and the mod version.
 
 Do **not** send saves (`.co2`, `.sl2`): they hold account data. If a probe JSON is requested (`/api/mod/probe`), it contains no save file, but check it before sending.
 

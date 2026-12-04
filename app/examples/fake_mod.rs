@@ -15,6 +15,11 @@
 //! exists only on steps 3 to 8 (4 requests per step), and the shown hero in a
 //! word of it (Duchess 4, Ironeye 3, a third hero 2).
 //!
+//! `--inventory` also sends an empty relic inventory, so the app accepts a
+//! build whose six slots are all empty (`relics: [0,0,0,0,0,0]`) and forwards
+//! it, which is enough to try apply, refusal and timeout paths without game
+//! memory.
+//!
 //! `--hero N` is the hero_type (1-10) the fake game shows (default 3),
 //! `--closed` reports the relic list as closed, `--answer` is how apply
 //! requests are answered (default `ok`; `silent` never answers, which makes
@@ -32,7 +37,7 @@ fn main() -> Result<(), String> {
         .ok_or("usage: fake_mod <link dir or nr-link.json> [--hero N] [--closed] [--answer ok|error|silent]")?
         .into();
     let (mut hero, mut open, mut answer) = (3u8, true, "ok".to_owned());
-    let (mut demo, mut requests) = (false, 0u64);
+    let (mut demo, mut requests, mut inventory) = (false, 0u64, false);
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--hero" => {
@@ -43,6 +48,7 @@ fn main() -> Result<(), String> {
             }
             "--closed" => open = false,
             "--demo-screen" => demo = true,
+            "--inventory" => inventory = true,
             "--answer" => answer = args.next().ok_or("--answer needs a value")?,
             other => return Err(format!("unknown argument `{other}`")),
         }
@@ -79,6 +85,11 @@ fn main() -> Result<(), String> {
                     ..Default::default()
                 },
             });
+            if inventory {
+                for chunk in nr_proto::RelicsSnapshot::default().to_chunks(1) {
+                    link.send(chunk);
+                }
+            }
             announced = true;
         } else if !link.is_connected() {
             announced = false;
