@@ -32,6 +32,10 @@ const LOADOUTS_JS: &str = include_str!("../assets/loadouts.js");
 const WEIGHTS_CSS: &str = include_str!("../assets/weights.css");
 const TARGETS_JS: &str = include_str!("../assets/targets.js");
 const TARGETS_CSS: &str = include_str!("../assets/targets.css");
+const RELICPINS_JS: &str = include_str!("../assets/relicpins.js");
+const RELICPINS_CSS: &str = include_str!("../assets/relicpins.css");
+const LOADSTATE_JS: &str = include_str!("../assets/loadstate.js");
+const SKELETON_CSS: &str = include_str!("../assets/skeleton.css");
 
 /// Largest accepted request body.
 const MAX_BODY: u64 = 64 * 1024;
@@ -195,6 +199,23 @@ fn profile_param(query: &str) -> Result<usize, ApiError> {
         .ok_or_else(|| ApiError::new(400, "bad_request", "`profile` must be a number"))
 }
 
+/// `pin=<handle>,<handle>,...`: decimal relic handles (the `ga_handle` of the
+/// builds). Absent or empty means no pins. Count, duplicates and relic
+/// validity are checked by `AppState::builds_pinned`.
+fn pins_param(query: &str) -> Result<Vec<u32>, ApiError> {
+    let Some(list) = query_param(query, "pin") else {
+        return Ok(Vec::new());
+    };
+    list.split(',')
+        .filter(|h| !h.is_empty())
+        .map(|h| {
+            h.parse::<u32>().map_err(|_| {
+                ApiError::bad("`pin` must be a comma-separated list of relic handles (numbers)")
+            })
+        })
+        .collect()
+}
+
 fn api(state: &mut AppState, req: &HttpRequest) -> Result<Value, ApiError> {
     let bad = |m: &str| ApiError::new(400, "bad_request", m);
     match (req.method.as_str(), req.path.as_str()) {
@@ -238,7 +259,8 @@ fn api(state: &mut AppState, req: &HttpRequest) -> Result<Value, ApiError> {
                     ApiError::bad(format!("`count` must be a number from 1 to {MAX_COUNT}"))
                 })?,
             };
-            state.builds_for(profile, hero, &mix, vessel, target.as_deref(), count)
+            let pins = pins_param(&req.query)?;
+            state.builds_pinned(profile, hero, &mix, vessel, target.as_deref(), count, &pins)
         }
         ("GET", "/api/targets") => Ok(crate::targets_api::targets_json()),
         ("GET", "/api/loadouts") => {
@@ -396,6 +418,10 @@ fn route_inner(state: &mut AppState, req: &HttpRequest, port: u16) -> HttpRespon
         "/weights.css" => HttpResponse::asset("text/css; charset=utf-8", WEIGHTS_CSS),
         "/targets.js" => HttpResponse::asset("text/javascript; charset=utf-8", TARGETS_JS),
         "/targets.css" => HttpResponse::asset("text/css; charset=utf-8", TARGETS_CSS),
+        "/relicpins.js" => HttpResponse::asset("text/javascript; charset=utf-8", RELICPINS_JS),
+        "/relicpins.css" => HttpResponse::asset("text/css; charset=utf-8", RELICPINS_CSS),
+        "/loadstate.js" => HttpResponse::asset("text/javascript; charset=utf-8", LOADSTATE_JS),
+        "/skeleton.css" => HttpResponse::asset("text/css; charset=utf-8", SKELETON_CSS),
         _ => HttpResponse::error(&ApiError::new(404, "not_found", "not found")),
     }
 }
@@ -576,6 +602,14 @@ mod tests {
         assert_eq!(route(&mut st, &get("/targets.js", ""), 7878).status, 200);
         assert_eq!(route(&mut st, &get("/targets.css", ""), 7878).status, 200);
         assert_eq!(route(&mut st, &get("/loadouts.js", ""), 7878).status, 200);
+        for asset in [
+            "/relicpins.js",
+            "/relicpins.css",
+            "/loadstate.js",
+            "/skeleton.css",
+        ] {
+            assert_eq!(route(&mut st, &get(asset, ""), 7878).status, 200, "{asset}");
+        }
         assert_eq!(route(&mut st, &get("/nope", ""), 7878).status, 404);
     }
 
@@ -674,6 +708,8 @@ mod tests {
             "profile=0&hero=3&objective=damage&count=0",
             "profile=0&hero=3&objective=damage&count=11",
             "profile=0&hero=3&objective=damage&count=x",
+            "profile=0&hero=3&objective=damage&pin=x",
+            "profile=0&hero=3&objective=damage&pin=1,-2",
         ] {
             let r = route(&mut st, &get("/api/builds", q), 7878);
             assert_eq!(r.status, 400, "{q}");

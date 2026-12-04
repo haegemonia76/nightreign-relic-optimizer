@@ -84,6 +84,14 @@ test("Clear locks re-runs only when the shown results used locks", () => {
   assert.equal(P.bar(P.setApplied(r.state, [])).visible, false);
 });
 
+test("a pin conflict is announced instead of a locked result", () => {
+  const st = P.setApplied(lock(fresh(), 1, 2), [1, 2], true);
+  assert.equal(P.bar(st).note, "No build can keep these locked relics");
+  assert.equal(P.clear(st).rerun, true, "Clear locks still re-runs a plain search");
+  assert.equal(P.setApplied(st, [1, 2]).conflict, false);
+  assert.equal(P.sync(st, scope({ hero: "wylder" })).conflict, false);
+});
+
 test("applied locks follow the server's answer", () => {
   const st = P.setApplied(lock(fresh(), 4, 8), [4, 8]);
   assert.deepEqual(st.applied, [4, 8]);

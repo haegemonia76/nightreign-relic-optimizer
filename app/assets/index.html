@@ -8,6 +8,8 @@
 <link rel="stylesheet" href="/weights.css">
 <link rel="stylesheet" href="/targets.css">
 <link rel="stylesheet" href="/mix.css">
+<link rel="stylesheet" href="/relicpins.css">
+<link rel="stylesheet" href="/skeleton.css">
 </head>
 <body>
 <header class="top">
@@ -118,13 +120,9 @@
         <label class="check"><input type="checkbox" id="dry-run" checked><span class="box" aria-hidden="true"></span><strong>Dry run</strong></label>
         <span class="muted">Checks the build and shows what would change; nothing is written.</span>
       </div>
-      <div class="undo-row">
-        <button type="button" id="undo-btn" class="quiet" disabled>Undo last in-game apply</button>
-        <button type="button" id="revoke-btn" class="quiet" hidden>Revoke permission</button>
-        <span id="undo-result" class="game-result" role="status"></span>
-      </div>
       <p class="muted notes">Apply in game edits the running game from the Hold (Relic Rites closed). <strong>Add preset to save</strong> edits the <code>.co2</code> while the game is closed (backup first). The <code>.sl2</code> is only edited after an explicit risk acceptance.</p>
     </div>
+    <div id="pin-bar" class="pin-bar" role="group" aria-label="Locked relics" hidden></div>
     <div id="build-tabs" class="build-tabs" role="tablist" aria-label="Build"></div>
     <div id="results"></div>
     <div id="legend"></div>
@@ -135,7 +133,7 @@
     <div class="act-btns">
       <button type="button" id="apply-btn" class="primary">Apply in game</button>
       <button type="button" id="preset-btn">Add preset<span class="hide-sm"> to save</span>...</button>
-      <button type="button" id="undo-btn-bar" class="quiet bar-only" disabled>Undo</button>
+      <button type="button" id="undo-btn" disabled aria-label="Undo last in-game apply">Undo<span class="hide-sm"> last in-game apply</span></button>
     </div>
     <p id="game-why" class="muted small game-why"></p>
     <div id="apply-result" class="game-result" role="status"></div>
@@ -169,6 +167,8 @@
 <script src="/dialog.js"></script>
 <script src="/mix.js"></script>
 <script src="/applyplan.js"></script>
+<script src="/loadstate.js"></script>
+<script src="/relicpins.js"></script>
 <script src="/app.js"></script>
 <script src="/weights.js"></script>
 <script src="/targets.js"></script>

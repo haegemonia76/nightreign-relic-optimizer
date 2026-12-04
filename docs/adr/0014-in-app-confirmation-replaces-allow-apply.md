@@ -27,7 +27,7 @@ What the gate protects: the user must knowingly allow a tool to edit the running
 
 ## Consequences
 
-* The UI must obtain the acknowledgement (a one-time dialog calling `POST /api/mod/ack`) and stop describing `nr-mod.toml`; that work is separate from this decision.
+* The UI obtains the acknowledgement inside the one "Apply in the running game?" dialog of the first real apply (its confirm button calls `POST /api/mod/ack`, then applies), or in a single permission dialog when the first action is an undo. Every user action shows at most one dialog; the same apply dialog also says that an earlier undoable apply is replaced and the request then carries `replace: true`. The UI has no revoke button: the endpoint stays, and the permission is withdrawn by deleting `mod-ack.toml` in the app's config folder. Undo has no confirmation dialog.
 * The confirmation is stored per app config directory, not per game install or per character.
 * A process that can reach the loopback app can post the acknowledgement. The existing request guards (Host and Origin checks, JSON-only POST) keep other web pages out; the acknowledgement is consent, not authentication.
 

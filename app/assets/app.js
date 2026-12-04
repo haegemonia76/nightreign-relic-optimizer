@@ -10,11 +10,9 @@ const S = {
   profile: null,    // selected profile index
   hero: null,       // selected hero key
   mix: Mix.defaultMix(), // build mix (mix.js), moved by the gauges of mixpanel.js
-  buildAbort: null, // AbortController of the in-flight /api/builds request
   vessel: "best",   // selected vessel id (string) or "best" for the best of all vessels
   vesselScope: null, // "profile/hero" the selection belongs to
   heroes: [],
-  buildToken: 0,
   heroSource: "manual", // "game" while the hero was taken from the mod, else "manual"
   gameHeroPending: false, // take the game hero when the hero list is next built (first connect)
   dryTouched: false,      // the user toggled Dry run: their choice wins over the default
@@ -26,6 +24,11 @@ const S = {
 };
 
 const $ = (id) => document.getElementById(id);
+
+// Sequence, debounce and skeleton timing of the /api/builds requests
+// (loadstate.js). The builds on screen are dimmed while a request is pending
+// and replaced by skeletons only when it is slow; see setBuildsPending.
+const Loader = LoadState.create({ onPending: setBuildsPending, onSkeleton: setBuildsSkeleton });
 
 // The Apply in game / Add preset buttons live inside the shown build card and
 // are parked in the page while no card is shown, so that they stay reachable.
@@ -143,7 +146,7 @@ async function loadSave(keepSelection) {
   }
   const prev = { profile: S.profile, hero: S.hero };
   updateSaveNote();
-  S.buildToken++;
+  Loader.invalidate();
   S.notice = null;
   try {
     S.loaded = await api("/api/load", { path });
@@ -167,6 +170,7 @@ function renderLoaded(prev) {
   $("results-section").hidden = $("profile-section").hidden;
   $("weights-panel").hidden = $("profile-section").hidden;
   if ($("profile-section").hidden) {
+    Loader.reset();
     $("profile-counts").textContent = "";
     updateSetupSummary();
     showLoadouts();
@@ -240,7 +244,6 @@ async function loadHeroes(preferred) {
 }
 
 async function showBuilds() {
-  const token = ++S.buildToken;
   const box = $("results");
   const info = S.heroes.find((h) => h.key === S.hero);
   $("hero-info").textContent = info && info.vessels !== undefined ? `${info.vessels} usable vessel(s)` : "";
@@ -249,38 +252,87 @@ async function showBuilds() {
     S.vesselScope = scope;
     S.vessel = "best";
   }
-  S.current = null;
-  S.data = null;
-  parkActions();
-  clearBuildChrome();
-  updateGameButtons();
   if (S.state && !S.state.game_data.ready) {
+    Loader.reset();
+    S.current = null;
+    S.data = null;
+    parkActions();
+    clearBuildChrome();
+    updateGameButtons();
     box.replaceChildren(banner("error", "Builds need the game data, which could not be loaded (see above)."));
     return;
   }
-  box.replaceChildren(el("p", { class: "muted", text: "Optimising..." }));
-  // A newer request supersedes the one in flight.
-  if (S.buildAbort) S.buildAbort.abort();
-  const abort = (S.buildAbort = new AbortController());
+  const pins = pinsForRequest();
+  // The previous builds stay on screen (dimmed) until the answer arrives or
+  // the wait gets long enough for the skeleton; a newer request supersedes
+  // the one in flight and only the latest answer is rendered.
+  const req = Loader.start(Boolean(S.data) || box.childElementCount > 0);
   let data;
   try {
-    data = await api(`/api/builds?profile=${S.profile}&hero=${S.hero}&mix=${encodeURIComponent(Mix.toQuery(S.mix))}&vessel=${S.vessel}${targetQuery()}`, undefined, abort.signal);
+    data = await api(`/api/builds?profile=${S.profile}&hero=${S.hero}&mix=${encodeURIComponent(Mix.toQuery(S.mix))}&vessel=${S.vessel}${targetQuery()}${pins}`, undefined, req.signal);
   } catch (e) {
-    if (token !== S.buildToken) return;
+    if (!Loader.isLatest(req.id)) return;
     if (S.vessel !== "best") {
       // The chosen vessel is no longer usable (for instance after reloading the save).
       S.vessel = "best";
       showBuilds();
       return;
     }
+    Loader.done(req.id);
+    S.current = null;
+    S.data = null;
+    parkActions();
+    clearBuildChrome();
+    updateGameButtons();
     box.replaceChildren(banner("error", e.message));
     return;
   }
-  if (token !== S.buildToken) return;
+  if (!Loader.done(req.id)) return;
   S.data = data;
   S.buildIdx = 0;
+  pinsApplied(data);
   renderVessels(data.vessels);
   renderBuilds();
+}
+
+// While builds are being recomputed the shown ones are dimmed and cannot be
+// used (inert: no focus, no clicks, so no apply of a stale build).
+function setBuildsPending(on) {
+  for (const id of ["results", "build-tabs"]) {
+    const node = $(id);
+    node.classList.toggle("is-loading", on);
+    node.toggleAttribute("inert", on);
+    node.setAttribute("aria-busy", String(on));
+  }
+  if (!on) $("results").style.minHeight = "";
+}
+
+// Skeleton placeholders with the layout of the real tabs and card; the
+// results box keeps its height so that the page does not jump.
+function setBuildsSkeleton(on) {
+  const box = $("results");
+  const tabs = $("build-tabs");
+  for (const node of [box, tabs]) node.classList.toggle("is-skeleton", on);
+  if (!on) return;
+  box.style.minHeight = `${box.offsetHeight}px`;
+  S.current = null;
+  S.data = null;
+  parkActions();
+  clearBuildChrome();
+  updateGameButtons();
+  tabs.replaceChildren(...[0, 1, 2, 3, 4].map(() => el("button", { type: "button", class: "skel skel-tab", tabindex: "-1", "aria-hidden": "true" })));
+  box.replaceChildren(skeletonCard());
+}
+
+function skeletonCard() {
+  const bar = (cls) => el("span", { class: `skel ${cls}` });
+  const slot = (deep) => el("div", { class: deep ? "slot deep" : "slot" }, [
+    el("div", { class: "slot-head" }, [bar("skel-name"), bar("skel-pts")]),
+    el("ul", {}, [0, 1, 2].map(() => el("li", {}, [bar("skel-line")]))),
+  ]);
+  const head = el("div", { class: "build-head" }, [bar("skel-rank"), bar("skel-vessel"), bar("skel-chips"), bar("skel-score")]);
+  const slots = el("div", { class: "slots" }, [slot(false), slot(false), slot(false), slot(true), slot(true), slot(true)]);
+  return el("div", { class: "build skeleton", "aria-hidden": "true" }, [head, slots]);
 }
 
 function clearBuildChrome() {
@@ -301,6 +353,13 @@ function renderBuilds() {
     box.append(banner("warn", `${data.hero.name} has no loadout in this profile, so no vessels are known for it.`));
   }
   if (data.ownership_note) box.append(banner("warn", data.ownership_note));
+  if (data.builds.length === 0 && data.pin_message) {
+    // The locked relics fit no vessel: the reason replaces the builds; the
+    // bar above keeps Clear locks within reach.
+    box.append(banner("warn", data.pin_message));
+    updateGameButtons();
+    return;
+  }
   if (data.builds.length === 0) {
     box.append(el("p", {
       text: data.vessel
@@ -325,6 +384,7 @@ function renderBuilds() {
   const build = data.builds[S.buildIdx];
   S.current = { build, hero: data.hero };
   box.append(card(build));
+  syncPinButtons();
   $("legend").replaceChildren(legend(data.colour_legend || []));
   $("preset-btn").disabled = !(S.loaded && S.loaded.writable);
   updateGameButtons();
@@ -409,6 +469,7 @@ function slotView(s) {
     dot,
     el("span", { class: s.caption ? "name has-tip" : "name", text: s.name, title: s.caption || "" }),
     el("span", { class: "score", text: fmt(s.score) }),
+    pinButton(s.ga_handle),
   ]);
   const list = el("ul", {}, s.effects.map((e) => {
     const cls = [e.curse ? "curse" : "", e.stacked && !e.inert ? "stacked" : "", e.inert ? "inert" : ""].join(" ").trim();
@@ -613,6 +674,20 @@ function syncDryDefault() {
   $("dry-run-bar").checked = want;
 }
 
+const PERMISSION_TEXT = "Apply in game writes the chosen relics into the memory of the running game (seven small checked writes, with undo). It is limited to the one game build the mod knows, is refused otherwise, and never touches your save file directly. Nothing is written for a dry run. You only confirm once.";
+
+// Stores the permission (POST /api/mod/ack); throws a user-facing error.
+async function storeAck() {
+  try {
+    await api("/api/mod/ack", { accept: true });
+  } catch (e) {
+    throw new Error(e.code === "no_config_dir"
+      ? "The app has no configuration folder, so the permission cannot be stored. Nothing was allowed."
+      : `${e.message} Nothing was allowed.`);
+  }
+  await refreshState(true);
+}
+
 // Opens the one-time permission dialog; resolves true once the
 // acknowledgement was stored, false when cancelled.
 async function askAck() {
@@ -623,39 +698,14 @@ async function askAck() {
     dismissable: false,
     confirmText: "I understand, allow",
     initialFocus: "confirm",
-    body: ["Apply in game writes the chosen relics into the memory of the running game (seven small checked writes, with undo). It is limited to the one game build the mod knows, is refused otherwise, and never touches your save file directly. Nothing is written for a dry run. You only confirm once; you can revoke this at any time."],
-    onConfirm: async () => {
-      try {
-        await api("/api/mod/ack", { accept: true });
-      } catch (e) {
-        throw new Error(e.code === "no_config_dir"
-          ? "The app has no configuration folder, so the permission cannot be stored. Nothing was allowed."
-          : `${e.message} Nothing was allowed.`);
-      }
-      await refreshState(true);
-    },
+    body: [PERMISSION_TEXT],
+    onConfirm: storeAck,
   });
   return r.confirmed;
 }
 
-async function revokeAck() {
-  const out = $("undo-result");
-  try {
-    await api("/api/mod/ack", { accept: false });
-    out.className = "game-result ok";
-    out.textContent = "Permission revoked. Real applies and undo ask again.";
-  } catch (e) {
-    out.className = "game-result error";
-    out.textContent = e.code === "no_config_dir"
-      ? "The app has no configuration folder, so there is nothing to revoke."
-      : e.message;
-  }
-  await refreshState(true);
-}
-
 async function requestApply() {
   if (!S.current) return;
-  if (!dryRun() && !applyConfirmed() && !(await askAck())) return;
   applyInGame(S.current.build, S.current.hero, $("apply-btn"), $("apply-result"));
 }
 
@@ -704,18 +754,30 @@ function changesSentence(r, label) {
 
 async function applyInGame(build, hero, btn, out) {
   const dry = dryRun();
-  if (!dry && !(await Dialog.confirm({
-    title: `Apply ${hero.name}, ${build.vessel_label} in the running game?`,
-    body: [
-      "This REPLACES the relics currently in that vessel in the game's memory and makes it the hero's current vessel. " +
-      "You must be in the Hold with the Relic Rites screen closed. " +
-      "The game keeps the change and writes it at its next save; the save file is not modified by this tool. " +
-      "You can undo it in this session.",
-    ],
-    confirmText: "Apply in game",
-    danger: true,
-  }))) {
-    return;
+  // One dialog per real apply: effect, plus the permission while it is not
+  // given yet, plus the replace notice while an earlier apply is undoable.
+  const m = modState();
+  const plan = ApplyPlan.applyDialogPlan({ confirmed: applyConfirmed(), undoAvailable: !!(m && m.undo_available) });
+  if (!dry) {
+    const text = {
+      effect: "This REPLACES the relics currently in that vessel in the game's memory and makes it the hero's current vessel. " +
+        "You must be in the Hold with the Relic Rites screen closed. " +
+        "The game keeps the change and writes it at its next save; the save file is not modified by this tool. " +
+        "You can undo it in this session.",
+      permission: PERMISSION_TEXT,
+      replace: "An earlier in-game apply can still be undone. Applying this build replaces it: the earlier apply stays in the game but can no longer be undone from here. " +
+        "To keep the ability to undo it, cancel and press 'Undo last in-game apply' first.",
+    };
+    const r = await Dialog.custom({
+      title: `Apply ${hero.name}, ${build.vessel_label} in the running game?`,
+      role: "alertdialog",
+      danger: true,
+      dismissable: !plan.storePermission,
+      confirmText: plan.storePermission ? "I understand, apply in game" : "Apply in game",
+      body: plan.paragraphs.map((k) => text[k]),
+      onConfirm: plan.storePermission ? storeAck : undefined,
+    });
+    if (!r.confirmed) return;
   }
   btn.disabled = true;
   out.className = "game-result";
@@ -734,22 +796,12 @@ async function applyInGame(build, hero, btn, out) {
       dry_run: dry,
       replace,
     });
-    let r = await send(false);
-    // The mod keeps one undo snapshot. A second real apply needs the first one
-    // to be undone or replaced; offer to replace it.
+    const r = await send(plan.replace && !dry);
     if (!r.ok && !dry && /can still be undone/.test(r.error || "")) {
-      if (await Dialog.confirm({
-        title: "An earlier in-game apply can still be undone",
-        body: [
-          "Applying this build replaces it: the earlier apply stays in the game but can no longer be undone from here. " +
-          "To keep the ability to undo it, cancel and press 'Undo last in-game apply' first.",
-          "Apply this build anyway?",
-        ],
-        confirmText: "Apply anyway",
-        danger: true,
-      })) {
-        r = await send(true);
-      }
+      // Stale state: no second dialog, ask for a fresh press instead.
+      await refreshState(true);
+      say("error", `An earlier in-game apply can still be undone and the app did not know. Nothing was applied. Press Apply in game again.${tail}`);
+      return;
     }
     const warn = r.warnings && r.warnings.length ? ` ${r.warnings.join(" ")}` : "";
     if (r.ok) {
@@ -805,14 +857,9 @@ function lateAnswerText(late, what) {
 }
 
 async function undoInGame() {
-  const out = $("undo-result");
-  if (!(await Dialog.confirm({
-    title: "Restore the last in-game apply?",
-    body: "Restore what the last in-game apply changed? (Only works while the game has not changed that vessel since.)",
-    confirmText: "Restore",
-  }))) return;
+  const out = $("apply-result");
+  if (!applyConfirmed() && !(await askAck())) return;
   $("undo-btn").disabled = true;
-  $("undo-btn-bar").disabled = true;
   out.className = "game-result";
   out.textContent = "Waiting for the game...";
   try {
@@ -832,18 +879,20 @@ async function undoInGame() {
         : `${e.message} Nothing was changed.`;
     }
   } finally {
-    await refreshState();
+    await refreshState(true);
   }
 }
 
 function updateUndoButton() {
   const m = modState();
   const off = !(m && m.connected && m.undo_available && m.eac.status === "not_running");
-  const title = off ? "Nothing to undo (or the mod is not connected)" : "Restore the vessel as it was before the last in-game apply";
-  for (const id of ["undo-btn", "undo-btn-bar"]) {
-    $(id).disabled = off;
-    $(id).title = title;
-  }
+  const why = !m || !m.connected ? "The mod is not connected"
+    : m.eac.status !== "not_running" ? "Easy Anti-Cheat is running"
+    : !m.undo_available ? "Nothing to undo: no in-game apply from this session can be undone"
+    : "";
+  const btn = $("undo-btn");
+  btn.disabled = off;
+  btn.title = off ? why : "Restore the vessel as it was before the last in-game apply";
 }
 
 // Polls the state so the Mod line, the game hero and the Apply in game
@@ -862,7 +911,6 @@ async function refreshState(force) {
   renderBanners();
   renderHeroSource();
   syncDryDefault();
-  $("revoke-btn").hidden = !applyConfirmed();
   updateGameButtons();
   updateUndoButton();
 }
@@ -887,8 +935,6 @@ function wire() {
     $(id).onchange = () => { S.dryTouched = true; $(other).checked = $(id).checked; updateGameButtons(); };
   }
   $("undo-btn").onclick = undoInGame;
-  $("undo-btn-bar").onclick = undoInGame;
-  $("revoke-btn").onclick = revokeAck;
   $("apply-btn").onclick = requestApply;
   $("preset-btn").onclick = () => {
     if (S.current) openApply(S.current.build, S.current.hero);
@@ -911,7 +957,6 @@ async function init() {
   renderSaves();
   renderModStatus();
   syncDryDefault();
-  $("revoke-btn").hidden = !applyConfirmed();
   S.wasConnected = !!(S.state.mod && S.state.mod.connected);
   S.gameHeroPending = S.wasConnected;
   renderHeroSource();

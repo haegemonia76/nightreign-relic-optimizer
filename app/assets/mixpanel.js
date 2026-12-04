@@ -2,11 +2,10 @@
 
 // "Build mix" panel: one gauge, one percentage, one lock and one switch per objective.
 // Loaded after app.js and targets.js; the rules live in mix.js (pure). Builds
-// are recomputed MIX_DEBOUNCE_MS after the last change. Text is inserted with
+// are recomputed after a short debounce (Loader, loadstate.js). Text is inserted with
 // textContent only.
 
-const MIX_DEBOUNCE_MS = 300;
-const M = { timer: null, drag: null, rows: [] };
+const M = { drag: null, rows: [] };
 
 function mixTitle(i) {
   return Mix.lockReason(S.mix, i) || `${Mix.LABELS[Mix.OBJECTIVES[i]]} on or off`;
@@ -65,14 +64,14 @@ function renderMix() {
   document.getElementById("mix-sum").textContent = `Total ${Mix.total(S.mix)}%`;
 }
 
-// Recomputes the builds 300 ms after the last change; a newer change
-// restarts the wait, and showBuilds() cancels the request still in flight.
+// Recomputes the builds 160 ms after the last change (loadstate.js): the
+// gauges follow the input at once, a newer change restarts the wait and
+// supersedes the request in flight, so only the latest answer is rendered.
 function scheduleBuilds() {
-  clearTimeout(M.timer);
-  M.timer = setTimeout(() => {
-    M.timer = null;
+  Loader.debounce(() => {
     if (S.loaded) showBuilds();
-  }, MIX_DEBOUNCE_MS);
+    else Loader.reset();
+  });
 }
 
 function mixChanged(next) {

@@ -74,14 +74,14 @@ Not verified on a real Windows machine or with a real me3 run; see docs/adr/0016
 
 Real writes stay off until you confirm, once, in the app that the mod may edit the running game. The app keeps that confirmation in `mod-ack.toml` in its config directory (the folder of `weights.toml`, by default `~/.config/nr-optimizer/`; it follows `--weights`), and forwards a real apply to the mod only while it exists. Without it the app answers `409 confirmation_required` ("Confirm once in the app that the mod may edit the running game before applying.") and does not contact the mod. A request that reaches the mod without `confirmed = true` is refused by the mod with the same `confirmation_required` error.
 
-The app reads the file at every apply, so deleting `mod-ack.toml` (or revoking in the app) withdraws the confirmation without a restart. Dry runs and the checks need no confirmation. Undo also needs it, because it writes game memory as well. There is no file next to the DLL to edit any more: an old `nr-mod.toml` is ignored (it can be deleted).
+The app reads the file at every apply, so deleting `mod-ack.toml` in the app's config folder withdraws the confirmation without a restart. Dry runs and the checks need no confirmation. Undo also needs it, because it writes game memory as well. There is no file next to the DLL to edit any more: an old `nr-mod.toml` is ignored (it can be deleted).
 
 ## Apply a build
 
 1. Stand in the Hold with the **Relic Rites screen closed**. Applying with the screen open is unsupported and its effect is UNKNOWN.
 2. In the app pick the hero (the hero the game currently shows is offered once as "(from game)"; **Use game hero** reads it again) and open a build.
 3. Leave **Dry run** checked and press **Apply in game**. Expect "Dry run succeeded: nothing was written." and, per slot, `old relic -> new relic`. The old side must match what the game has now; if it does not, stop and report it.
-4. Uncheck **Dry run**, press **Apply in game** and confirm the dialog. Expect "Applied in the running game." and the per-slot changes.
+4. Uncheck **Dry run**, press **Apply in game** and confirm the dialog (the first time it also asks for the one-time permission; there is only this one dialog). Expect "Applied in the running game." and the per-slot changes.
 5. Open Relic Rites to see the new relics on that vessel. The game saves the change at its next save, like any other change.
 
 The app translates the relic handles of your save into the game's by content, and the mod re-validates them against a fresh scan of the game's inventory. It refuses on identical copies (it cannot tell them apart) or relics the game does not have.

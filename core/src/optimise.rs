@@ -189,6 +189,22 @@
 //! `m >= 6` disables the overlap limit (only identical builds are excluded),
 //! which is what [`best_builds`] does.
 //!
+//! # Pinned relics
+//!
+//! [`Optimiser::with_pinned`] makes a set of relic handles mandatory: every
+//! returned build contains all of them, whatever slot or colour arrangement
+//! suits them (a pin is a relic, not a slot). A pinned relic is its own
+//! class, never part of the free pool. For each vessel the search first
+//! enumerates the distinct ways to put the pinned relics in slots that take
+//! them (deep relics in deep slots, colour rules; relics of one half and
+//! colour are interchangeable between same-colour slots), then runs the usual
+//! exact search over the remaining free slots and relics, starting from the
+//! pinned relics' stacking state and score. Pinned relics score normally
+//! (stacking, mix, target). The diversity rule counts only free relics: pinned
+//! relics are shared by construction. Vessels that cannot host all pins do not
+//! compete; when none can, [`PinConflict`]s say why. With nothing pinned the
+//! search is exactly the unpinned one.
+//!
 //! # Algorithm
 //!
 //! Exact branch and bound, per vessel, with one result list shared by all
@@ -441,6 +457,8 @@ impl Build {
 struct Class {
     /// `(ga_handle, relic_type)`, ascending handle.
     members: Vec<(u32, u32)>,
+    /// A pinned relic: alone in its class, pre-placed in every build.
+    pinned: bool,
     deep: bool,
     colour: u8,
     effects: Vec<ScoredEffect>,
@@ -450,8 +468,13 @@ struct Class {
     bound: f64,
 }
 
-fn build_classes(candidates: &[Candidate]) -> Vec<Class> {
-    type Sig = (u8, bool, Vec<(u32, bool, u64, Option<StackGroup>, u64)>);
+fn build_classes(candidates: &[Candidate], pinned: &HashSet<u32>) -> Vec<Class> {
+    type Sig = (
+        Option<u32>,
+        u8,
+        bool,
+        Vec<(u32, bool, u64, Option<StackGroup>, u64)>,
+    );
     let mut index: HashMap<Sig, usize> = HashMap::new();
     let mut classes: Vec<Class> = Vec::new();
     for c in candidates {
@@ -470,7 +493,9 @@ fn build_classes(candidates: &[Candidate]) -> Vec<Class> {
                 .cmp(&(b.curse, b.effect_id))
                 .then(a.score.total_cmp(&b.score))
         });
+        let pin = pinned.contains(&c.ga_handle).then_some(c.ga_handle);
         let sig: Sig = (
+            pin,
             c.colour,
             c.deep,
             effects
@@ -489,6 +514,7 @@ fn build_classes(candidates: &[Candidate]) -> Vec<Class> {
         let at = *index.entry(sig).or_insert_with(|| {
             classes.push(Class {
                 members: Vec::new(),
+                pinned: pin.is_some(),
                 deep: c.deep,
                 colour: c.colour,
                 bound: effects.iter().map(|e| e.score).sum(),
@@ -598,11 +624,13 @@ impl Run {
     }
 }
 
-fn build_runs(classes: &[Class], vessel: &VesselSlots) -> Vec<Run> {
+/// Runs over the slots of `vessel` that are not `taken` by a pinned relic;
+/// pinned classes are never items.
+fn build_runs(classes: &[Class], vessel: &VesselSlots, taken: &[u32; RELIC_SLOTS]) -> Vec<Run> {
     let mut runs = Vec::new();
     for half in 0..2usize {
         let mut colours: Vec<i8> = Vec::new();
-        for slot in half * 3..half * 3 + 3 {
+        for slot in (half * 3..half * 3 + 3).filter(|&s| taken[s] == NONE) {
             let colour = vessel.colour(slot);
             if !colours.contains(&colour) {
                 colours.push(colour);
@@ -610,12 +638,12 @@ fn build_runs(classes: &[Class], vessel: &VesselSlots) -> Vec<Run> {
         }
         for colour in colours {
             let slots: Vec<usize> = (half * 3..half * 3 + 3)
-                .filter(|&s| vessel.colour(s) == colour)
+                .filter(|&s| taken[s] == NONE && vessel.colour(s) == colour)
                 .collect();
             let mut eligible: Vec<u32> = (0..classes.len() as u32)
                 .filter(|&i| {
                     let c = &classes[i as usize];
-                    c.deep == (half == 1) && slot_accepts(colour, c.colour)
+                    !c.pinned && c.deep == (half == 1) && slot_accepts(colour, c.colour)
                 })
                 .collect();
             eligible.sort_by(|&a, &b| {
@@ -860,15 +888,20 @@ struct Search<'a> {
     /// Relics shared so far with each of `limits`.
     shared: Vec<usize>,
     max_shared: usize,
+    /// Score and relic count of the pinned relics already in place.
+    base: (f64, usize),
     top: &'a mut Top,
 }
 
 impl<'a> Search<'a> {
+    /// `pre` holds the pinned class of each slot taken by a pinned relic,
+    /// [`NONE`] for the free slots.
     fn new(
         classes: &'a [Class],
         vessel: VesselSlots,
         selected: &[Entry],
         max_shared: usize,
+        pre: [u32; RELIC_SLOTS],
         top: &'a mut Top,
     ) -> Self {
         let limits: Vec<Vec<u16>> = selected
@@ -882,12 +915,20 @@ impl<'a> Search<'a> {
                 counts
             })
             .collect();
-        let runs = build_runs(classes, &vessel);
+        let runs = build_runs(classes, &vessel, &pre);
         let mut suffix_gain = vec![0.0; runs.len() + 1];
         let mut suffix_fill = vec![0; runs.len() + 1];
         for i in (0..runs.len()).rev() {
             suffix_gain[i] = suffix_gain[i + 1] + runs[i].gain(0, runs[i].slots.len());
             suffix_fill[i] = suffix_fill[i + 1] + runs[i].fill(0, runs[i].slots.len());
+        }
+        let mut stack = Stack::default();
+        let mut used = vec![0; classes.len()];
+        let mut base = (0.0, 0);
+        for &c in pre.iter().filter(|&&c| c != NONE) {
+            base.0 += stack.add(&classes[c as usize].effects);
+            base.1 += 1;
+            used[c as usize] += 1;
         }
         Search {
             classes,
@@ -895,14 +936,21 @@ impl<'a> Search<'a> {
             runs,
             suffix_gain,
             suffix_fill,
-            stack: Stack::default(),
-            chosen: [NONE; RELIC_SLOTS],
-            used: vec![0; classes.len()],
+            stack,
+            chosen: pre,
+            used,
             shared: vec![0; limits.len()],
             limits,
             max_shared,
+            base,
             top,
         }
+    }
+
+    /// Searches every arrangement of the free slots.
+    fn run(&mut self) {
+        let (score, filled) = self.base;
+        self.dfs(0, 0, 0, score, filled);
     }
 
     fn dfs(&mut self, run: usize, k: usize, next: usize, score: f64, filled: usize) {
@@ -1206,10 +1254,206 @@ pub fn best_builds_diverse(
     limit: usize,
     max_shared: usize,
 ) -> Vec<Build> {
-    if limit == 0 {
-        return Vec::new();
+    best_builds_pinned(candidates, vessels, limit, max_shared, &HashSet::new()).unwrap_or_default()
+}
+
+/// A reason why the pinned relics cannot all be placed in some vessels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinConflict {
+    /// Vessels (`AntiqueStandParam` ids) the reason applies to; empty for a
+    /// reason that is about the relics, not a vessel.
+    pub vessel_ids: Vec<u32>,
+    /// Machine-readable reason: `pin_unavailable` (a pinned handle is not a
+    /// candidate), `too_many_normal`, `too_many_deep`, `colour` (more locked
+    /// relics of one colour than slots that take it) or `colour_mix` (each
+    /// colour fits but not all together).
+    pub code: &'static str,
+    /// Human-readable reason.
+    pub message: String,
+}
+
+/// Slot placements of the pinned classes in one vessel, one entry per
+/// distinct outcome (pinned relics of one half and colour are
+/// interchangeable between same-colour slots): the class of each pinned slot,
+/// [`NONE`] elsewhere. A single all-free placement when nothing is pinned.
+fn pin_placements(classes: &[Class], vessel: &VesselSlots) -> Vec<[u32; RELIC_SLOTS]> {
+    let pins: Vec<usize> = (0..classes.len()).filter(|&i| classes[i].pinned).collect();
+    let mut out = Vec::new();
+    let mut seen: HashSet<Vec<(usize, i8)>> = HashSet::new();
+    let mut at = [NONE; RELIC_SLOTS];
+    fn go(
+        classes: &[Class],
+        vessel: &VesselSlots,
+        pins: &[usize],
+        n: usize,
+        at: &mut [u32; RELIC_SLOTS],
+        seen: &mut HashSet<Vec<(usize, i8)>>,
+        out: &mut Vec<[u32; RELIC_SLOTS]>,
+    ) {
+        if n == pins.len() {
+            let mut sig: Vec<(usize, i8)> = Vec::new();
+            for (slot, &c) in at.iter().enumerate() {
+                if c != NONE {
+                    sig.push((c as usize * 2 + usize::from(slot >= 3), vessel.colour(slot)));
+                }
+            }
+            sig.sort_unstable();
+            if seen.insert(sig) {
+                out.push(*at);
+            }
+            return;
+        }
+        let class = &classes[pins[n]];
+        for slot in 0..RELIC_SLOTS {
+            if at[slot] == NONE
+                && (slot >= 3) == class.deep
+                && slot_accepts(vessel.colour(slot), class.colour)
+            {
+                at[slot] = pins[n] as u32;
+                go(classes, vessel, pins, n + 1, at, seen, out);
+                at[slot] = NONE;
+            }
+        }
     }
-    let classes = build_classes(candidates);
+    go(classes, vessel, &pins, 0, &mut at, &mut seen, &mut out);
+    out
+}
+
+/// Colour names of the relic colours `0..=3`, as the app's fallback legend.
+fn colour_name(colour: u8) -> &'static str {
+    ["Red", "Blue", "Yellow", "Green"]
+        .get(usize::from(colour))
+        .copied()
+        .unwrap_or("Unknown")
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// Why no placement of the pinned classes exists in `vessel`.
+fn explain_pins(classes: &[Class], vessel: &VesselSlots) -> Vec<(&'static str, String)> {
+    let mut why = Vec::new();
+    for deep in [false, true] {
+        let half = if deep { "deep" } else { "normal" };
+        let pins: Vec<&Class> = classes
+            .iter()
+            .filter(|c| c.pinned && c.deep == deep)
+            .collect();
+        let slots = if deep { 3..6 } else { 0..3 };
+        if pins.len() > 3 {
+            why.push((
+                if deep {
+                    "too_many_deep"
+                } else {
+                    "too_many_normal"
+                },
+                format!(
+                    "{} locked {half} relics but the vessel has 3 {half} slots",
+                    pins.len()
+                ),
+            ));
+            continue;
+        }
+        let mut colours: Vec<u8> = pins.iter().map(|c| c.colour).collect();
+        colours.sort_unstable();
+        colours.dedup();
+        for colour in colours {
+            let need = pins.iter().filter(|c| c.colour == colour).count();
+            let have = slots
+                .clone()
+                .filter(|&s| slot_accepts(vessel.colour(s), colour))
+                .count();
+            if need > have {
+                why.push((
+                    "colour",
+                    format!(
+                        "{need} locked {half} {name} {} but the vessel has {} that {} {name}",
+                        if need == 1 { "relic" } else { "relics" },
+                        plural(have, &format!("{half} slot"), &format!("{half} slots")),
+                        if have == 1 { "takes" } else { "take" },
+                        name = colour_name(colour),
+                    ),
+                ));
+            }
+        }
+    }
+    if why.is_empty() {
+        why.push((
+            "colour_mix",
+            "the colours of the locked relics cannot all be placed in this vessel's slots"
+                .to_owned(),
+        ));
+    }
+    why
+}
+
+/// [`best_builds_diverse`] where every relic whose handle is in `pinned` must
+/// be in every returned build (see "Pinned relics" in the module docs). The
+/// search stays exact; with nothing pinned it is the same search as before.
+///
+/// `Err` holds the reasons when no vessel can host all the pinned relics (or
+/// a pinned handle is not among `candidates`); only vessels that can host
+/// them compete otherwise.
+pub fn best_builds_pinned(
+    candidates: &[Candidate],
+    vessels: &[VesselSlots],
+    limit: usize,
+    max_shared: usize,
+    pinned: &HashSet<u32>,
+) -> Result<Vec<Build>, Vec<PinConflict>> {
+    let missing: Vec<u32> = {
+        let have: HashSet<u32> = candidates.iter().map(|c| c.ga_handle).collect();
+        let mut m: Vec<u32> = pinned
+            .iter()
+            .copied()
+            .filter(|h| !have.contains(h))
+            .collect();
+        m.sort_unstable();
+        m
+    };
+    if !missing.is_empty() {
+        return Err(vec![PinConflict {
+            vessel_ids: Vec::new(),
+            code: "pin_unavailable",
+            message: format!(
+                "{} cannot be used as {}",
+                plural(missing.len(), "locked relic", "locked relics"),
+                if missing.len() == 1 {
+                    "a candidate"
+                } else {
+                    "candidates"
+                }
+            ),
+        }]);
+    }
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let classes = build_classes(candidates, pinned);
+    let placements: Vec<(VesselSlots, Vec<[u32; RELIC_SLOTS]>)> = vessels
+        .iter()
+        .map(|&v| (v, pin_placements(&classes, &v)))
+        .collect();
+    if !pinned.is_empty() && !vessels.is_empty() && placements.iter().all(|(_, p)| p.is_empty()) {
+        let mut out: Vec<PinConflict> = Vec::new();
+        for (v, _) in &placements {
+            for (code, message) in explain_pins(&classes, v) {
+                match out
+                    .iter_mut()
+                    .find(|c| c.code == code && c.message == message)
+                {
+                    Some(c) => c.vessel_ids.push(v.vessel_id),
+                    None => out.push(PinConflict {
+                        vessel_ids: vec![v.vessel_id],
+                        code,
+                        message,
+                    }),
+                }
+            }
+        }
+        return Err(out);
+    }
     let mut selected: Vec<Entry> = Vec::new();
     for _ in 0..limit {
         let mut top = Top {
@@ -1217,15 +1461,17 @@ pub fn best_builds_diverse(
             entries: Vec::new(),
             forbidden: selected.iter().map(|e| e.key).collect(),
         };
-        for &vessel in vessels {
-            Search::new(&classes, vessel, &selected, max_shared, &mut top).dfs(0, 0, 0, 0.0, 0);
+        for (vessel, pre) in &placements {
+            for &pre in pre {
+                Search::new(&classes, *vessel, &selected, max_shared, pre, &mut top).run();
+            }
         }
         match top.entries.pop() {
             Some(entry) => selected.push(entry),
             None => break,
         }
     }
-    selected.iter().map(|e| materialise(&classes, e)).collect()
+    Ok(selected.iter().map(|e| materialise(&classes, e)).collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -1244,6 +1490,7 @@ pub struct Optimiser<'a> {
     max_shared: usize,
     allow_inert: bool,
     limit: usize,
+    pinned: HashSet<u32>,
 }
 
 impl<'a> Optimiser<'a> {
@@ -1265,6 +1512,7 @@ impl<'a> Optimiser<'a> {
             max_shared: DEFAULT_MAX_SHARED,
             allow_inert: true,
             limit: TOP_N,
+            pinned: HashSet::new(),
         }
     }
 
@@ -1309,6 +1557,19 @@ impl<'a> Optimiser<'a> {
     pub fn with_max_shared(mut self, max_shared: usize) -> Self {
         self.max_shared = max_shared;
         self
+    }
+
+    /// Pins relics by handle: every returned build contains all of them
+    /// (module docs, "Pinned relics"). Default: none.
+    pub fn with_pinned(mut self, pinned: HashSet<u32>) -> Self {
+        self.pinned = pinned;
+        self
+    }
+
+    /// Whether the relic with this handle is a candidate of `hero`.
+    pub fn is_candidate(&self, hero: Hero, objective: Objective, handle: u32) -> bool {
+        let only = HashSet::from([handle]);
+        !self.candidates_of(hero, objective, Some(&only)).is_empty()
     }
 
     /// Sets how many builds [`Optimiser::optimise`] and
@@ -1449,28 +1710,39 @@ impl<'a> Optimiser<'a> {
     }
 
     /// Top builds (default [`TOP_N`]) for one objective over all usable
-    /// vessels, selected under the diversity rule.
+    /// vessels, selected under the diversity rule. Empty when the pinned
+    /// relics fit no vessel; see [`Optimiser::optimise_checked`].
     pub fn optimise(&self, hero: Hero, objective: Objective) -> Vec<Build> {
-        best_builds_diverse(
-            &self.candidates(hero, objective),
-            &self.vessels(hero),
-            self.limit,
-            self.max_shared,
-        )
+        self.optimise_checked(hero, objective, None)
+            .unwrap_or_default()
     }
 
     /// Top builds of a single vessel (empty if the hero cannot use it).
     pub fn optimise_vessel(&self, hero: Hero, objective: Objective, vessel_id: u32) -> Vec<Build> {
+        self.optimise_checked(hero, objective, Some(vessel_id))
+            .unwrap_or_default()
+    }
+
+    /// [`Optimiser::optimise`] (all usable vessels, `vessel` `None`) or
+    /// [`Optimiser::optimise_vessel`], reporting why the pinned relics fit
+    /// no vessel instead of returning an empty list.
+    pub fn optimise_checked(
+        &self,
+        hero: Hero,
+        objective: Objective,
+        vessel: Option<u32>,
+    ) -> Result<Vec<Build>, Vec<PinConflict>> {
         let vessels: Vec<VesselSlots> = self
             .vessels(hero)
             .into_iter()
-            .filter(|v| v.vessel_id == vessel_id)
+            .filter(|v| vessel.is_none_or(|id| v.vessel_id == id))
             .collect();
-        best_builds_diverse(
+        best_builds_pinned(
             &self.candidates(hero, objective),
             &vessels,
             self.limit,
             self.max_shared,
+            &self.pinned,
         )
     }
 
@@ -2450,6 +2722,345 @@ mod tests {
             }
         }
         assert!(reordered > 100);
+    }
+
+    // ----- pinned relics -----
+
+    fn handles_of(b: &Build) -> HashSet<u32> {
+        b.slots.iter().flatten().map(|p| p.ga_handle).collect()
+    }
+
+    /// Brute force over every slot assignment keeping only builds that hold
+    /// all `pins`; a pinned relic is distinct from an identical unpinned twin.
+    fn brute_pinned(
+        cands: &[Candidate],
+        vessels: &[VesselSlots],
+        pins: &HashSet<u32>,
+        limit: usize,
+    ) -> Vec<(f64, usize)> {
+        fn rec(
+            slot: usize,
+            vessel: &VesselSlots,
+            cands: &[Candidate],
+            pins: &HashSet<u32>,
+            used: &mut Vec<usize>,
+            placed: &mut Vec<Option<usize>>,
+            best: &mut HashMap<String, (f64, usize)>,
+        ) {
+            if slot == 6 {
+                let chosen: Vec<&Candidate> = placed.iter().flatten().map(|&i| &cands[i]).collect();
+                if !pins
+                    .iter()
+                    .all(|h| chosen.iter().any(|c| c.ga_handle == *h))
+                {
+                    return;
+                }
+                let sig = |range: std::ops::Range<usize>| {
+                    let mut v: Vec<String> = range
+                        .filter_map(|i| placed[i])
+                        .map(|i| {
+                            let c = &cands[i];
+                            if pins.contains(&c.ga_handle) {
+                                format!("{}!{}", signature(c), c.ga_handle)
+                            } else {
+                                signature(c)
+                            }
+                        })
+                        .collect();
+                    v.sort();
+                    v.join("|")
+                };
+                let key = format!("{}#{}", sig(0..3), sig(3..6));
+                best.insert(key, (reference_score(&chosen), chosen.len()));
+                return;
+            }
+            placed.push(None);
+            rec(slot + 1, vessel, cands, pins, used, placed, best);
+            placed.pop();
+            for (i, c) in cands.iter().enumerate() {
+                if used.contains(&i) || c.deep != (slot >= 3) || !colour_ok(vessel.colour(slot), c)
+                {
+                    continue;
+                }
+                used.push(i);
+                placed.push(Some(i));
+                rec(slot + 1, vessel, cands, pins, used, placed, best);
+                placed.pop();
+                used.pop();
+            }
+        }
+        let mut best = HashMap::new();
+        for v in vessels {
+            rec(
+                0,
+                v,
+                cands,
+                pins,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut best,
+            );
+        }
+        let mut all: Vec<(f64, usize)> = best.into_values().collect();
+        // `reference_score` sums HashMap values, so equal scores can differ by an
+        // ulp from run to run: rank by the score rounded like the optimiser's
+        // tolerance, then by relics placed.
+        let tick = |x: f64| (x * 1e6).round() as i64;
+        all.sort_by(|a, b| tick(b.0).cmp(&tick(a.0)).then(b.1.cmp(&a.1)));
+        all.truncate(limit);
+        all
+    }
+
+    #[test]
+    fn pinned_search_matches_brute_force_and_keeps_every_pin() {
+        let mut rng = Rng(0x005E_ED0F_9117);
+        let (mut checked, mut conflicts) = (0, 0);
+        for case in 0..400 {
+            let (cands, vessels) = random_inventory(&mut rng);
+            let npins = 1 + rng.below(3) as usize;
+            let mut pins = HashSet::new();
+            for _ in 0..npins {
+                pins.insert(cands[rng.below(cands.len() as u64) as usize].ga_handle);
+            }
+            let want = brute_pinned(&cands, &vessels, &pins, TOP_N);
+            match best_builds_pinned(&cands, &vessels, TOP_N, RELIC_SLOTS, &pins) {
+                Err(why) => {
+                    assert!(want.is_empty(), "case {case}: conflict but builds exist");
+                    assert!(!why.is_empty());
+                    conflicts += 1;
+                }
+                Ok(got) => {
+                    let got_scores: Vec<(f64, usize)> =
+                        got.iter().map(|b| (b.score, b.filled())).collect();
+                    assert_eq!(got_scores.len(), want.len(), "case {case}");
+                    for (g, w) in got_scores.iter().zip(&want) {
+                        assert!(
+                            (g.0 - w.0).abs() < 1e-9 && g.1 == w.1,
+                            "case {case}: {g:?} {w:?}"
+                        );
+                    }
+                    for b in &got {
+                        check_build(b, &cands, &vessels);
+                        assert!(pins.is_subset(&handles_of(b)), "case {case}: pin missing");
+                    }
+                    checked += usize::from(!got.is_empty());
+                }
+            }
+        }
+        assert!(checked > 100 && conflicts > 5, "{checked} {conflicts}");
+    }
+
+    #[test]
+    fn pinned_diverse_search_keeps_pins_and_the_overlap_rule_on_the_rest() {
+        let mut rng = Rng(0xA11_CE5);
+        let mut multi = 0;
+        for case in 0..150 {
+            let (cands, vessels) = random_inventory(&mut rng);
+            let pins = HashSet::from([cands[rng.below(cands.len() as u64) as usize].ga_handle]);
+            for max_shared in [0, 1, 2, 4] {
+                let Ok(got) = best_builds_pinned(&cands, &vessels, TOP_N, max_shared, &pins) else {
+                    continue;
+                };
+                for (j, b) in got.iter().enumerate() {
+                    assert!(pins.is_subset(&handles_of(b)));
+                    let free = |b: &Build| -> Vec<String> {
+                        b.slots
+                            .iter()
+                            .flatten()
+                            .filter(|p| !pins.contains(&p.ga_handle))
+                            .map(|p| {
+                                signature(
+                                    cands.iter().find(|c| c.ga_handle == p.ga_handle).unwrap(),
+                                )
+                            })
+                            .collect()
+                    };
+                    for a in &got[..j] {
+                        assert!(
+                            a.vessel_id != b.vessel_id || shared(&free(a), &free(b)) <= max_shared,
+                            "case {case} m {max_shared}: free relics overlap"
+                        );
+                    }
+                }
+                multi += usize::from(got.len() > 1);
+            }
+        }
+        assert!(multi > 100, "{multi}");
+    }
+
+    #[test]
+    fn diversity_ignores_pinned_relics() {
+        // Four pinned relics (3 normal, 1 deep) in a vessel that takes any
+        // colour, six free deep relics for the two remaining deep slots.
+        let v = VesselSlots {
+            vessel_id: 1,
+            normal: [4, 4, 4],
+            deep: [4, 4, 4],
+        };
+        let mut cands = vec![
+            relic(1, 0, false, &[1]),
+            relic(2, 0, false, &[2]),
+            relic(3, 0, false, &[3]),
+            relic(4, 0, true, &[1]),
+        ];
+        for h in 0..6u32 {
+            cands.push(relic(10 + h, 0, true, &[2, 1 + h % 3]));
+        }
+        let pins: HashSet<u32> = (1..=4).collect();
+        // With max_shared 1, counting the 4 pins as shared would forbid every
+        // build after the first.
+        let got = best_builds_pinned(&cands, &[v], TOP_N, 1, &pins).unwrap();
+        assert_eq!(got.len(), TOP_N);
+        for (j, b) in got.iter().enumerate() {
+            assert!(pins.is_subset(&handles_of(b)));
+            for a in &got[..j] {
+                let free = |x: &Build| -> HashSet<u32> {
+                    handles_of(x).difference(&pins).copied().collect()
+                };
+                assert!(free(a).intersection(&free(b)).count() <= 1);
+            }
+        }
+        // The same pins ranked as plain relics could not give five builds.
+        let plain = best_builds_diverse(&cands, &[v], TOP_N, 1);
+        assert!(plain.iter().all(|b| !pins.is_subset(&handles_of(b))) || plain.len() < TOP_N);
+    }
+
+    #[test]
+    fn without_pins_the_output_is_unchanged() {
+        let mut rng = Rng(0xB17_1DE);
+        for _ in 0..200 {
+            let (cands, vessels) = random_inventory(&mut rng);
+            for max_shared in [0, 2, 4, 6] {
+                let a = best_builds_diverse(&cands, &vessels, TOP_N, max_shared);
+                let b = best_builds_pinned(&cands, &vessels, TOP_N, max_shared, &HashSet::new())
+                    .unwrap();
+                assert_eq!(a.len(), b.len());
+                for (x, y) in a.iter().zip(&b) {
+                    assert_eq!(x.vessel_id, y.vessel_id);
+                    assert_eq!(x.score.to_bits(), y.score.to_bits());
+                    assert_eq!(x.handles(), y.handles());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pin_conflicts_name_their_reason() {
+        let reasons = |cands: &[Candidate], vessels: &[VesselSlots], pins: &[u32]| {
+            best_builds_pinned(cands, vessels, TOP_N, 4, &pins.iter().copied().collect())
+                .unwrap_err()
+        };
+        let vessel = |id, normal, deep| VesselSlots {
+            vessel_id: id,
+            normal,
+            deep,
+        };
+        // Two deep colour-1 relics, one deep slot that takes colour 1.
+        let cands = [
+            relic(1, 1, true, &[1]),
+            relic(2, 1, true, &[2]),
+            relic(3, 0, true, &[3]),
+        ];
+        let why = reasons(&cands, &[vessel(7, [4, 4, 4], [1, 0, 0])], &[1, 2]);
+        assert_eq!(why.len(), 1);
+        assert_eq!(
+            (why[0].code, why[0].vessel_ids.clone()),
+            ("colour", vec![7])
+        );
+        assert_eq!(
+            why[0].message,
+            "2 locked deep Blue relics but the vessel has 1 deep slot that takes Blue"
+        );
+        // Four deep pins: a vessel has three deep slots.
+        let many: Vec<Candidate> = (1..=4).map(|h| relic(h, 0, true, &[1])).collect();
+        let why = reasons(&many, &[vessel(7, [4, 4, 4], [4, 4, 4])], &[1, 2, 3, 4]);
+        assert_eq!(why[0].code, "too_many_deep");
+        assert_eq!(
+            why[0].message,
+            "4 locked deep relics but the vessel has 3 deep slots"
+        );
+        // Each colour fits on its own, not together.
+        let mix = [
+            relic(1, 1, false, &[1]),
+            relic(2, 1, false, &[1]),
+            relic(3, 2, false, &[1]),
+        ];
+        let why = reasons(&mix, &[vessel(7, [0, 4, 4], [4, 4, 4])], &[1, 2, 3]);
+        assert_eq!(why[0].code, "colour_mix");
+        // A pin that is not a candidate.
+        let why = reasons(&mix, &[vessel(7, [4, 4, 4], [4, 4, 4])], &[99]);
+        assert_eq!(why[0].code, "pin_unavailable");
+        // Only vessels that host every pin compete; identical reasons merge.
+        let ok = vessel(9, [4, 4, 4], [4, 4, 4]);
+        let bad = [
+            vessel(7, [4, 4, 4], [1, 0, 0]),
+            vessel(8, [4, 4, 4], [1, 0, 0]),
+        ];
+        let got = best_builds_pinned(
+            &cands,
+            &[bad[0], ok, bad[1]],
+            TOP_N,
+            4,
+            &HashSet::from([1, 2]),
+        )
+        .unwrap();
+        assert!(!got.is_empty() && got.iter().all(|b| b.vessel_id == 9));
+        let why = reasons(&cands, &bad, &[1, 2]);
+        assert_eq!(why.len(), 1);
+        assert_eq!(why[0].vessel_ids, vec![7, 8]);
+    }
+
+    #[test]
+    fn pinned_relic_beats_an_identical_unpinned_twin() {
+        let v = VesselSlots {
+            vessel_id: 1,
+            normal: [4, 4, 4],
+            deep: [4, 4, 4],
+        };
+        let cands = [
+            relic(1, 0, false, &[1]),
+            relic(2, 0, false, &[1]),
+            relic(3, 0, false, &[2]),
+        ];
+        let got = best_builds_pinned(&cands, &[v], 1, 6, &HashSet::from([2])).unwrap();
+        assert!(handles_of(&got[0]).contains(&2));
+    }
+
+    /// Pins taken from the first build keep appearing in all five builds, and
+    /// a pinned run is not slower than an unpinned one. Prints timings
+    /// (`--nocapture`).
+    #[test]
+    fn real_data_pinned_runs() {
+        let Some((reg, profile, _)) = real_inputs() else {
+            eprintln!("NR_SAVE / NR_GAME_DIR not set, skipping");
+            return;
+        };
+        let (weights, _) = WeightProfile::builtin(None).unwrap();
+        let opt = Optimiser::new(&profile, &reg, &weights);
+        for hero in Hero::ALL {
+            let t = Instant::now();
+            let plain = opt.optimise(hero, Objective::Damage);
+            let plain_time = t.elapsed();
+            let Some(first) = plain.first() else { continue };
+            let all: Vec<u32> = handles_of(first).into_iter().collect();
+            for n in [1, 2, 5.min(all.len())] {
+                let pins: HashSet<u32> = all.iter().copied().take(n).collect();
+                let pinned_opt = Optimiser::new(&profile, &reg, &weights).with_pinned(pins.clone());
+                let t = Instant::now();
+                let got = pinned_opt.optimise(hero, Objective::Damage);
+                let took = t.elapsed();
+                assert!(!got.is_empty(), "{hero:?} {n} pins");
+                for b in &got {
+                    assert!(pins.is_subset(&handles_of(b)), "{hero:?} {n}: pin missing");
+                }
+                // The first build holds its own relics, so it stays optimal.
+                assert!((got[0].score - first.score).abs() < 1e-9);
+                eprintln!(
+                    "{hero:?}: {n} pins {took:?} ({} builds), plain {plain_time:?}",
+                    got.len()
+                );
+            }
+        }
     }
 
     fn real_inputs() -> Option<(Regulation, Profile, PathBuf)> {

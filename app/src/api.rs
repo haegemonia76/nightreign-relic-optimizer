@@ -15,7 +15,7 @@ use nr_core::gamedata::speffect::EffectValues;
 use nr_core::gamedata::texts::Texts;
 use nr_core::locate::{GameInstall, LocateError, Located, SaveCandidate, SaveKind};
 use nr_core::mix::{CARRIER, Mix, objective_from_key, objective_key as core_objective_key};
-use nr_core::optimise::{Build, Optimiser, TOP_N};
+use nr_core::optimise::{Build, Optimiser, PinConflict, TOP_N};
 use nr_core::save::apply::{ApplyError, BuildRequest, GameProbe, WritePolicy, apply_to_file_with};
 use nr_core::save::container::Container;
 use nr_core::save::profile::{Ownership, Profile, ProfileError, RELIC_SLOTS, VesselUnlock};
@@ -112,10 +112,22 @@ pub struct LoadedProfile {
     pub profile: Profile,
 }
 
-/// (profile, hero, normalised mix, vessel, target, count); a `None` vessel is
-/// the best of all usable vessels, a `None` target the general-purpose
-/// weights. Only a mix with a Damage share carries a target.
-pub(crate) type CacheKey = (usize, Hero, [u64; 4], Option<u32>, Option<String>, usize);
+/// (profile, hero, normalised mix, vessel, target, count, pinned handles
+/// ascending); a `None` vessel is the best of all usable vessels, a `None`
+/// target the general-purpose weights. Only a mix with a Damage share carries
+/// a target.
+pub(crate) type CacheKey = (
+    usize,
+    Hero,
+    [u64; 4],
+    Option<u32>,
+    Option<String>,
+    usize,
+    Vec<u32>,
+);
+
+/// Most relics a request can pin: at least one slot stays free.
+pub const MAX_PINS: usize = 5;
 
 /// Builds of one cache entry with their score under each active objective.
 #[derive(Debug)]
@@ -225,6 +237,20 @@ fn make_optimiser<'a>(
         .with_values(data.values.as_fn())
         .with_rates(data.values.rate_fn())
         .with_stacking(stacking)
+}
+
+/// One sentence for the pin conflicts of a request, `None` without any.
+fn pin_message(conflicts: &[PinConflict], one_vessel: bool) -> Option<String> {
+    if conflicts.is_empty() {
+        return None;
+    }
+    let reasons: Vec<&str> = conflicts.iter().map(|c| c.message.as_str()).collect();
+    let head = if one_vessel {
+        "The locked relics do not fit this vessel"
+    } else {
+        "No usable vessel can hold all the locked relics"
+    };
+    Some(format!("{head}: {}", reasons.join("; ")))
 }
 
 fn ownership_key(state: Ownership) -> &'static str {
@@ -658,6 +684,27 @@ impl AppState {
         target: Option<&str>,
         count: usize,
     ) -> Result<Value, ApiError> {
+        self.builds_pinned(profile, hero, mix, vessel, target, count, &[])
+    }
+
+    /// [`AppState::builds_for`] where every returned build must contain all
+    /// the relics in `pins` (save handles; ADR 0019). At most [`MAX_PINS`],
+    /// no duplicates, each a relic of the profile that `hero` can use, else a
+    /// 400. When the pinned relics fit no vessel the response has no builds
+    /// and `pin_conflicts` lists the reasons (`code`, `message`, `vessel_ids`)
+    /// with a summary in `pin_message`. Pins are part of the cache key; a
+    /// conflict is not cached (nothing is searched).
+    #[allow(clippy::too_many_arguments)]
+    pub fn builds_pinned(
+        &mut self,
+        profile: usize,
+        hero: Hero,
+        mix: &Mix,
+        vessel: Option<u32>,
+        target: Option<&str>,
+        count: usize,
+        pins: &[u32],
+    ) -> Result<Value, ApiError> {
         if !(1..=MAX_COUNT).contains(&count) {
             return Err(ApiError::bad(format!(
                 "`count` must be a number from 1 to {MAX_COUNT}"
@@ -713,6 +760,36 @@ impl AppState {
         };
         let states = vessel_states(&lp.profile, data);
         let elsewhere = equipped_elsewhere(&lp.profile, hero);
+        let mut pins = pins.to_vec();
+        pins.sort_unstable();
+        if pins.len() > MAX_PINS {
+            return Err(ApiError::bad(format!(
+                "at most {MAX_PINS} relics can be locked (`pin` has {})",
+                pins.len()
+            )));
+        }
+        if let Some(w) = pins.windows(2).find(|w| w[0] == w[1]) {
+            return Err(ApiError::bad(format!(
+                "`pin` lists relic {} more than once",
+                w[0]
+            )));
+        }
+        if !pins.is_empty() {
+            let checker = make_optimiser(&lp.profile, data, &self.weights, &self.stacking);
+            for &h in &pins {
+                if lp.profile.relic(h).is_none() {
+                    return Err(ApiError::bad(format!(
+                        "`pin` {h} is not a relic of this profile"
+                    )));
+                }
+                if !checker.is_candidate(hero, CARRIER, h) {
+                    return Err(ApiError::bad(format!(
+                        "`pin` {h} cannot be used by {}",
+                        hero_key(hero)
+                    )));
+                }
+            }
+        }
         let key = (
             profile,
             hero,
@@ -720,19 +797,25 @@ impl AppState {
             vessel,
             target.map(|t| t.id.clone()),
             count,
+            pins.clone(),
         );
         let cached = cache.contains_key(&key);
         let started = Instant::now();
+        let mut conflicts: Vec<PinConflict> = Vec::new();
         if !cached {
             // The target is already in `weights` (damage factors), so the
             // mix and the per-objective scores both see it.
             let weights = scaled.as_ref().unwrap_or(&self.weights);
             let mixed = weights.mixed(hero, mix);
-            let optimiser =
-                make_optimiser(&lp.profile, data, &mixed, &self.stacking).with_limit(count);
-            let builds = match vessel {
-                None => optimiser.optimise(hero, CARRIER),
-                Some(id) => optimiser.optimise_vessel(hero, CARRIER, id),
+            let optimiser = make_optimiser(&lp.profile, data, &mixed, &self.stacking)
+                .with_limit(count)
+                .with_pinned(pins.iter().copied().collect());
+            let builds = match optimiser.optimise_checked(hero, CARRIER, vessel) {
+                Ok(builds) => builds,
+                Err(why) => {
+                    conflicts = why;
+                    Vec::new()
+                }
             };
             let separate = make_optimiser(&lp.profile, data, weights, &self.stacking);
             let active = mix.active();
@@ -745,16 +828,22 @@ impl AppState {
                     list.push((o, score.unwrap_or(f64::NAN)));
                 }
             }
-            cache.insert(
-                key.clone(),
-                CachedBuilds {
-                    builds,
-                    objective_scores,
-                },
-            );
+            if conflicts.is_empty() {
+                cache.insert(
+                    key.clone(),
+                    CachedBuilds {
+                        builds,
+                        objective_scores,
+                    },
+                );
+            }
         }
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-        let entry = &cache[&key];
+        let empty = CachedBuilds {
+            builds: Vec::new(),
+            objective_scores: Vec::new(),
+        };
+        let entry = cache.get(&key).unwrap_or(&empty);
         let builds: Vec<Value> = entry
             .builds
             .iter()
@@ -784,6 +873,13 @@ impl AppState {
             "count": count,
             "cached": cached,
             "elapsed_ms": elapsed_ms,
+            "pins": pins,
+            "pin_conflicts": conflicts.iter().map(|c| json!({
+                "code": c.code,
+                "message": c.message,
+                "vessel_ids": c.vessel_ids,
+            })).collect::<Vec<_>>(),
+            "pin_message": pin_message(&conflicts, vessel.is_some()),
             "builds": builds,
         }))
     }
@@ -1288,6 +1384,222 @@ mod tests {
         );
     }
 
+    /// Ironeye with vessel 1000 (all slots Red) and 1001 (Red normal slots,
+    /// Blue deep slots) and five Red relics: normal 1-2, deep 3-5, plus a
+    /// relic whose effect row is missing (not a candidate).
+    fn pin_state() -> AppState {
+        use nr_core::gamedata::regulation::{EffectParam, RelicParam, VesselParam};
+        let relic_row = |id, is_deep| RelicParam {
+            id,
+            color: 0,
+            is_deep,
+            effect_tables: [0; 3],
+            curse_tables: [0; 3],
+        };
+        let vessel_row = |id, deep: i8| VesselParam {
+            id,
+            hero_type: 3,
+            normal_colors: [0; 3],
+            deep_colors: [deep; 3],
+            unlock_flag: 0,
+            goods_id: 0,
+        };
+        let effect = EffectParam {
+            id: 1,
+            passive_sp_effect_ids: [0; 3],
+            compatibility_id: -1,
+            exclusivity_id: -1,
+            attach_text_id: 0,
+            is_strongest_effect: false,
+            is_lower_value_stronger: false,
+            is_debuff: false,
+            displayed_modifier_value: 0,
+            permanent_sp_effect_id: 0,
+            allow_heroes: [true; 10],
+        };
+        let regulation = Regulation::from_rows(
+            vec![relic_row(100, false), relic_row(2_000_100, true)],
+            vec![vessel_row(1000, 0), vessel_row(1001, 1)],
+            vec![effect],
+        );
+        let data = Ok(GameData {
+            values: EffectValues::build(&regulation),
+            regulation,
+            texts: Texts::default(),
+        });
+        let mut st = state_with(data, false);
+        let mut p = profile();
+        let relic = |handle: u32, id, effect| Relic {
+            ga_handle: handle,
+            real_item_id: id,
+            is_deep: id >= 2_000_000,
+            effects: [Some(effect), None, None],
+            curses: [None; 3],
+            state_offset: 0,
+        };
+        p.relics = vec![
+            relic(0xC000_0001, 100, 1),
+            relic(0xC000_0002, 100, 1),
+            relic(0xC000_0003, 2_000_100, 1),
+            relic(0xC000_0004, 2_000_100, 1),
+            relic(0xC000_0005, 2_000_100, 1),
+            relic(0xC000_0007, 2_000_100, 1),
+            relic(0xC000_00F0, 100, 777),
+        ];
+        p.heroes[0].hero_vessels = vec![
+            Vessel {
+                vessel_id: 1000,
+                relics: [0; 6],
+            },
+            Vessel {
+                vessel_id: 1001,
+                relics: [0; 6],
+            },
+        ];
+        st.loaded = Some(LoadedSave::new(
+            PathBuf::from("/x/NR0000.co2"),
+            SaveKind::Co2,
+            None,
+            vec![LoadedProfile {
+                index: 2,
+                profile: p,
+            }],
+            vec![],
+        ));
+        st
+    }
+
+    fn handles_in(v: &Value) -> Vec<Vec<u64>> {
+        v["builds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| {
+                b["handles"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(Value::as_u64)
+                    .filter(|&h| h != 0)
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn pins_are_validated() {
+        let mut st = pin_state();
+        let mut pinned =
+            |pins: &[u32]| st.builds_pinned(2, Hero::Ironeye, &dmg(), None, None, 5, pins);
+        let many = [1, 2, 3, 4, 5, 6].map(|n| 0xC000_0000 + n);
+        let e = pinned(&many).unwrap_err();
+        assert_eq!(e.status, 400);
+        assert!(e.message.contains("at most 5"), "{}", e.message);
+        let e = pinned(&[0xC000_0001, 0xC000_0001]).unwrap_err();
+        assert_eq!(e.status, 400);
+        assert!(e.message.contains("more than once"), "{}", e.message);
+        let e = pinned(&[0xDEAD_BEEF]).unwrap_err();
+        assert_eq!(e.status, 400);
+        assert!(e.message.contains("not a relic of this profile"));
+        let e = pinned(&[0xC000_00F0]).unwrap_err();
+        assert_eq!(e.status, 400);
+        assert!(e.message.contains("cannot be used by ironeye"));
+        assert!(pinned(&[0xC000_0001; 0]).is_ok());
+        assert!(st.loaded.as_ref().unwrap().cache.len() <= 1);
+    }
+
+    #[test]
+    fn pinned_builds_keep_the_pins_and_have_their_own_cache_entries() {
+        let mut st = pin_state();
+        let (h2, h3) = (0xC000_0002_u32, 0xC000_0003_u32);
+        let plain = st.builds(2, Hero::Ironeye, &dmg()).unwrap();
+        assert_eq!(
+            (plain["cached"].as_bool(), plain["pins"].clone()),
+            (Some(false), json!([]))
+        );
+        assert_eq!(plain["pin_conflicts"], json!([]));
+        assert_eq!(plain["pin_message"], Value::Null);
+        let both = |st: &mut AppState, pins: &[u32]| {
+            st.builds_pinned(2, Hero::Ironeye, &dmg(), None, None, 5, pins)
+                .unwrap()
+        };
+        let one = both(&mut st, &[h3]);
+        assert_eq!(one["cached"], false);
+        assert_eq!(one["pins"], json!([h3]));
+        let builds = handles_in(&one);
+        assert!(!builds.is_empty());
+        assert!(builds.iter().all(|b| b.contains(&u64::from(h3))));
+        assert_eq!(st.loaded.as_ref().unwrap().cache.len(), 2);
+        // Same pins, same entry, whatever their order; other pins, other entry.
+        assert_eq!(both(&mut st, &[h3])["cached"], true);
+        let two = both(&mut st, &[h3, h2]);
+        assert_eq!(two["cached"], false);
+        assert_eq!(both(&mut st, &[h2, h3])["cached"], true);
+        assert_eq!(two["pins"], json!([h2, h3]));
+        assert!(
+            handles_in(&two)
+                .iter()
+                .all(|b| b.contains(&u64::from(h2)) && b.contains(&u64::from(h3)))
+        );
+        assert_eq!(st.loaded.as_ref().unwrap().cache.len(), 3);
+    }
+
+    #[test]
+    fn pin_conflict_gives_no_builds_and_a_machine_readable_reason() {
+        let mut st = pin_state();
+        let h3 = 0xC000_0003_u32;
+        // Vessel 1001 has no deep slot that takes this Red deep relic.
+        let v = st
+            .builds_pinned(2, Hero::Ironeye, &dmg(), Some(1001), None, 5, &[h3])
+            .unwrap();
+        assert_eq!(v["builds"], json!([]));
+        assert_eq!(v["pins"], json!([h3]));
+        assert_eq!(
+            v["pin_conflicts"],
+            json!([{
+                "code": "colour",
+                "message": "1 locked deep Red relic but the vessel has 0 deep slots that take Red",
+                "vessel_ids": [1001],
+            }])
+        );
+        assert_eq!(
+            v["pin_message"],
+            "The locked relics do not fit this vessel: 1 locked deep Red relic but the vessel has 0 deep slots that take Red"
+        );
+        assert!(
+            st.loaded.as_ref().unwrap().cache.is_empty(),
+            "conflicts are not cached"
+        );
+        // Without a vessel, the vessels that can host the pin compete.
+        let v = st
+            .builds_pinned(2, Hero::Ironeye, &dmg(), None, None, 5, &[h3])
+            .unwrap();
+        assert_eq!(v["pin_conflicts"], json!([]));
+        let builds = v["builds"].as_array().unwrap();
+        assert!(!builds.is_empty() && builds.iter().all(|b| b["vessel_id"] == 1000));
+        // When no vessel can: a message for the whole choice.
+        let mut st = pin_state();
+        st.loaded.as_mut().unwrap().profiles[0].profile.heroes[0]
+            .hero_vessels
+            .clear();
+        st.loaded.as_mut().unwrap().profiles[0].profile.heroes[0]
+            .hero_vessels
+            .push(Vessel {
+                vessel_id: 1001,
+                relics: [0; 6],
+            });
+        let v = st
+            .builds_pinned(2, Hero::Ironeye, &dmg(), None, None, 5, &[h3])
+            .unwrap();
+        assert_eq!(v["builds"], json!([]));
+        assert!(
+            v["pin_message"]
+                .as_str()
+                .unwrap()
+                .starts_with("No usable vessel can hold all the locked relics: ")
+        );
+    }
+
     #[test]
     fn heroes_list_marks_profile_membership() {
         let mut st = state_with(empty_data(), false);
@@ -1483,6 +1795,13 @@ mod tests {
         v["builds"][0]["score"].as_f64().unwrap()
     }
 
+    /// Factor Tricephalos applies to holy weights (the build here is holy).
+    fn holy_factor() -> f64 {
+        let set = TargetSet::builtin();
+        let group = set.damage_groups.iter().find(|g| g.name == "holy").unwrap();
+        set.damage_factor(group, set.get("tricephalos").unwrap())
+    }
+
     #[test]
     fn target_rescales_damage_builds_and_is_cached_apart() {
         let mut st = holy_state();
@@ -1495,7 +1814,8 @@ mod tests {
             .builds_for(2, Hero::Ironeye, d, None, Some("gaping-jaw"), 5)
             .unwrap();
         // Holy +35 % against Tricephalos, neutral against Gaping Jaw.
-        assert!((top_score(&tri) / top_score(&none) - 1.35).abs() < 1e-9);
+        assert!(holy_factor() > 1.5);
+        assert!((top_score(&tri) / top_score(&none) - holy_factor()).abs() < 1e-9);
         assert_eq!(top_score(&jaw).to_bits(), top_score(&none).to_bits());
         assert_eq!(none["target"], Value::Null);
         assert_eq!(tri["target"], "tricephalos");
@@ -1523,7 +1843,7 @@ mod tests {
         assert_eq!(top_score(&with).to_bits(), top_score(&plain).to_bits());
         assert_eq!(with["target"], Value::Null);
         assert_eq!(with["cached"], true, "shares the untargeted entry");
-        // A 50/50 mix: only half of the score follows the +35 % of the target.
+        // A 50/50 mix: only half of the score follows the holy factor of the target.
         let half = Mix::parse("damage:50,survivability:50").unwrap();
         let none = st
             .builds_for(2, Hero::Ironeye, &half, None, None, 5)
@@ -1531,14 +1851,15 @@ mod tests {
         let tri = st
             .builds_for(2, Hero::Ironeye, &half, None, Some("tricephalos"), 5)
             .unwrap();
-        assert!((top_score(&tri) / top_score(&none) - 1.175).abs() < 1e-9);
+        assert!((top_score(&tri) / top_score(&none) - (1.0 + holy_factor()) / 2.0).abs() < 1e-9);
         assert_eq!(tri["target"], "tricephalos");
         // Separate scores: Damage is tuned, Survivability is not.
         let scores = &tri["builds"][0]["objective_scores"];
         let plain_scores = &none["builds"][0]["objective_scores"];
         assert!(
-            (scores["damage"].as_f64().unwrap() / plain_scores["damage"].as_f64().unwrap() - 1.35)
-                .abs()
+            (scores["damage"].as_f64().unwrap() / plain_scores["damage"].as_f64().unwrap()
+                - holy_factor())
+            .abs()
                 < 1e-9
         );
         assert_eq!(scores["survivability"], plain_scores["survivability"]);

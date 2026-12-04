@@ -219,8 +219,15 @@ impl AppState {
             WeightProfile::load(BASE_TOML, None, None).expect("the shipped base weights are valid");
         let data = self.data.as_ref().expect("builds() succeeded");
         let name = |id: u32| effect_label(data, id);
-        let builds = &self.loaded.as_ref().expect("builds() succeeded").cache
-            [&(profile, hero, mix.key(), None, None, DEFAULT_COUNT)]
+        let builds = &self.loaded.as_ref().expect("builds() succeeded").cache[&(
+            profile,
+            hero,
+            mix.key(),
+            None,
+            None,
+            DEFAULT_COUNT,
+            Vec::new(),
+        )]
             .builds;
         let rows = contribution_rows(
             builds,
@@ -427,6 +434,7 @@ mod tests {
                 None,
                 None,
                 5,
+                Vec::new(),
             ),
             crate::api::CachedBuilds {
                 builds: vec![],
