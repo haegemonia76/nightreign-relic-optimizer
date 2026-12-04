@@ -54,3 +54,7 @@ dialog::backdrop { background: #000a; }
 .buttons { justify-content: flex-end; }
 .error { color: var(--curse); }
 code { background: #2a2d36; padding: 1px 4px; border-radius: 3px; }
+.legend { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; font-size: 13px; margin: 4px 0 10px; }
+.legend-item { display: inline-flex; gap: 5px; align-items: center; }
+.has-tip { text-decoration: underline dotted var(--muted); text-underline-offset: 3px; cursor: help; }
+.also-on { font-size: 12px; margin-top: 6px; }

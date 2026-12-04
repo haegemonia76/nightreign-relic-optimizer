@@ -1,0 +1,9 @@
+#weights-panel { margin-top: 14px; border: 1px solid var(--line); border-radius: 8px; padding: 8px 14px; background: #1a1c22; }
+#weights-panel > summary { cursor: pointer; font-weight: 600; color: var(--accent); }
+#weights-body { margin-top: 8px; }
+.weights-table { width: 100%; border-collapse: collapse; margin: 8px 0; }
+.weights-table th { text-align: left; color: var(--muted); font-weight: normal; padding: 4px 8px; }
+.weights-table td { padding: 5px 8px; border-top: 1px solid var(--line); vertical-align: middle; }
+.weights-table tr.overridden td:first-child { border-left: 3px solid var(--accent); }
+.weights-table input[type=number] { width: 90px; font: inherit; color: var(--text); background: #2a2d36; border: 1px solid var(--line); border-radius: 5px; padding: 4px 6px; }
+.w-sub { font-size: 12px; max-width: 520px; }

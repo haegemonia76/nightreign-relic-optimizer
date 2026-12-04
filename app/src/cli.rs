@@ -20,11 +20,13 @@ pub const DEFAULT_PORT: u16 = 7878;
 pub const USAGE: &str = "\
 nr-app: local Nightreign relic optimizer (serves a web UI on 127.0.0.1 only)
 
-Usage: nr-app [--port N] [--game-dir DIR] [--save FILE] [--no-open]
+Usage: nr-app [--port N] [--game-dir DIR] [--save FILE] [--weights FILE] [--no-open]
 
   --port N        port to listen on, 127.0.0.1 only (default 7878)
   --game-dir DIR  the `Game` folder of the install (default: auto-detect)
   --save FILE     a NR0000.sl2 / NR0000.co2 file to offer first
+  --weights FILE  the weight override file to read and edit
+                  (default: nr-optimizer/weights.toml in the config directory)
   --no-open       do not open the browser
   -h, --help      show this text
 ";
@@ -38,6 +40,8 @@ pub struct Args {
     pub game_dir: Option<PathBuf>,
     /// `--save`.
     pub save: Option<PathBuf>,
+    /// `--weights`.
+    pub weights: Option<PathBuf>,
     /// `--no-open`.
     pub no_open: bool,
     /// `--help` was requested.
@@ -52,6 +56,7 @@ impl Args {
             port: DEFAULT_PORT,
             game_dir: None,
             save: None,
+            weights: None,
             no_open: false,
             help: false,
         };
@@ -74,6 +79,7 @@ impl Args {
                 }
                 "--game-dir" => out.game_dir = Some(value("--game-dir")?.into()),
                 "--save" => out.save = Some(value("--save")?.into()),
+                "--weights" => out.weights = Some(value("--weights")?.into()),
                 "--no-open" => out.no_open = true,
                 "-h" | "--help" => out.help = true,
                 other => return Err(format!("unknown argument `{other}`\n\n{USAGE}")),
@@ -163,7 +169,10 @@ pub fn build_state(args: &Args, probe: Box<dyn GameProbe + Send>) -> Result<AppS
         None => Err("no Nightreign install found; pass --game-dir".to_owned()),
     };
 
-    let weights_path = user_weights_path(|k| std::env::var_os(k).map(PathBuf::from));
+    let weights_path = args
+        .weights
+        .clone()
+        .or_else(|| user_weights_path(|k| std::env::var_os(k).map(PathBuf::from)));
     let known = data.as_ref().ok().map(GameData::effect_ids);
     let (weights, info) = load_weights(known.as_ref(), weights_path);
     match &info.path {
@@ -243,12 +252,14 @@ mod tests {
             "--game-dir=/g",
             "--save",
             "/s/NR0000.co2",
+            "--weights=/w.toml",
             "--no-open",
         ])
         .unwrap();
         assert_eq!(a.port, 9000);
         assert_eq!(a.game_dir, Some("/g".into()));
         assert_eq!(a.save, Some("/s/NR0000.co2".into()));
+        assert_eq!(a.weights, Some("/w.toml".into()));
         assert!(a.no_open);
         assert!(parse(&["--port"]).is_err());
         assert!(parse(&["--port", "x"]).is_err());

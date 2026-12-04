@@ -3,8 +3,10 @@
 //!
 //! - [`api`]: handler logic as plain functions over [`api::AppState`].
 //! - [`server`]: the loopback HTTP layer and request guards.
+//! - [`weights_api`]: weight contributions and the user override file.
 //! - [`cli`]: command-line flags and startup.
 
 pub mod api;
 pub mod cli;
 pub mod server;
+pub mod weights_api;

@@ -20,6 +20,8 @@ use crate::api::{ApiError, AppState, parse_hero, parse_objective};
 const INDEX_HTML: &str = include_str!("../assets/index.html");
 const APP_JS: &str = include_str!("../assets/app.js");
 const STYLE_CSS: &str = include_str!("../assets/style.css");
+const WEIGHTS_JS: &str = include_str!("../assets/weights.js");
+const WEIGHTS_CSS: &str = include_str!("../assets/weights.css");
 
 /// Largest accepted request body.
 const MAX_BODY: u64 = 64 * 1024;
@@ -198,13 +200,34 @@ fn api(state: &mut AppState, req: &HttpRequest) -> Result<Value, ApiError> {
             let body = parse_body(req)?;
             state.apply(&body)
         }
-        (_, "/api/state" | "/api/load" | "/api/heroes" | "/api/builds" | "/api/apply") => {
-            Err(ApiError::new(
-                405,
-                "method_not_allowed",
-                "method not allowed for this endpoint",
-            ))
+        ("GET", "/api/weights/contributions") => {
+            let profile = profile_param(&req.query)?;
+            let hero = query_param(&req.query, "hero")
+                .and_then(|h| parse_hero(&h))
+                .ok_or_else(|| bad("`hero` must be a hero key or a number from 1 to 10"))?;
+            let objective = query_param(&req.query, "objective")
+                .and_then(|o| parse_objective(&o))
+                .ok_or_else(|| bad("`objective` must be damage, survivability or support"))?;
+            state.weight_contributions(profile, hero, objective)
         }
+        ("POST", "/api/weights/override") => {
+            let body = parse_body(req)?;
+            state.set_weight_override(&body)
+        }
+        (
+            _,
+            "/api/state"
+            | "/api/load"
+            | "/api/heroes"
+            | "/api/builds"
+            | "/api/apply"
+            | "/api/weights/contributions"
+            | "/api/weights/override",
+        ) => Err(ApiError::new(
+            405,
+            "method_not_allowed",
+            "method not allowed for this endpoint",
+        )),
         _ => Err(ApiError::new(404, "not_found", "unknown endpoint")),
     }
 }
@@ -228,6 +251,8 @@ pub fn route(state: &mut AppState, req: &HttpRequest, port: u16) -> HttpResponse
         "/" | "/index.html" => HttpResponse::asset("text/html; charset=utf-8", INDEX_HTML),
         "/app.js" => HttpResponse::asset("text/javascript; charset=utf-8", APP_JS),
         "/style.css" => HttpResponse::asset("text/css; charset=utf-8", STYLE_CSS),
+        "/weights.js" => HttpResponse::asset("text/javascript; charset=utf-8", WEIGHTS_JS),
+        "/weights.css" => HttpResponse::asset("text/css; charset=utf-8", WEIGHTS_CSS),
         _ => HttpResponse::error(&ApiError::new(404, "not_found", "not found")),
     }
 }
@@ -402,6 +427,8 @@ mod tests {
         assert!(String::from_utf8_lossy(&r.body).contains("<html"));
         assert_eq!(route(&mut st, &get("/app.js", ""), 7878).status, 200);
         assert_eq!(route(&mut st, &get("/style.css", ""), 7878).status, 200);
+        assert_eq!(route(&mut st, &get("/weights.js", ""), 7878).status, 200);
+        assert_eq!(route(&mut st, &get("/weights.css", ""), 7878).status, 200);
         assert_eq!(route(&mut st, &get("/nope", ""), 7878).status, 404);
     }
 
@@ -464,6 +491,64 @@ mod tests {
         );
         assert_eq!(route(&mut st, &get("/api/load", ""), 7878).status, 405);
         assert_eq!(route(&mut st, &get("/api/zzz", ""), 7878).status, 404);
+    }
+
+    #[test]
+    fn weight_endpoints_validate_input() {
+        let mut st = state();
+        let code = |r: &HttpResponse| json(r)["error"]["code"].clone();
+        let r = route(
+            &mut st,
+            &get("/api/weights/contributions", "profile=0&hero=3"),
+            7878,
+        );
+        assert_eq!(r.status, 400);
+        let r = route(
+            &mut st,
+            &get(
+                "/api/weights/contributions",
+                "profile=0&hero=x&objective=damage",
+            ),
+            7878,
+        );
+        assert_eq!(r.status, 400);
+        let r = route(
+            &mut st,
+            &get(
+                "/api/weights/contributions",
+                "profile=0&hero=3&objective=damage",
+            ),
+            7878,
+        );
+        assert_eq!((r.status, code(&r)), (409, "no_game_data".into()));
+        let r = route(&mut st, &post("/api/weights/override", "{"), 7878);
+        assert_eq!(r.status, 400);
+        let r = route(
+            &mut st,
+            &post(
+                "/api/weights/override",
+                r#"{"hero":"nobody","objective":"damage","kind":"effect","key":"1","weight":1}"#,
+            ),
+            7878,
+        );
+        assert_eq!((r.status, code(&r)), (400, "bad_request".into()));
+        let r = route(
+            &mut st,
+            &post(
+                "/api/weights/override",
+                r#"{"hero":"wylder","objective":"damage","kind":"effect","key":"1","weight":5000}"#,
+            ),
+            7878,
+        );
+        assert_eq!(r.status, 400);
+        assert_eq!(
+            route(&mut st, &post("/api/weights/contributions", "{}"), 7878).status,
+            405
+        );
+        assert_eq!(
+            route(&mut st, &get("/api/weights/override", ""), 7878).status,
+            405
+        );
     }
 
     #[test]

@@ -198,6 +198,7 @@ async function showBuilds() {
     box.append(banner("warn", `${data.hero.name} has no loadout in this profile, so no vessels are known for it.`));
   }
   if (data.ownership_note) box.append(banner("warn", data.ownership_note));
+  box.append(legend(data.colour_legend || []));
   if (result.builds.length === 0) {
     box.append(el("p", {
       text: "No builds: no usable vessel and relic combination was found for this hero and objective.",
@@ -208,7 +209,17 @@ async function showBuilds() {
 }
 
 function colourChip(c, deep) {
-  return el("span", { class: `chip c-${c.name}${deep ? " deep" : ""}`, title: `${c.name} ${deep ? "deep" : "normal"} slot` });
+  return el("span", { class: `chip c-${c.name}${deep ? " deep" : ""}`, title: `${c.label} ${deep ? "deep" : "normal"} slot` });
+}
+
+// Colour legend: circles are normal slots, rounded squares deep slots.
+function legend(colours) {
+  const items = colours.map((c) => el("span", { class: "legend-item" }, [
+    el("span", { class: `chip c-${c.name}` }),
+    el("span", { text: c.label }),
+  ]));
+  const hint = "A relic fits a slot of its own colour; Any slots accept every colour. Circles are normal slots, squares deep slots.";
+  return el("div", { class: "legend muted", title: hint }, [el("span", { text: "Slot colours:" }), ...items]);
 }
 
 function card(b, hero) {
@@ -240,18 +251,25 @@ function slotView(s) {
   const dot = el("span", { class: `dot c-${s.colour ? s.colour.name : "unknown"}${s.deep ? " deep" : ""}` });
   const head = el("div", { class: "slot-head" }, [
     dot,
-    el("span", { class: "name", text: s.name }),
+    el("span", { class: s.caption ? "name has-tip" : "name", text: s.name, title: s.caption || "" }),
     el("span", { class: "score", text: fmt(s.score) }),
   ]);
   const list = el("ul", {}, s.effects.map((e) => {
     const cls = [e.curse ? "curse" : "", e.stacked ? "stacked" : ""].join(" ").trim();
     const pts = e.stacked ? `${fmt(e.counted)} (base ${fmt(e.score)}, does not stack)` : fmt(e.counted);
     return el("li", { class: cls }, [
-      el("span", { class: "label", text: `${e.curse ? "Curse: " : ""}${e.name}` }),
+      el("span", {
+        class: e.description ? "label has-tip" : "label",
+        text: `${e.curse ? "Curse: " : ""}${e.name}`,
+        title: e.description || "",
+      }),
       el("span", { class: "pts", text: pts }),
     ]);
   }));
-  return el("div", { class: "slot" }, [head, list]);
+  const also = (s.also_on || []).length
+    ? el("div", { class: "also-on muted", text: `Also equipped on: ${s.also_on.map((h) => h.name).join(", ")}` })
+    : null;
+  return el("div", { class: "slot" }, [head, list, also]);
 }
 
 async function openApply(build, hero) {

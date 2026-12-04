@@ -10,6 +10,15 @@ use crate::gamedata::archive::{
 /// Archive path of the bundle holding item, relic and effect texts.
 pub const ITEM_BUNDLE: &str = "/msg/engus/item_dlc01.msgbnd.dcx";
 
+/// Archive path of the bundle holding menu texts (relic colour names).
+pub const MENU_BUNDLE: &str = "/msg/engus/menu_dlc01.msgbnd.dcx";
+
+/// `CL_MenuText` id of the name of relic colour 0; colours 0-3 follow in
+/// order (Red, Blue, Yellow, Green). The numbering comes from the game's own
+/// relic menu strings, which list the four colours consecutively; no param
+/// links a colour id to a text id, so this is the best available evidence.
+pub const COLOUR_TEXT_BASE: i32 = 136_026;
+
 /// Parses a version-2 FMG into `(id, text)` pairs. Entries without text are
 /// skipped.
 pub fn parse_fmg(data: &[u8]) -> Result<Vec<(i32, String)>, ArchiveError> {
@@ -45,22 +54,64 @@ pub fn parse_fmg(data: &[u8]) -> Result<Vec<(i32, String)>, ArchiveError> {
     Ok(out)
 }
 
-/// Relic and effect names.
+/// Relic, effect and vessel names and descriptions.
 #[derive(Debug, Default)]
 pub struct Texts {
     effects: HashMap<i32, String>,
     relics: HashMap<i32, String>,
+    /// `GoodsName`, keyed by goods id (vessels are goods).
+    goods: HashMap<i32, String>,
+    /// `AttachEffectInfo`, keyed by `attachTextId`.
+    effect_info: HashMap<i32, String>,
+    /// `AntiqueCaption`, keyed by relic row id.
+    relic_captions: HashMap<i32, String>,
+    /// `CL_MenuText` entries for the colour names.
+    colours: HashMap<i32, String>,
+}
+
+/// Which table a bundle entry feeds.
+enum Table {
+    Effects,
+    Relics,
+    Goods,
+    EffectInfo,
+    RelicCaptions,
+    Menu,
+}
+
+fn table_for(stem: &str) -> Option<Table> {
+    Some(match stem {
+        "attacheffectname" | "attacheffectname_dlc01" => Table::Effects,
+        "antiquename" | "antiquename_dlc01" => Table::Relics,
+        "goodsname" | "goodsname_dlc01" => Table::Goods,
+        "attacheffectinfo" | "attacheffectinfo_dlc01" => Table::EffectInfo,
+        "antiquecaption" | "antiquecaption_dlc01" => Table::RelicCaptions,
+        "cl_menutext" | "cl_menutext_dlc01" => Table::Menu,
+        _ => return None,
+    })
 }
 
 impl Texts {
     /// Reads the English item bundle from the install's `Game` folder.
     pub fn load(game_dir: &Path) -> Result<Self, ArchiveError> {
         let archives = GameArchives::open(game_dir)?;
-        Self::from_bundle(&archives.read(ITEM_BUNDLE)?)
+        let mut texts = Self::from_bundle(&archives.read(ITEM_BUNDLE)?)?;
+        // Colour names are optional: a missing menu bundle only loses them.
+        if let Ok(menu) = archives.read(MENU_BUNDLE) {
+            texts.add_bundle(&menu)?;
+        }
+        Ok(texts)
     }
 
-    /// Builds the name tables from the bundle bytes (DCX or plain BND4).
+    /// Builds the tables from the item bundle bytes (DCX or plain BND4).
     pub fn from_bundle(bundle: &[u8]) -> Result<Self, ArchiveError> {
+        let mut texts = Self::default();
+        texts.add_bundle(bundle)?;
+        Ok(texts)
+    }
+
+    /// Adds the tables found in one more bundle (the menu bundle, say).
+    pub fn add_bundle(&mut self, bundle: &[u8]) -> Result<(), ArchiveError> {
         let plain;
         let bnd = if is_dcx(bundle) {
             plain = decompress_dcx(bundle)?;
@@ -68,7 +119,6 @@ impl Texts {
         } else {
             bundle
         };
-        let mut texts = Self::default();
         for entry in read_bnd4(bnd)? {
             let stem = entry
                 .name
@@ -77,11 +127,7 @@ impl Texts {
                 .unwrap_or_default()
                 .to_ascii_lowercase();
             let stem = stem.strip_suffix(".fmg").unwrap_or(&stem);
-            let target = if stem == "attacheffectname" {
-                &mut texts.effects
-            } else if stem == "antiquename" || stem == "antiquename_dlc01" {
-                &mut texts.relics
-            } else {
+            let Some(table) = table_for(stem) else {
                 continue;
             };
             let data = if is_dcx(&entry.data) {
@@ -89,9 +135,21 @@ impl Texts {
             } else {
                 entry.data
             };
-            target.extend(parse_fmg(&data)?);
+            let pairs = parse_fmg(&data)?;
+            match table {
+                Table::Effects => self.effects.extend(pairs),
+                Table::Relics => self.relics.extend(pairs),
+                Table::Goods => self.goods.extend(pairs),
+                Table::EffectInfo => self.effect_info.extend(pairs),
+                Table::RelicCaptions => self.relic_captions.extend(pairs),
+                Table::Menu => self.colours.extend(
+                    pairs
+                        .into_iter()
+                        .filter(|(id, _)| (COLOUR_TEXT_BASE..COLOUR_TEXT_BASE + 4).contains(id)),
+                ),
+            }
         }
-        Ok(texts)
+        Ok(())
     }
 
     /// Effect name for an `AttachEffectParam.attachTextId` (not the effect id).
@@ -104,9 +162,35 @@ impl Texts {
         self.relics.get(&item_id).map(String::as_str)
     }
 
+    /// Vessel name for `VesselParam::goods_id`.
+    pub fn vessel_name(&self, goods_id: i32) -> Option<&str> {
+        self.goods.get(&goods_id).map(String::as_str)
+    }
+
+    /// Effect description for an `AttachEffectParam.attachTextId`.
+    pub fn effect_description(&self, text_id: i32) -> Option<&str> {
+        self.effect_info.get(&text_id).map(String::as_str)
+    }
+
+    /// Relic caption (flavour text) for an `EquipParamAntique` row id.
+    pub fn relic_caption(&self, item_id: i32) -> Option<&str> {
+        self.relic_captions.get(&item_id).map(String::as_str)
+    }
+
+    /// Colour name for relic colours 0-3 (the game has no text for 4 = any).
+    pub fn colour_name(&self, colour: i32) -> Option<&str> {
+        self.colours
+            .get(&(COLOUR_TEXT_BASE.checked_add(colour)?))
+            .map(String::as_str)
+    }
+
     #[cfg(test)]
     fn from_maps(effects: HashMap<i32, String>, relics: HashMap<i32, String>) -> Self {
-        Self { effects, relics }
+        Self {
+            effects,
+            relics,
+            ..Self::default()
+        }
     }
 }
 
@@ -184,11 +268,22 @@ mod tests {
         let relics = synthetic_fmg(&[(1000, &["Burning Scene"])]);
         let dlc = synthetic_fmg(&[(2000, &["Dlc Scene"])]);
         let other = synthetic_fmg(&[(1, &["ignored"])]);
+        let goods = synthetic_fmg(&[(9600, &["Wylder's Urn"])]);
+        let info = synthetic_fmg(&[(7, &["Raises vigor."])]);
+        let caption = synthetic_fmg(&[(1000, &["A burning memory."])]);
+        let menu = synthetic_fmg(&[(
+            136_025,
+            &["Show sorted", "Red", "Blue", "Yellow", "Green", "Small"],
+        )]);
         let files = [
             ("N:\\x\\AttachEffectName.fmg", effects),
             ("N:\\x\\AntiqueName.fmg", relics),
             ("N:\\x\\AntiqueName_dlc01.fmg", dlc),
-            ("N:\\x\\GoodsName.fmg", other),
+            ("N:\\x\\GoodsName.fmg", goods),
+            ("N:\\x\\AttachEffectInfo.fmg", info),
+            ("N:\\x\\AntiqueCaption.fmg", caption),
+            ("N:\\x\\CL_MenuText.fmg", menu),
+            ("N:\\x\\WeaponName.fmg", other),
         ];
         let mut b = vec![0u8; 0x40 + files.len() * 36];
         b[..4].copy_from_slice(b"BND4");
@@ -216,6 +311,13 @@ mod tests {
         assert_eq!(texts.relic_name(1000), Some("Burning Scene"));
         assert_eq!(texts.relic_name(2000), Some("Dlc Scene"));
         assert_eq!(texts.relic_name(1), None);
+        assert_eq!(texts.vessel_name(9600), Some("Wylder's Urn"));
+        assert_eq!(texts.effect_description(7), Some("Raises vigor."));
+        assert_eq!(texts.relic_caption(1000), Some("A burning memory."));
+        assert_eq!(texts.colour_name(0), Some("Red"));
+        assert_eq!(texts.colour_name(3), Some("Green"));
+        assert_eq!(texts.colour_name(4), None);
+        assert_eq!(texts.colour_name(-1), None);
     }
 
     #[test]
@@ -226,5 +328,29 @@ mod tests {
         let texts = Texts::load(Path::new(&dir)).unwrap();
         assert!(texts.effects.len() > 300, "{}", texts.effects.len());
         assert!(texts.relics.len() > 200, "{}", texts.relics.len());
+        assert!(texts.goods.len() > 500, "{}", texts.goods.len());
+        assert!(texts.effect_info.len() > 100, "{}", texts.effect_info.len());
+        let names: Vec<_> = (0..4).map(|c| texts.colour_name(c)).collect();
+        assert_eq!(
+            names,
+            [Some("Red"), Some("Blue"), Some("Yellow"), Some("Green")]
+        );
+    }
+
+    #[test]
+    fn real_install_vessels_are_named() {
+        let Ok(dir) = std::env::var("NR_GAME_DIR") else {
+            return;
+        };
+        let dir = Path::new(&dir);
+        let texts = Texts::load(dir).unwrap();
+        let regulation =
+            crate::gamedata::regulation::Regulation::open(dir.join("regulation.bin")).unwrap();
+        let (named, unnamed): (Vec<_>, Vec<_>) = regulation
+            .vessels()
+            .partition(|v| texts.vessel_name(v.goods_id).is_some());
+        eprintln!("vessels named {}, unnamed {}", named.len(), unnamed.len());
+        assert!(!named.is_empty());
+        assert!(unnamed.is_empty(), "unnamed vessels: {unnamed:?}");
     }
 }

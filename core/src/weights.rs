@@ -285,6 +285,217 @@ impl WeightProfile {
     }
 }
 
+/// Where the weight of an effect comes from, see [`WeightProfile::origin`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Origin {
+    /// A per-effect weight (hero or default table) decides.
+    Effect,
+    /// The weight of this category decides (hero or default table).
+    Category(String),
+    /// Nothing weights it: it counts 0. Carries its category, when it has one.
+    Unweighted(Option<String>),
+}
+
+/// Which table of the weight file an edit targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum WeightKind {
+    /// `categories`: key is a category name.
+    Category,
+    /// `effects`: key is an effect id.
+    Effect,
+}
+
+impl WeightKind {
+    fn table(self) -> &'static str {
+        match self {
+            WeightKind::Category => "categories",
+            WeightKind::Effect => "effects",
+        }
+    }
+}
+
+impl WeightProfile {
+    /// Category of an effect, if the profile assigns one.
+    pub fn category_of(&self, effect_id: u32) -> Option<&str> {
+        self.category_of.get(&effect_id).map(String::as_str)
+    }
+
+    /// Whether `name` is a category the profile knows (assigned to an effect or
+    /// weighted in a table).
+    pub fn has_category(&self, name: &str) -> bool {
+        self.category_of.values().any(|c| c == name)
+            || self
+                .default
+                .values()
+                .chain(self.heroes.values())
+                .any(|t| t.categories.contains_key(name))
+    }
+
+    /// Weight of a category for `hero` and `objective`: the hero table, then
+    /// the default table, then 0. Effect scale factors are not applied.
+    pub fn category_weight(&self, hero: Hero, objective: Objective, category: &str) -> f64 {
+        [
+            self.heroes.get(&(hero, objective)),
+            self.default.get(&objective),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(|t| t.categories.get(category))
+        .copied()
+        .unwrap_or(0.0)
+    }
+
+    /// Which entry decides the weight of `effect_id`, mirroring the lookup
+    /// order of [`WeightProfile::weight`].
+    pub fn origin(&self, hero: Hero, objective: Objective, effect_id: u32) -> Origin {
+        let category = self.category_of.get(&effect_id);
+        let tables = [
+            self.heroes.get(&(hero, objective)),
+            self.default.get(&objective),
+        ];
+        for table in tables.into_iter().flatten() {
+            if table.effects.contains_key(&effect_id) {
+                return Origin::Effect;
+            }
+            if let Some(c) = category.filter(|c| table.categories.contains_key(*c)) {
+                return Origin::Category(c.clone());
+            }
+        }
+        Origin::Unweighted(category.cloned())
+    }
+}
+
+/// The user override document: parsed TOML that edits touch entry by entry,
+/// so unrelated entries survive. Comments and formatting are not preserved;
+/// output is deterministic (sorted keys, `version = 1` first).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct UserOverrides {
+    root: toml::Table,
+}
+
+impl UserOverrides {
+    /// Parses an existing override file (`None` or empty text: no entries).
+    /// Validates it as a weight file, so a broken one is an error and is never
+    /// silently rewritten.
+    pub fn parse(text: Option<&str>) -> Result<Self, WeightsError> {
+        let Some(text) = text.filter(|t| !t.trim().is_empty()) else {
+            return Ok(Self::default());
+        };
+        parse(text, "override")?;
+        let root = text
+            .parse::<toml::Table>()
+            .expect("a file that parsed as a weight file is valid TOML");
+        Ok(UserOverrides { root })
+    }
+
+    fn table(&self, hero: Hero, objective: Objective, kind: WeightKind) -> Option<&toml::Table> {
+        self.root
+            .get("heroes")?
+            .get(hero_key(hero))?
+            .get(objective_key(objective))?
+            .get(kind.table())?
+            .as_table()
+    }
+
+    /// The overridden weight of `key` for `hero` and `objective`, if any.
+    pub fn get(
+        &self,
+        hero: Hero,
+        objective: Objective,
+        kind: WeightKind,
+        key: &str,
+    ) -> Option<f64> {
+        match self.table(hero, objective, kind)?.get(key)? {
+            toml::Value::Float(f) => Some(*f),
+            toml::Value::Integer(i) => Some(*i as f64),
+            _ => None,
+        }
+    }
+
+    /// Every entry for `hero` and `objective`, categories first, keys sorted.
+    pub fn entries(&self, hero: Hero, objective: Objective) -> Vec<(WeightKind, String, f64)> {
+        [WeightKind::Category, WeightKind::Effect]
+            .into_iter()
+            .flat_map(|kind| {
+                self.table(hero, objective, kind)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(move |(k, v)| {
+                        let w = v.as_float().or_else(|| v.as_integer().map(|i| i as f64))?;
+                        Some((kind, k.clone(), w))
+                    })
+            })
+            .collect()
+    }
+
+    /// Sets (`Some`) or removes (`None`) the entry under
+    /// `[heroes.<hero>.<objective>.<kind>]`, pruning tables that become empty.
+    pub fn set(
+        &mut self,
+        hero: Hero,
+        objective: Objective,
+        kind: WeightKind,
+        key: &str,
+        weight: Option<f64>,
+    ) {
+        fn child<'a>(t: &'a mut toml::Table, name: &str) -> &'a mut toml::Table {
+            let v = t
+                .entry(name.to_owned())
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            if !v.is_table() {
+                *v = toml::Value::Table(toml::Table::new());
+            }
+            v.as_table_mut().expect("just made a table")
+        }
+        let path = [
+            "heroes",
+            &hero_key(hero),
+            &objective_key(objective),
+            kind.table(),
+        ];
+        match weight {
+            Some(w) => {
+                let mut t = &mut self.root;
+                for name in path {
+                    t = child(t, name);
+                }
+                t.insert(key.to_owned(), toml::Value::Float(w));
+            }
+            None => {
+                fn remove(t: &mut toml::Table, path: &[&str], key: &str) {
+                    let Some((head, rest)) = path.split_first() else {
+                        t.remove(key);
+                        return;
+                    };
+                    let Some(sub) = t.get_mut(*head).and_then(toml::Value::as_table_mut) else {
+                        return;
+                    };
+                    remove(sub, rest, key);
+                    if sub.is_empty() {
+                        t.remove(*head);
+                    }
+                }
+                remove(&mut self.root, &path, key);
+            }
+        }
+    }
+
+    /// Serialises the document: `version = 1`, then every entry with sorted keys.
+    pub fn to_toml(&self) -> String {
+        let mut root = self.root.clone();
+        root.insert("version".into(), toml::Value::Integer(1));
+        toml::to_string(&root).expect("a TOML table serialises")
+    }
+}
+
+fn hero_key(hero: Hero) -> String {
+    format!("{hero:?}").to_ascii_lowercase()
+}
+
+fn objective_key(objective: Objective) -> String {
+    format!("{objective:?}").to_ascii_lowercase()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -571,5 +782,107 @@ atk = 0.5
                 }
             }
         }
+    }
+
+    #[test]
+    fn origin_follows_lookup_order() {
+        let p = load(None);
+        let d = Objective::Damage;
+        assert_eq!(
+            p.origin(Hero::Wylder, d, 100),
+            Origin::Category("atk".into())
+        );
+        assert_eq!(p.origin(Hero::Wylder, d, 200), Origin::Effect);
+        assert_eq!(p.origin(Hero::Wylder, d, 999), Origin::Unweighted(None));
+        assert_eq!(
+            p.origin(Hero::Wylder, Objective::Support, 100),
+            Origin::Unweighted(Some("atk".into()))
+        );
+        assert_eq!(p.category_of(100), Some("atk"));
+        assert!(p.has_category("atk") && !p.has_category("nope"));
+        assert_eq!(p.category_weight(Hero::Raider, d, "atk"), 1.0);
+        assert_eq!(p.category_weight(Hero::Wylder, d, "atk"), 2.0);
+        assert_eq!(p.category_weight(Hero::Wylder, d, "def"), 0.0);
+    }
+
+    #[test]
+    fn overrides_round_trip_and_keep_unrelated_entries() {
+        let existing = "version = 1\n[effects]\n300 = \"atk\"\n[default.damage.effects]\n100 = 5\n";
+        let mut o = UserOverrides::parse(Some(existing)).unwrap();
+        let (h, d) = (Hero::Wylder, Objective::Damage);
+        o.set(h, d, WeightKind::Category, "atk", Some(3.5));
+        o.set(h, d, WeightKind::Effect, "200", Some(-1.0));
+        o.set(
+            Hero::Raider,
+            Objective::Support,
+            WeightKind::Effect,
+            "7",
+            Some(2.0),
+        );
+        let text = o.to_toml();
+        assert!(text.starts_with("version = 1\n"), "{text}");
+        assert_eq!(text, UserOverrides::parse(Some(&text)).unwrap().to_toml());
+        let p = WeightProfile::load(BASE, Some(&text), None).unwrap().0;
+        assert_eq!(p.weight(h, d, 100), 3.5); // new hero category beats default effect
+        assert_eq!(p.weight(h, d, 200), -1.0);
+        assert_eq!(p.weight(Hero::Raider, d, 100), 5.0); // unrelated entry kept
+        assert_eq!(p.category_of(300), Some("atk")); // unrelated table kept
+        assert_eq!(o.get(h, d, WeightKind::Category, "atk"), Some(3.5));
+        assert_eq!(
+            o.entries(h, d),
+            [
+                (WeightKind::Category, "atk".to_owned(), 3.5),
+                (WeightKind::Effect, "200".to_owned(), -1.0)
+            ]
+        );
+        // Removal prunes empty tables and leaves the rest alone.
+        o.set(
+            Hero::Raider,
+            Objective::Support,
+            WeightKind::Effect,
+            "7",
+            None,
+        );
+        o.set(h, d, WeightKind::Effect, "200", None);
+        o.set(h, d, WeightKind::Category, "atk", None);
+        assert_eq!(
+            o.to_toml(),
+            UserOverrides::parse(Some(existing)).unwrap().to_toml()
+        );
+        assert!(!o.to_toml().contains("heroes"));
+    }
+
+    #[test]
+    fn overrides_output_is_sorted_and_broken_files_are_refused() {
+        let mut a = UserOverrides::default();
+        let mut b = UserOverrides::default();
+        for k in ["9", "10", "2"] {
+            a.set(
+                Hero::Wylder,
+                Objective::Damage,
+                WeightKind::Effect,
+                k,
+                Some(1.0),
+            );
+        }
+        for k in ["2", "10", "9"] {
+            b.set(
+                Hero::Wylder,
+                Objective::Damage,
+                WeightKind::Effect,
+                k,
+                Some(1.0),
+            );
+        }
+        assert_eq!(a.to_toml(), b.to_toml());
+        let text = a.to_toml();
+        let at = |k: &str| text.find(&format!("\n{k} = 1.0")).unwrap();
+        assert!(at("10") < at("2") && at("2") < at("9"), "{text}");
+        assert!(UserOverrides::parse(Some("[default.damage")).is_err());
+        assert!(UserOverrides::parse(Some("version = 7")).is_err());
+        assert_eq!(
+            UserOverrides::parse(Some("  ")).unwrap(),
+            UserOverrides::default()
+        );
     }
 }

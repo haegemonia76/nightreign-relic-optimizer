@@ -123,7 +123,7 @@ pub struct LoadedSave {
     pub profiles: Vec<LoadedProfile>,
     /// Entries that were neither empty nor parseable.
     pub errors: Vec<String>,
-    cache: HashMap<CacheKey, Vec<Build>>,
+    pub(crate) cache: HashMap<CacheKey, Vec<Build>>,
 }
 
 impl LoadedSave {
@@ -271,8 +271,15 @@ fn kind_key(kind: SaveKind) -> &'static str {
     }
 }
 
-/// Slot colour name. Ids follow community data (0 red, 1 blue, 2 yellow,
-/// 3 green, 4 any); the optimiser itself only relies on 4 meaning "any".
+/// Stable key of a slot colour, used by the UI for styling and as the
+/// fallback label.
+///
+/// Numbering 0 red, 1 blue, 2 yellow, 3 green, 4 any. The game's relic menu
+/// text lists Red, Blue, Yellow, Green consecutively ([`Texts::colour_name`]),
+/// which matches this order, but no param links a colour id to a text id, so
+/// the mapping is the community order corroborated by that text, not read from
+/// a param. Colour 4 ("accepts any") has no game text. The optimiser itself
+/// only relies on 4 meaning "any".
 fn colour_name(id: i64) -> &'static str {
     match id {
         0 => "red",
@@ -284,8 +291,36 @@ fn colour_name(id: i64) -> &'static str {
     }
 }
 
-fn colour_json(id: i64) -> Value {
-    json!({"id": id, "name": colour_name(id)})
+/// Display label of a colour: the game's own text when it is loaded, else
+/// the capitalised key. The flag tells which one it was.
+fn colour_label(texts: &Texts, id: i64) -> (String, bool) {
+    if let Some(t) = i32::try_from(id).ok().and_then(|c| texts.colour_name(c)) {
+        return (t.to_owned(), true);
+    }
+    let key = colour_name(id);
+    let mut label = key.to_owned();
+    label[..1].make_ascii_uppercase();
+    (label, false)
+}
+
+fn colour_json(texts: &Texts, id: i64) -> Value {
+    json!({"id": id, "name": colour_name(id), "label": colour_label(texts, id).0})
+}
+
+/// Legend of the slot colours for the UI. `from_game_text` is false for
+/// labels that are only the app's own names.
+fn colour_legend(texts: &Texts) -> Vec<Value> {
+    (0..=4)
+        .map(|id| {
+            let (label, from_game_text) = colour_label(texts, id);
+            json!({
+                "id": id,
+                "name": colour_name(id),
+                "label": if id == 4 { "Any".to_owned() } else { label },
+                "from_game_text": from_game_text,
+            })
+        })
+        .collect()
 }
 
 /// Parses every populated Profile entry of a decrypted save.
@@ -502,6 +537,7 @@ impl AppState {
         let (vessels, ownership_note) = vessel_report(&lp.profile, data, &self.weights, hero);
         let objectives: Vec<Objective> = objective.map_or_else(|| OBJECTIVES.to_vec(), |o| vec![o]);
         let states = vessel_states(&lp.profile, data);
+        let elsewhere = equipped_elsewhere(&lp.profile, hero);
         let mut results = Vec::new();
         for o in objectives {
             let key = (profile, hero, o);
@@ -515,7 +551,7 @@ impl AppState {
             let builds: Vec<Value> = cache[&key]
                 .iter()
                 .enumerate()
-                .map(|(i, b)| build_json(i + 1, b, data, &lp.profile, &states))
+                .map(|(i, b)| build_json(i + 1, b, data, &lp.profile, &states, &elsewhere))
                 .collect();
             results.push(json!({
                 "objective": objective_key(o),
@@ -529,6 +565,7 @@ impl AppState {
             "hero": {"id": hero.hero_type(), "key": hero_key(hero), "name": format!("{hero:?}")},
             "hero_in_profile": lp.profile.hero(hero.hero_type()).is_some(),
             "vessels": vessels,
+            "colour_legend": colour_legend(&data.texts),
             "ownership_note": ownership_note,
             "results": results,
         }))
@@ -644,6 +681,38 @@ fn effect_name(data: &GameData, effect_id: u32) -> String {
         .map_or_else(|| format!("Effect #{effect_id}"), str::to_owned)
 }
 
+fn effect_description(data: &GameData, effect_id: u32) -> Option<&str> {
+    data.regulation
+        .effect(effect_id as i32)
+        .and_then(|e| data.texts.effect_description(e.attach_text_id))
+}
+
+/// Vessel name from the game's goods texts, `Vessel #id` when missing.
+fn vessel_label(data: &GameData, vessel_id: u32) -> String {
+    data.regulation
+        .vessel(vessel_id as i32)
+        .and_then(|v| data.texts.vessel_name(v.goods_id))
+        .map_or_else(|| format!("Vessel #{vessel_id}"), str::to_owned)
+}
+
+/// Heroes other than `hero` that have each relic handle equipped in some
+/// vessel loadout of the Profile, in hero order.
+fn equipped_elsewhere(profile: &Profile, hero: Hero) -> HashMap<u32, Vec<Hero>> {
+    let mut map: HashMap<u32, Vec<Hero>> = HashMap::new();
+    for other in Hero::ALL.into_iter().filter(|&h| h != hero) {
+        let Some(loadout) = profile.hero(other.hero_type()) else {
+            continue;
+        };
+        for handle in loadout.vessels().flat_map(|v| v.relics).filter(|&h| h != 0) {
+            let heroes = map.entry(handle).or_default();
+            if !heroes.contains(&other) {
+                heroes.push(other);
+            }
+        }
+    }
+    map
+}
+
 /// JSON of one build: vessel, slot colours and per-slot relics with names,
 /// effects (curses flagged) and scores. `counted` is the score kept after the
 /// game's stacking rules; `stacked` marks an effect that does not add up.
@@ -653,13 +722,14 @@ fn build_json(
     data: &GameData,
     profile: &Profile,
     states: &HashMap<u32, Ownership>,
+    elsewhere: &HashMap<u32, Vec<Hero>>,
 ) -> Value {
     let vessel = data.regulation.vessel(build.vessel_id as i32);
     let normal: Vec<Value> = vessel
         .map(|v| {
             v.normal_colors
                 .iter()
-                .map(|&c| colour_json(c.into()))
+                .map(|&c| colour_json(&data.texts, c.into()))
                 .collect()
         })
         .unwrap_or_default();
@@ -667,7 +737,7 @@ fn build_json(
         .map(|v| {
             v.deep_colors
                 .iter()
-                .map(|&c| colour_json(c.into()))
+                .map(|&c| colour_json(&data.texts, c.into()))
                 .collect()
         })
         .unwrap_or_default();
@@ -688,6 +758,7 @@ fn build_json(
                     json!({
                         "effect_id": e.effect_id,
                         "name": effect_name(data, e.effect_id),
+                        "description": effect_description(data, e.effect_id),
                         "curse": e.curse,
                         "score": e.base,
                         "counted": e.counted,
@@ -703,7 +774,13 @@ fn build_json(
                 "relic_type": p.relic_type,
                 "name": data.texts.relic_name(p.relic_type as i32)
                     .map_or_else(|| format!("Relic #{}", p.relic_type), str::to_owned),
-                "colour": colour.map(|c| colour_json(c.into())),
+                "caption": data.texts.relic_caption(p.relic_type as i32),
+                "also_on": elsewhere.get(&p.ga_handle).map_or_else(Vec::new, |hs| {
+                    hs.iter()
+                        .map(|h| json!({"key": hero_key(*h), "name": format!("{h:?}")}))
+                        .collect()
+                }),
+                "colour": colour.map(|c| colour_json(&data.texts, c.into())),
                 "is_deep": relic.map(|r| r.is_deep),
                 "score": p.score,
                 "effects": effects,
@@ -713,7 +790,7 @@ fn build_json(
     json!({
         "rank": rank,
         "vessel_id": build.vessel_id,
-        "vessel_label": format!("Vessel #{}", build.vessel_id),
+        "vessel_label": vessel_label(data, build.vessel_id),
         "vessel_ownership": ownership_key(
             states.get(&build.vessel_id).copied().unwrap_or(Ownership::Unknown),
         ),
@@ -942,6 +1019,72 @@ mod tests {
         assert_eq!(v["heroes"][2]["key"], "ironeye");
         assert_eq!(v["heroes"][2]["in_profile"], true);
         assert_eq!(v["heroes"][0]["in_profile"], false);
+    }
+
+    fn placed(handle: u32) -> nr_core::optimise::PlacedRelic {
+        nr_core::optimise::PlacedRelic {
+            ga_handle: handle,
+            relic_type: 100,
+            score: 1.0,
+            effects: vec![nr_core::optimise::EffectContribution {
+                effect_id: 1,
+                curse: false,
+                base: 1.0,
+                counted: 1.0,
+            }],
+        }
+    }
+
+    #[test]
+    fn build_json_falls_back_without_texts_and_lists_other_heroes() {
+        let mut p = profile();
+        p.heroes.push(HeroLoadout {
+            hero_type: 1,
+            cur_preset_idx: None,
+            cur_vessel_id: 0,
+            universal_vessels: vec![Vessel {
+                vessel_id: 1,
+                relics: [0xC000_0001, 0, 0, 0, 0, 0],
+            }],
+            hero_vessels: vec![Vessel {
+                vessel_id: 2,
+                relics: [0xC000_0001, 0, 0, 0, 0, 0],
+            }],
+        });
+        let data = empty_data().unwrap();
+        let mut slots: [Option<_>; RELIC_SLOTS] = Default::default();
+        slots[0] = Some(placed(0xC000_0001));
+        slots[1] = Some(placed(0xC000_0002));
+        let build = Build {
+            vessel_id: 1004,
+            slots,
+            score: 2.0,
+        };
+        let elsewhere = equipped_elsewhere(&p, Hero::Ironeye);
+        let v = build_json(1, &build, &data, &p, &HashMap::new(), &elsewhere);
+        assert_eq!(v["vessel_label"], "Vessel #1004");
+        let (a, b) = (&v["slots"][0], &v["slots"][1]);
+        assert_eq!(a["name"], "Relic #100");
+        assert_eq!(a["caption"], Value::Null);
+        assert_eq!(a["effects"][0]["name"], "Effect #1");
+        assert_eq!(a["effects"][0]["description"], Value::Null);
+        // Listed once although two vessels of Wylder hold it.
+        assert_eq!(a["also_on"], json!([{"key": "wylder", "name": "Wylder"}]));
+        assert_eq!(b["also_on"], json!([]));
+        // The hero being optimised is never listed against itself.
+        assert!(equipped_elsewhere(&p, Hero::Wylder).is_empty());
+    }
+
+    #[test]
+    fn colour_legend_falls_back_to_app_names() {
+        let legend = colour_legend(&Texts::default());
+        let labels: Vec<_> = legend
+            .iter()
+            .map(|c| c["label"].as_str().unwrap())
+            .collect();
+        assert_eq!(labels, ["Red", "Blue", "Yellow", "Green", "Any"]);
+        assert!(legend.iter().all(|c| c["from_game_text"] == false));
+        assert_eq!(colour_json(&Texts::default(), 9)["label"], "Unknown");
     }
 
     fn body(path: &str) -> Value {
