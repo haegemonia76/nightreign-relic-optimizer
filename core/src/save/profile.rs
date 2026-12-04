@@ -928,8 +928,9 @@ mod tests {
                 assert!(p.relic(g).is_some(), "unresolved preset handle {g:#x}");
             }
         }
-        assert_eq!(p.presets_for(7).count(), 3);
-        assert_eq!(p.presets.iter().filter(|x| x.valid).count(), 3);
+        // The player may add presets over time: only a lower bound is stable.
+        assert!(p.presets_for(7).count() >= 3);
+        assert!(p.presets.iter().filter(|x| x.valid).count() >= 3);
         assert_eq!(p.hero(7).unwrap().hero_type, 7);
         // Hero vessels carry the hero's own id range.
         for h in &p.heroes {

@@ -108,7 +108,9 @@ pub struct LoadedProfile {
     pub profile: Profile,
 }
 
-type CacheKey = (usize, Hero, Objective);
+/// (profile, hero, objective, vessel); a `None` vessel is the best of all
+/// usable vessels.
+type CacheKey = (usize, Hero, Objective, Option<u32>);
 
 /// A save parsed from disk. Replaced wholesale on every `/api/load`, which
 /// invalidates the optimiser cache.
@@ -207,8 +209,11 @@ fn ownership_key(state: Ownership) -> &'static str {
     }
 }
 
-/// Vessels `hero` could use with their ownership, and a note when some are
-/// left out because ownership is unknown (`None` otherwise).
+/// The vessels `hero` could use that the save does not show as not owned,
+/// for the vessel picker, and a note when some are left out of the
+/// optimisation because ownership is unknown (`None` otherwise). Each entry
+/// has the id, the game's name, whether it is universal, the slot colours,
+/// the ownership and how many relics the save has equipped in it.
 fn vessel_report(
     profile: &Profile,
     data: &GameData,
@@ -217,18 +222,39 @@ fn vessel_report(
 ) -> (Vec<Value>, Option<String>) {
     let states = vessel_states(profile, data);
     let all = Optimiser::new(profile, &data.regulation, weights).vessels(hero);
+    let loadout = profile.hero(hero.hero_type());
     let mut unknown = 0;
-    let vessels = all
-        .iter()
-        .map(|v| {
-            let state = states
-                .get(&v.vessel_id)
-                .copied()
-                .unwrap_or(Ownership::Unknown);
-            unknown += usize::from(state == Ownership::Unknown);
-            json!({"vessel_id": v.vessel_id, "ownership": ownership_key(state)})
-        })
-        .collect();
+    let mut vessels = Vec::new();
+    for v in &all {
+        let state = states
+            .get(&v.vessel_id)
+            .copied()
+            .unwrap_or(Ownership::Unknown);
+        if state == Ownership::NotOwned {
+            continue;
+        }
+        unknown += usize::from(state == Ownership::Unknown);
+        let universal = data
+            .regulation
+            .vessel(v.vessel_id as i32)
+            .is_some_and(|p| !(1..=10).contains(&p.hero_type));
+        let equipped = loadout
+            .and_then(|l| l.vessels().find(|e| e.vessel_id == v.vessel_id))
+            .map_or(0, |e| e.relics.iter().filter(|&&h| h != 0).count());
+        let colours = |ids: &[i8; 3]| -> Vec<Value> {
+            ids.iter()
+                .map(|&c| colour_json(&data.texts, c.into()))
+                .collect()
+        };
+        vessels.push(json!({
+            "vessel_id": v.vessel_id,
+            "label": vessel_label(data, v.vessel_id),
+            "universal": universal,
+            "slot_colours": {"normal": colours(&v.normal), "deep": colours(&v.deep)},
+            "ownership": ownership_key(state),
+            "equipped": equipped,
+        }));
+    }
     let note = (unknown > 0).then(|| {
         format!(
             "{unknown} vessel(s) were left out because the save does not show whether you own them."
@@ -546,13 +572,27 @@ impl AppState {
     }
 
     /// `GET /api/builds`: top builds of `hero` in `profile` for one objective
-    /// or, when `objective` is `None`, for all three. Results are cached per
-    /// (profile, hero, objective) until the next `/api/load`.
+    /// or, when `objective` is `None`, for all three, over all usable vessels.
+    /// Results are cached until the next `/api/load`.
     pub fn builds(
         &mut self,
         profile: usize,
         hero: Hero,
         objective: Option<Objective>,
+    ) -> Result<Value, ApiError> {
+        self.builds_for(profile, hero, objective, None)
+    }
+
+    /// [`AppState::builds`] restricted to one vessel (`vessel`, an owned
+    /// vessel of the hero as listed in the response's `vessels`), or over all
+    /// usable vessels when `None`. Cached per (profile, hero, objective,
+    /// vessel).
+    pub fn builds_for(
+        &mut self,
+        profile: usize,
+        hero: Hero,
+        objective: Option<Objective>,
+        vessel: Option<u32>,
     ) -> Result<Value, ApiError> {
         let data = self.data.as_ref().map_err(|why| {
             ApiError::new(
@@ -570,16 +610,40 @@ impl AppState {
             .find(|lp| lp.index == profile)
             .ok_or_else(|| no_such_profile(profile))?;
         let (vessels, ownership_note) = vessel_report(&lp.profile, data, &self.weights, hero);
+        let selected = match vessel {
+            None => None,
+            Some(id) => {
+                let entry = vessels
+                    .iter()
+                    .find(|v| v["vessel_id"] == id)
+                    .ok_or_else(|| {
+                        ApiError::bad(format!(
+                            "`vessel` {id} is not a vessel {} can use in this profile",
+                            hero_key(hero)
+                        ))
+                    })?;
+                if entry["ownership"] != "owned" {
+                    return Err(ApiError::bad(format!(
+                        "`vessel` {id} cannot be used: the save does not show that you own it"
+                    )));
+                }
+                Some(entry.clone())
+            }
+        };
         let objectives: Vec<Objective> = objective.map_or_else(|| OBJECTIVES.to_vec(), |o| vec![o]);
         let states = vessel_states(&lp.profile, data);
         let elsewhere = equipped_elsewhere(&lp.profile, hero);
         let mut results = Vec::new();
         for o in objectives {
-            let key = (profile, hero, o);
+            let key = (profile, hero, o, vessel);
             let cached = cache.contains_key(&key);
             let started = Instant::now();
             if !cached {
-                let builds = make_optimiser(&lp.profile, data, &self.weights).optimise(hero, o);
+                let optimiser = make_optimiser(&lp.profile, data, &self.weights);
+                let builds = match vessel {
+                    None => optimiser.optimise(hero, o),
+                    Some(id) => optimiser.optimise_vessel(hero, o, id),
+                };
                 cache.insert(key, builds);
             }
             let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -600,6 +664,7 @@ impl AppState {
             "hero": {"id": hero.hero_type(), "key": hero_key(hero), "name": format!("{hero:?}")},
             "hero_in_profile": lp.profile.hero(hero.hero_type()).is_some(),
             "vessels": vessels,
+            "vessel": selected,
             "colour_legend": colour_legend(&data.texts),
             "ownership_note": ownership_note,
             "results": results,
@@ -1036,6 +1101,165 @@ mod tests {
         assert_eq!(v["heroes"][2]["key"], "ironeye");
         assert_eq!(v["heroes"][2]["in_profile"], true);
         assert_eq!(v["heroes"][0]["in_profile"], false);
+    }
+
+    /// Two vessels Ironeye owns (one hero vessel, one universal) and one whose
+    /// ownership the save does not show, all with "any" slots, six relics.
+    fn picker_state() -> AppState {
+        use nr_core::gamedata::regulation::{EffectParam, RelicParam, VesselParam};
+        let relic_param = |id: i32, is_deep: bool| RelicParam {
+            id,
+            color: 0,
+            is_deep,
+            effect_tables: [-1; 3],
+            curse_tables: [-1; 3],
+        };
+        let vessel_param = |id: i32, hero_type: i8, unlock_flag: i32| VesselParam {
+            id,
+            hero_type,
+            normal_colors: [4; 3],
+            deep_colors: [4; 3],
+            unlock_flag,
+            goods_id: 5,
+        };
+        let effect = EffectParam {
+            id: 1,
+            passive_sp_effect_ids: [0; 3],
+            compatibility_id: -1,
+            exclusivity_id: -1,
+            attach_text_id: 1,
+            is_strongest_effect: false,
+            is_lower_value_stronger: false,
+            is_debuff: false,
+            displayed_modifier_value: 0,
+            permanent_sp_effect_id: -1,
+            allow_heroes: [true; 10],
+        };
+        let regulation = Regulation::from_rows(
+            vec![relic_param(100, false), relic_param(2_000_100, true)],
+            vec![
+                vessel_param(3000, 3, 0),
+                vessel_param(19000, 0, 0),
+                vessel_param(3001, 3, 70_000),
+            ],
+            vec![effect],
+        );
+        let values = EffectValues::build(&regulation);
+        let data = Ok(GameData {
+            regulation,
+            texts: Texts::default(),
+            values,
+        });
+        let mut st = state_with(data, false);
+        st.weights =
+            WeightProfile::load("version = 1\n[default.damage.effects]\n1 = 5\n", None, None)
+                .unwrap()
+                .0;
+        let mut p = profile();
+        p.relics = (1..=6u32)
+            .map(|i| Relic {
+                ga_handle: 0xC000_0000 + i,
+                real_item_id: if i <= 3 { 100 } else { 2_000_100 },
+                is_deep: i > 3,
+                effects: [Some(1), None, None],
+                curses: [None; 3],
+                state_offset: 0,
+            })
+            .collect();
+        p.heroes[0].universal_vessels = vec![Vessel {
+            vessel_id: 19000,
+            relics: [0xC000_0001, 0xC000_0004, 0, 0, 0, 0],
+        }];
+        p.heroes[0].hero_vessels = vec![
+            Vessel {
+                vessel_id: 3000,
+                relics: [0; 6],
+            },
+            Vessel {
+                vessel_id: 3001,
+                relics: [0; 6],
+            },
+        ];
+        let mut l = loaded(SaveKind::Co2);
+        l.profiles[0].profile = p;
+        st.loaded = Some(l);
+        st
+    }
+
+    #[test]
+    fn vessel_picker_lists_vessels_and_builds_for_a_universal_one() {
+        let mut st = picker_state();
+        let v = st
+            .builds_for(2, Hero::Ironeye, Some(Objective::Damage), Some(19000))
+            .unwrap();
+        let listed: Vec<_> = v["vessels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                (
+                    e["vessel_id"].as_u64().unwrap(),
+                    e["universal"].as_bool().unwrap(),
+                    e["ownership"].as_str().unwrap().to_owned(),
+                    e["equipped"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                (19000, true, "owned".into(), 2),
+                (3000, false, "owned".into(), 0),
+                (3001, false, "unknown".into(), 0),
+            ]
+        );
+        assert_eq!(v["vessels"][0]["label"], "Vessel #19000");
+        assert_eq!(v["vessels"][0]["slot_colours"]["deep"][2]["name"], "any");
+        assert_eq!(v["vessel"]["vessel_id"], 19000);
+        let builds = v["results"][0]["builds"].as_array().unwrap();
+        assert!(!builds.is_empty());
+        assert!(builds.iter().all(|b| b["vessel_id"] == 19000));
+        // Without a vessel the response has none selected.
+        let all = st
+            .builds(2, Hero::Ironeye, Some(Objective::Damage))
+            .unwrap();
+        assert_eq!(all["vessel"], Value::Null);
+    }
+
+    #[test]
+    fn vessel_must_be_an_owned_vessel_of_the_hero() {
+        let mut st = picker_state();
+        for id in [7, 3001] {
+            let e = st
+                .builds_for(2, Hero::Ironeye, Some(Objective::Damage), Some(id))
+                .unwrap_err();
+            assert_eq!((e.status, e.code), (400, "bad_request"), "vessel {id}");
+        }
+        // 3000 belongs to Ironeye only.
+        let e = st
+            .builds_for(2, Hero::Wylder, Some(Objective::Damage), Some(3000))
+            .unwrap_err();
+        assert_eq!(e.status, 400);
+        assert!(st.loaded.as_ref().unwrap().cache.is_empty());
+    }
+
+    #[test]
+    fn builds_are_cached_per_vessel() {
+        let mut st = picker_state();
+        let d = Some(Objective::Damage);
+        let cached = |v: &Value| v["results"][0]["cached"].as_bool().unwrap();
+        assert!(!cached(&st.builds_for(2, Hero::Ironeye, d, None).unwrap()));
+        assert!(!cached(
+            &st.builds_for(2, Hero::Ironeye, d, Some(19000)).unwrap()
+        ));
+        assert!(!cached(
+            &st.builds_for(2, Hero::Ironeye, d, Some(3000)).unwrap()
+        ));
+        assert_eq!(st.loaded.as_ref().unwrap().cache.len(), 3);
+        assert!(cached(
+            &st.builds_for(2, Hero::Ironeye, d, Some(19000)).unwrap()
+        ));
+        assert_eq!(st.loaded.as_ref().unwrap().cache.len(), 3);
     }
 
     fn placed(handle: u32) -> nr_core::optimise::PlacedRelic {

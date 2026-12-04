@@ -10,6 +10,8 @@ const S = {
   profile: null,    // selected profile index
   hero: null,       // selected hero key
   objective: "damage",
+  vessel: "best",   // selected vessel id (string) or "best" for the best of all vessels
+  vesselScope: null, // "profile/hero" the selection belongs to
   heroes: [],
   buildToken: 0,
   pending: null,    // build waiting for confirmation
@@ -195,6 +197,11 @@ async function showBuilds() {
   const box = $("results");
   const info = S.heroes.find((h) => h.key === S.hero);
   $("hero-info").textContent = info && info.vessels !== undefined ? `${info.vessels} usable vessel(s)` : "";
+  const scope = `${S.profile}/${S.hero}`;
+  if (S.vesselScope !== scope) {
+    S.vesselScope = scope;
+    S.vessel = "best";
+  }
   S.gameUpdaters = [];
   if (S.state && !S.state.game_data.ready) {
     box.replaceChildren(banner("error", "Builds need the game data, which could not be loaded (see above)."));
@@ -203,12 +210,20 @@ async function showBuilds() {
   box.replaceChildren(el("p", { class: "muted", text: "Optimising..." }));
   let data;
   try {
-    data = await api(`/api/builds?profile=${S.profile}&hero=${S.hero}&objective=${S.objective}`);
+    data = await api(`/api/builds?profile=${S.profile}&hero=${S.hero}&objective=${S.objective}&vessel=${S.vessel}`);
   } catch (e) {
-    if (token === S.buildToken) box.replaceChildren(banner("error", e.message));
+    if (token !== S.buildToken) return;
+    if (S.vessel !== "best") {
+      // The chosen vessel is no longer usable (for instance after reloading the save).
+      S.vessel = "best";
+      showBuilds();
+      return;
+    }
+    box.replaceChildren(banner("error", e.message));
     return;
   }
   if (token !== S.buildToken) return;
+  renderVessels(data.vessels);
   box.replaceChildren();
   const result = data.results[0];
   if (!data.hero_in_profile) {
@@ -218,11 +233,42 @@ async function showBuilds() {
   box.append(legend(data.colour_legend || []));
   if (result.builds.length === 0) {
     box.append(el("p", {
-      text: "No builds: no usable vessel and relic combination was found for this hero and objective.",
+      text: data.vessel
+        ? "No builds: none of your relics can be placed in this vessel for this objective."
+        : "No builds: no usable vessel and relic combination was found for this hero and objective.",
     }));
     return;
   }
+  if (data.vessel && result.builds.some((b) => b.slots.some((s) => s.empty))) {
+    box.append(banner("warn", "This vessel has fewer matching relics than slots, so the builds below leave some slots empty."));
+  }
   for (const b of result.builds) box.append(card(b, data.hero));
+}
+
+// Fills the Vessel select from the builds response: "Best of all vessels",
+// then the hero's vessels grouped into hero and universal ones.
+function renderVessels(vessels) {
+  const sel = $("vessel-select");
+  sel.replaceChildren(el("option", { value: "best", text: "Best of all vessels" }));
+  for (const [label, universal] of [["Hero vessels", false], ["Universal vessels", true]]) {
+    const list = vessels.filter((v) => v.universal === universal);
+    if (list.length === 0) continue;
+    sel.append(el("optgroup", { label }, list.map((v) => {
+      const owned = v.ownership === "owned";
+      const equipped = v.equipped > 0 ? ` - ${v.equipped} relic(s) equipped` : "";
+      return el("option", {
+        value: String(v.vessel_id),
+        text: `${v.label}${owned ? equipped : " (ownership unknown)"}`,
+        ...(owned ? {} : { disabled: "" }),
+      });
+    })));
+  }
+  sel.value = S.vessel;
+  const chosen = vessels.find((v) => String(v.vessel_id) === S.vessel);
+  $("vessel-chips").replaceChildren(...(chosen
+    ? [...chosen.slot_colours.normal.map((c) => colourChip(c, false)), ...chosen.slot_colours.deep.map((c) => colourChip(c, true))]
+    : []));
+  $("vessel-info").textContent = chosen ? `${chosen.equipped} of 6 slots equipped in the save` : "";
 }
 
 function colourChip(c, deep) {
@@ -559,6 +605,10 @@ function wire() {
     S.heroSource = "manual";
     S.gameHeroPending = false;
     renderHeroSource();
+    showBuilds();
+  };
+  $("vessel-select").onchange = (ev) => {
+    S.vessel = ev.target.value;
     showBuilds();
   };
   $("game-hero-btn").onclick = useGameHero;

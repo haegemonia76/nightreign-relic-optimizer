@@ -214,8 +214,8 @@ impl AppState {
             WeightProfile::load(BASE_TOML, None, None).expect("the shipped base weights are valid");
         let data = self.data.as_ref().expect("builds() succeeded");
         let name = |id: u32| effect_label(data, id);
-        let builds =
-            &self.loaded.as_ref().expect("builds() succeeded").cache[&(profile, hero, objective)];
+        let builds = &self.loaded.as_ref().expect("builds() succeeded").cache
+            [&(profile, hero, objective, None)];
         let rows = contribution_rows(
             builds,
             &self.weights,
@@ -412,7 +412,7 @@ mod tests {
             LoadedSave::new(PathBuf::from("x.co2"), SaveKind::Co2, None, vec![], vec![]);
         loaded
             .cache
-            .insert((0, Hero::Wylder, Objective::Damage), vec![]);
+            .insert((0, Hero::Wylder, Objective::Damage, None), vec![]);
         st.loaded = Some(loaded);
 
         let out = st

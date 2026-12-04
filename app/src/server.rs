@@ -194,7 +194,15 @@ fn api(state: &mut AppState, req: &HttpRequest) -> Result<Value, ApiError> {
                     bad("`objective` must be damage, survivability, support or all")
                 })?),
             };
-            state.builds(profile, hero, objective)
+            let vessel = match query_param(&req.query, "vessel") {
+                None => None,
+                Some(v) if v.is_empty() || v == "best" => None,
+                Some(v) => Some(
+                    v.parse::<u32>()
+                        .map_err(|_| bad("`vessel` must be a vessel id or `best`"))?,
+                ),
+            };
+            state.builds_for(profile, hero, objective, vessel)
         }
         ("POST", "/api/apply") => {
             let body = parse_body(req)?;
@@ -498,6 +506,12 @@ mod tests {
         let r = route(
             &mut st,
             &get("/api/builds", "profile=0&hero=3&objective=tank"),
+            7878,
+        );
+        assert_eq!(r.status, 400);
+        let r = route(
+            &mut st,
+            &get("/api/builds", "profile=0&hero=3&vessel=urn"),
             7878,
         );
         assert_eq!(r.status, 400);

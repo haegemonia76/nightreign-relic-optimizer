@@ -655,6 +655,21 @@ impl Regulation {
         }
     }
 
+    /// A regulation made of the given relic, vessel and effect rows, for
+    /// callers that need a small hand-made game database.
+    pub fn from_rows(
+        relics: Vec<RelicParam>,
+        vessels: Vec<VesselParam>,
+        effects: Vec<EffectParam>,
+    ) -> Self {
+        Regulation {
+            relics: relics.into_iter().map(|r| (r.id, r)).collect(),
+            vessels: vessels.into_iter().map(|v| (v.id, v)).collect(),
+            effects: effects.into_iter().map(|e| (e.id, e)).collect(),
+            ..Regulation::default()
+        }
+    }
+
     /// Sets the display flags of an effect, for tests.
     #[cfg(test)]
     pub(crate) fn set_effect_display_for_tests(&mut self, id: i32, ignore: bool, percent: bool) {
