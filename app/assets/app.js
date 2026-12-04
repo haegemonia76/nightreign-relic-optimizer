@@ -729,7 +729,7 @@ async function applyInGame(build, hero, btn, out) {
       return;
     }
     say("error", e.code === "mod_timeout"
-      ? `${e.message[0].toUpperCase()}${e.message.slice(1)}. The in-game apply may not be available in this mod version. Nothing was applied.${tail}`
+      ? `${e.message[0].toUpperCase()}${e.message.slice(1)}. The mod may be busy scanning relics, and ${dry ? "this check" : "the request"} may still be handled when it is free. ${dry ? "" : "Look at the game before applying again."}${tail}`
       : `${e.message} Nothing was applied.${tail}`);
   } finally {
     updateGameButtons();

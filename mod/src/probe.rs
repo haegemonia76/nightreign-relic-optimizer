@@ -997,6 +997,13 @@ impl<R: crate::screen::AddressSpace, T: Transport> Driver<R, T> {
     pub fn tick(&mut self, now: Instant) {
         let requests = self.transport.take_requests();
         let connected = self.transport.connected();
+        // Apply and undo first: a relic scan can take many seconds on a slow
+        // machine (9 s seen on Windows), and the app waits for the answer.
+        if connected {
+            for op in requests.ops {
+                self.apply_op(op);
+            }
+        }
         if self.scheduler.tick(now, connected, requests.probe) {
             self.run_probe(now);
         }
@@ -1009,11 +1016,6 @@ impl<R: crate::screen::AddressSpace, T: Transport> Driver<R, T> {
         }
         if let (true, Some(id)) = (connected, requests.stack) {
             self.stack_request(id);
-        }
-        if connected {
-            for op in requests.ops {
-                self.apply_op(op);
-            }
         }
     }
 

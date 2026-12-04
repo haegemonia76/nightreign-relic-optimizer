@@ -36,7 +36,7 @@ use crate::modlink::{ApplyOutcome, ModLink};
 use crate::probe_api::handle_map::Translation;
 
 /// How long `POST /api/mod/apply` waits for the mod's answer.
-pub const DEFAULT_APPLY_TIMEOUT: Duration = Duration::from_secs(5);
+pub const DEFAULT_APPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The link to the in-game mod, what the UI shows about it, and the EAC check.
 pub struct ModIntegration {
