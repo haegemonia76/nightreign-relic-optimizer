@@ -67,3 +67,5 @@ code { background: #2a2d36; padding: 1px 4px; border-radius: 3px; }
 .game-result { margin-top: 8px; font-size: 13px; color: var(--muted); }
 .game-result.ok { color: var(--ok); }
 .game-result.error { color: var(--curse); }
+.plan ul { margin: 4px 0 0 18px; padding: 0; font-size: 13px; color: var(--text, inherit); }
+.plan li { margin: 2px 0; }

@@ -230,3 +230,5 @@ What the outcomes mean:
 * **which labels** a key appears in tells what it is: a key in the equip labels only is the equip screen, one also in vessels_duchess is shared by the vessel chooser, one in all_presets only belongs to that screen;
 * **a key present in every label**, or in none of the closed ones and all of the open ones but with a different key per capture (the offset moves): static or moving frame data, not a usable signal; send the `thread_notes` to compare threads;
 * **no stack hit in any open label**: the object is not on stacks either; the next options are a heap scan during an open screen with stack hits ignored (`/api/mod/screen`), or reading the `CSMenuManImp` object itself.
+
+The in-game apply of a build (dry run first, opt-in file, undo) is described in [mod-apply.md](mod-apply.md).

@@ -57,7 +57,12 @@
       <button type="button" role="tab" data-objective="support" aria-selected="false">Support</button>
     </div>
     <div class="row">
-      <label class="wide"><input type="checkbox" id="dry-run"> Dry run: the mod only checks the build and changes nothing</label>
+      <label class="wide"><input type="checkbox" id="dry-run" checked> Dry run: the mod only checks the build and shows what it would change; nothing is written</label>
+    </div>
+    <p class="muted path-note">To apply in game: close the Relic Rites screen and stay in the Hold, then press <strong>Apply in game</strong>. The build replaces the chosen vessel's current relics in the running game (and makes it the hero's current vessel); the game saves it at its next save. A real apply also needs <code>allow_apply = true</code> in <code>nr-mod.toml</code> next to <code>nr_mod.dll</code> (see docs/mod-apply.md).</p>
+    <div class="row">
+      <button type="button" id="undo-btn" disabled>Undo last in-game apply</button>
+      <span id="undo-result" class="game-result" role="status"></span>
     </div>
     <p class="muted path-note"><strong>Add preset to save</strong> edits the <code>.co2</code> file while the game is closed (backup first). <strong>Apply in game</strong> goes through the in-game mod and leaves the save file alone. <code>.sl2</code> is never modified by either.</p>
     <div id="results"></div>

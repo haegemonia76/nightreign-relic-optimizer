@@ -121,6 +121,9 @@ pub struct ModState {
     pub relics: Option<RelicsSnapshot>,
     /// Number of complete relic inventories received on this connection.
     pub relics_count: u64,
+    /// The mod holds an undo snapshot of an in-game apply (from the latest
+    /// apply or undo answer on this connection).
+    pub undo_available: bool,
 }
 
 /// One labelled relic-screen scan the maintainer took in a session.
@@ -169,6 +172,25 @@ pub struct ApplyOutcome {
     pub ok: bool,
     /// Failure description.
     pub error: Option<String>,
+    /// The request was a dry run (nothing written).
+    pub dry_run: bool,
+    /// What was, or in a dry run would be, written.
+    pub plan: Option<nr_proto::ApplyPlan>,
+    /// The mod holds an undo snapshot.
+    pub undo_available: bool,
+}
+
+impl ApplyOutcome {
+    /// A failure without a plan.
+    pub fn failed(error: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            error: Some(error.into()),
+            dry_run: false,
+            plan: None,
+            undo_available: false,
+        }
+    }
 }
 
 /// Errors of the app side link.
@@ -288,13 +310,16 @@ impl ModLink {
     }
 
     /// Queues an apply request for the connected mod and returns its id.
-    /// `hero_type` and `vessel_id` come from the optimiser; the mod re-validates.
+    /// `hero_type` and `vessel_id` come from the optimiser, `relics` are game
+    /// handles; the mod re-validates. `replace` lets it drop a pending undo
+    /// snapshot.
     pub fn send_apply(
         &self,
         hero_type: u8,
         vessel_id: u32,
         relics: [u32; 6],
         dry_run: bool,
+        replace: bool,
     ) -> Result<u64, ModLinkError> {
         let mut inner = self.shared.lock();
         if !inner.state.connected {
@@ -309,7 +334,22 @@ impl ModLink {
             vessel_id,
             relics,
             dry_run,
+            replace,
         });
+        Ok(request_id)
+    }
+
+    /// Queues an undo request for the connected mod and returns its id; the
+    /// answer is taken like an apply result.
+    pub fn send_undo(&self) -> Result<u64, ModLinkError> {
+        let mut inner = self.shared.lock();
+        if !inner.state.connected {
+            return Err(ModLinkError::NotConnected);
+        }
+        inner.next_id += 1;
+        let request_id = inner.next_id;
+        inner.pending.insert(request_id);
+        inner.outgoing.push_back(AppMessage::Undo { request_id });
         Ok(request_id)
     }
 
@@ -613,11 +653,7 @@ impl Server {
         inner.outgoing.clear();
         let pending: Vec<u64> = inner.pending.drain().collect();
         for id in pending {
-            let outcome = ApplyOutcome {
-                ok: false,
-                error: Some("mod disconnected".into()),
-            };
-            finish(&mut inner, id, outcome);
+            finish(&mut inner, id, ApplyOutcome::failed("mod disconnected"));
         }
         drop(inner);
         self.shared.results.notify_all();
@@ -693,6 +729,7 @@ impl Server {
                 probe_count: 0,
                 relics: None,
                 relics_count: 0,
+                undo_available: false,
             };
         }
 
@@ -799,16 +836,50 @@ impl Server {
                 request_id,
                 ok,
                 error,
-            } => {
-                let mut inner = self.shared.lock();
-                if inner.pending.remove(&request_id) {
-                    finish(&mut inner, request_id, ApplyOutcome { ok, error });
-                    drop(inner);
-                    self.shared.results.notify_all();
-                }
-            }
+                dry_run,
+                plan,
+                undo_available,
+            } => self.finish_apply(
+                request_id,
+                ApplyOutcome {
+                    ok,
+                    error,
+                    dry_run,
+                    plan,
+                    undo_available,
+                },
+            ),
+            ModMessage::UndoResult {
+                request_id,
+                ok,
+                error,
+                plan,
+                undo_available,
+            } => self.finish_apply(
+                request_id,
+                ApplyOutcome {
+                    ok,
+                    error,
+                    dry_run: false,
+                    plan,
+                    undo_available,
+                },
+            ),
         }
         Ok(())
+    }
+}
+
+impl Server {
+    /// Stores the answer to a pending apply or undo and wakes its waiter.
+    fn finish_apply(&self, request_id: u64, outcome: ApplyOutcome) {
+        let mut inner = self.shared.lock();
+        if inner.pending.remove(&request_id) {
+            inner.state.undo_available = outcome.undo_available;
+            finish(&mut inner, request_id, outcome);
+            drop(inner);
+            self.shared.results.notify_all();
+        }
     }
 }
 
@@ -1167,12 +1238,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let link = start(dir.path());
         assert!(matches!(
-            link.send_apply(1, 2, [0; 6], true),
+            link.send_apply(1, 2, [0; 6], true, false),
             Err(ModLinkError::NotConnected)
         ));
         let mut f = welcomed(&link);
         assert!(until(|| link.state().connected));
-        let id = link.send_apply(3, 1000, [1, 2, 3, 4, 5, 6], true).unwrap();
+        let id = link
+            .send_apply(3, 1000, [1, 2, 3, 4, 5, 6], true, true)
+            .unwrap();
         assert_eq!(
             f.recv(),
             Some(AppMessage::Apply {
@@ -1180,7 +1253,8 @@ mod tests {
                 hero_type: 3,
                 vessel_id: 1000,
                 relics: [1, 2, 3, 4, 5, 6],
-                dry_run: true
+                dry_run: true,
+                replace: true
             })
         );
         // A result for an unknown id is ignored.
@@ -1188,23 +1262,33 @@ mod tests {
             request_id: id + 99,
             ok: true,
             error: None,
+            dry_run: false,
+            plan: None,
+            undo_available: false,
         });
         f.send(&ModMessage::ApplyResult {
             request_id: id,
             ok: false,
             error: Some("colour".into()),
+            dry_run: true,
+            plan: None,
+            undo_available: true,
         });
         let out = link.wait_apply_result(id, Duration::from_secs(5)).unwrap();
         assert_eq!(
             out,
             ApplyOutcome {
                 ok: false,
-                error: Some("colour".into())
+                error: Some("colour".into()),
+                dry_run: true,
+                plan: None,
+                undo_available: true
             }
         );
+        assert!(link.state().undo_available);
         assert_eq!(link.take_apply_result(id), None);
         // A disconnect fails what is still pending.
-        let id2 = link.send_apply(3, 1000, [0; 6], false).unwrap();
+        let id2 = link.send_apply(3, 1000, [0; 6], false, false).unwrap();
         drop(f);
         let out = link.wait_apply_result(id2, Duration::from_secs(5)).unwrap();
         assert!(!out.ok);
@@ -1280,7 +1364,7 @@ mod tests {
             });
             assert!(until(|| link.state().screen.is_some()));
 
-            let id = link.send_apply(6, 7, [9; 6], false).unwrap();
+            let id = link.send_apply(6, 7, [9; 6], false, false).unwrap();
             let mut got = Vec::new();
             assert!(until(|| {
                 got.extend(mod_side.poll());
@@ -1293,12 +1377,18 @@ mod tests {
                 request_id: id,
                 ok: true,
                 error: None,
+                dry_run: false,
+                plan: None,
+                undo_available: false,
             });
             assert_eq!(
                 link.wait_apply_result(id, Duration::from_secs(5)),
                 Some(ApplyOutcome {
                     ok: true,
-                    error: None
+                    error: None,
+                    dry_run: false,
+                    plan: None,
+                    undo_available: false
                 })
             );
 

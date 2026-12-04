@@ -537,6 +537,47 @@ impl ObjectsAssembler {
     }
 }
 
+/// One step of an in-memory apply: a write the mod performs (or would
+/// perform in a dry run) or a call into game code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanStep {
+    /// `write` (a plain data store) or `call` (a call into game code; the
+    /// current mechanism makes none).
+    pub kind: String,
+    /// What the step does, in plain English.
+    pub description: String,
+    /// Absolute address written (or of the called function).
+    pub address: u64,
+    /// Bytes written.
+    pub size: u32,
+    /// The value there now (`None` for a call).
+    pub old: Option<u64>,
+    /// The value after the step.
+    pub new: u64,
+}
+
+/// What an apply changes (or changed): the vessel's relics and the hero's
+/// current vessel, with the exact stores.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApplyPlan {
+    /// Hero the build is for.
+    pub hero_type: u8,
+    /// Vessel id.
+    pub vessel_id: u32,
+    /// The vessel's relic handles now (game handles; `0` empty).
+    pub old_relics: [u32; 6],
+    /// The handles after the apply.
+    pub new_relics: [u32; 6],
+    /// The hero's current vessel now.
+    pub old_current_vessel: Option<u32>,
+    /// The hero's current vessel after the apply.
+    pub new_current_vessel: u32,
+    /// How the changes are made (for example `direct field writes`).
+    pub mechanism: String,
+    /// The exact steps, in order.
+    pub steps: Vec<PlanStep>,
+}
+
 /// Messages sent by the mod to the app.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -578,6 +619,31 @@ pub enum ModMessage {
         /// Failure description when `ok` is false.
         #[serde(default)]
         error: Option<String>,
+        /// The request was a dry run: nothing was written.
+        #[serde(default)]
+        dry_run: bool,
+        /// What was (or, in a dry run, would be) written.
+        #[serde(default)]
+        plan: Option<ApplyPlan>,
+        /// An undo snapshot is pending, so [`AppMessage::Undo`] can restore it.
+        #[serde(default)]
+        undo_available: bool,
+    },
+    /// Outcome of an [`AppMessage::Undo`].
+    UndoResult {
+        /// Id of the request this answers.
+        request_id: u64,
+        /// Whether the undo succeeded.
+        ok: bool,
+        /// Failure description when `ok` is false.
+        #[serde(default)]
+        error: Option<String>,
+        /// What was restored.
+        #[serde(default)]
+        plan: Option<ApplyPlan>,
+        /// Another undo snapshot is still pending (normally `false`).
+        #[serde(default)]
+        undo_available: bool,
     },
     /// Result of a read-only memory probe (answer to
     /// [`AppMessage::ProbeRequest`], also sent once after connecting).
@@ -663,6 +729,16 @@ pub enum AppMessage {
         relics: [u32; 6],
         /// Validate and log only, do not write.
         dry_run: bool,
+        /// Allow replacing a pending undo snapshot (a second apply while an
+        /// earlier one can still be undone is refused otherwise).
+        #[serde(default)]
+        replace: bool,
+    },
+    /// Restore what the last real apply changed (needs the opt-in file like
+    /// an apply does); answered as [`ModMessage::UndoResult`].
+    Undo {
+        /// Id echoed in the [`ModMessage::UndoResult`].
+        request_id: u64,
     },
     /// Ask the mod for a fresh [`ModMessage::Probe`] (rate limited by the mod).
     ProbeRequest,
@@ -711,6 +787,7 @@ const MOD_TYPES: &[&str] = &[
     "relics",
     "screen_scan",
     "objects_capture",
+    "undo_result",
 ];
 const APP_TYPES: &[&str] = &[
     "welcome",
@@ -722,6 +799,7 @@ const APP_TYPES: &[&str] = &[
     "screen_request",
     "objects_request",
     "stack_request",
+    "undo",
 ];
 
 fn decode<T: DeserializeOwned>(line: &[u8], known: &[&str]) -> Result<T, ProtoError> {
@@ -927,6 +1005,71 @@ mod tests {
             slots_scanned: 5120,
             other_objects: 7,
             notes: vec!["note".into()],
+        }
+    }
+
+    #[test]
+    fn apply_messages_are_additive_and_old_peers_still_decode() {
+        // Fields added later default when absent.
+        let m = decode_mod(br#"{"type":"apply_result","request_id":1,"ok":true}"#).unwrap();
+        assert_eq!(
+            m,
+            ModMessage::ApplyResult {
+                request_id: 1,
+                ok: true,
+                error: None,
+                dry_run: false,
+                plan: None,
+                undo_available: false
+            }
+        );
+        let a = decode_app(
+            br#"{"type":"apply","request_id":1,"hero_type":3,"vessel_id":3000,"relics":[0,0,0,0,0,0],"dry_run":true}"#,
+        )
+        .unwrap();
+        assert!(matches!(a, AppMessage::Apply { replace: false, .. }));
+        // The plan fits one line even with long descriptions.
+        let mut plan = sample_plan();
+        plan.steps = (0..40)
+            .map(|i| PlanStep {
+                kind: "write".into(),
+                description: "x".repeat(200),
+                address: u64::MAX - i,
+                size: 4,
+                old: Some(u64::MAX),
+                new: u64::MAX,
+            })
+            .collect();
+        assert!(
+            encode(&ModMessage::ApplyResult {
+                request_id: 1,
+                ok: true,
+                error: None,
+                dry_run: true,
+                plan: Some(plan),
+                undo_available: true
+            })
+            .is_ok()
+        );
+    }
+
+    fn sample_plan() -> ApplyPlan {
+        ApplyPlan {
+            hero_type: 4,
+            vessel_id: 4000,
+            old_relics: [1, 2, 3, 0, 0, 0],
+            new_relics: [4, 5, 6, 0, 0, 0],
+            old_current_vessel: Some(4001),
+            new_current_vessel: 4000,
+            mechanism: "direct field writes".into(),
+            steps: vec![PlanStep {
+                kind: "write".into(),
+                description: "vessel 4000 slot 0".into(),
+                address: 0x1000,
+                size: 4,
+                old: Some(1),
+                new: 4,
+            }],
         }
     }
 
@@ -1269,6 +1412,16 @@ mod tests {
                 request_id: u64::MAX,
                 ok: false,
                 error: Some("x\ny".into()),
+                dry_run: true,
+                plan: Some(sample_plan()),
+                undo_available: true,
+            },
+            ModMessage::UndoResult {
+                request_id: 3,
+                ok: true,
+                error: None,
+                plan: Some(sample_plan()),
+                undo_available: false,
             },
         ];
         for m in all {
@@ -1292,7 +1445,9 @@ mod tests {
                 vessel_id: 1000,
                 relics: [1, 2, 3, 4, 5, 6],
                 dry_run: true,
+                replace: true,
             },
+            AppMessage::Undo { request_id: 8 },
             AppMessage::Refuse {
                 reason: "no".into(),
             },

@@ -530,6 +530,7 @@ mod tests {
                     vessel_id: 2,
                     relics: [1; 6],
                     dry_run: false,
+                    replace: false,
                 })
                 .unwrap(),
             )
@@ -551,13 +552,19 @@ mod tests {
             request_id: 5,
             ok: true,
             error: None,
+            dry_run: false,
+            plan: None,
+            undo_available: false,
         });
         assert_eq!(
             server.join().unwrap(),
             ModMessage::ApplyResult {
                 request_id: 5,
                 ok: true,
-                error: None
+                error: None,
+                dry_run: false,
+                plan: None,
+                undo_available: false
             }
         );
     }

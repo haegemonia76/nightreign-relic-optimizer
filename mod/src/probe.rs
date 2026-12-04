@@ -60,19 +60,19 @@ use nr_proto::{
 use crate::signatures::{Image, SIGNATURES, Signature, find_unique};
 
 /// Offset of `PlayerGameData` in `GameDataMan`.
-const GDM_PLAYER_DATA: u64 = 0x8;
+pub(crate) const GDM_PLAYER_DATA: u64 = 0x8;
 /// Offset of the current hero byte in `PlayerGameData`.
-const PGD_HERO: u64 = 0xC7;
+pub(crate) const PGD_HERO: u64 = 0xC7;
 /// Offset of the preset container pointer in `PlayerGameData`.
-const PGD_PRESETS: u64 = 0x6F8;
+pub(crate) const PGD_PRESETS: u64 = 0x6F8;
 /// Offset of the hero vessel tree head pointer in the container.
-const CONT_HERO_VESSELS: u64 = 0x08;
+pub(crate) const CONT_HERO_VESSELS: u64 = 0x08;
 /// Offset of the hero tree head pointer in the container.
-const CONT_HERO_TREE: u64 = 0x20;
+pub(crate) const CONT_HERO_TREE: u64 = 0x20;
 /// Offset of the first preset entry (before 8-byte alignment).
-const CONT_PRESETS: u64 = 0x30;
+pub(crate) const CONT_PRESETS: u64 = 0x30;
 /// Offset of the `i32` preset slot count in the container.
-const CONT_PRESET_COUNT: u64 = 0x1F78;
+pub(crate) const CONT_PRESET_COUNT: u64 = 0x1F78;
 /// Size of one preset entry.
 pub const PRESET_SIZE: usize = 80;
 /// Preset name length in UTF-16 units.
@@ -81,23 +81,23 @@ const PRESET_NAME_UNITS: usize = 18;
 pub const VESSEL_SIZE: usize = 28;
 
 /// Tree node field offsets (MSVC `std::map` node).
-const NODE_LEFT: usize = 0;
-const NODE_RIGHT: usize = 0x10;
-const NODE_ISNIL: usize = 0x19;
+pub(crate) const NODE_LEFT: usize = 0;
+pub(crate) const NODE_RIGHT: usize = 0x10;
+pub(crate) const NODE_ISNIL: usize = 0x19;
 /// Offset of the root pointer in the head node.
-const HEAD_ROOT: u64 = 8;
+pub(crate) const HEAD_ROOT: u64 = 8;
 /// Hero node fields.
-const HERO_KEY: usize = 0x20;
-const HERO_PRESET_IDX: usize = 0x29;
-const HERO_VESSEL: usize = 0x2C;
-const HERO_VESSEL_HEAD: usize = 0x38;
+pub(crate) const HERO_KEY: usize = 0x20;
+pub(crate) const HERO_PRESET_IDX: usize = 0x29;
+pub(crate) const HERO_VESSEL: usize = 0x2C;
+pub(crate) const HERO_VESSEL_HEAD: usize = 0x38;
 /// Bytes read of a hero node.
-const HERO_NODE_LEN: usize = 0x40;
+pub(crate) const HERO_NODE_LEN: usize = 0x40;
 /// Vessel node fields.
-const VESSEL_KEY: usize = 0x1C;
-const VESSEL_REC: usize = 0x20;
+pub(crate) const VESSEL_KEY: usize = 0x1C;
+pub(crate) const VESSEL_REC: usize = 0x20;
 /// Bytes read of a vessel node.
-const VESSEL_NODE_LEN: usize = VESSEL_REC + VESSEL_SIZE;
+pub(crate) const VESSEL_NODE_LEN: usize = VESSEL_REC + VESSEL_SIZE;
 
 /// Largest number of heroes read from the hero tree.
 const MAX_HEROES: usize = 32;
@@ -386,6 +386,128 @@ impl<R: MemoryReader> Walker<'_, R> {
         }
         out
     }
+}
+
+/// Where the stores of an in-memory apply go: the hero's record in the hero
+/// tree and the vessel's node in the container's vessel tree (or in the hero's
+/// own universal tree). Addresses only; nothing has been read from them except
+/// the keys that located them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VesselTarget {
+    /// Address of the hero's node in the hero tree.
+    pub hero_node: u64,
+    /// Address of the vessel's node (its record is at `+0x20`).
+    pub vessel_node: u64,
+    /// The vessel is one of the hero's universal vessels (19xxx), found in
+    /// the hero's own tree, rather than a hero vessel in the container tree.
+    pub universal: bool,
+}
+
+impl VesselTarget {
+    /// Address of relic handle `slot` (0-5) of the vessel record: the record
+    /// holds the vessel id at `+0` and the six handles from `+4`
+    /// (the destination of the store at RVA `0x1dfdc0`).
+    pub fn handle_addr(&self, slot: usize) -> Option<u64> {
+        (slot < 6).then(|| self.vessel_node + VESSEL_REC as u64 + 4 + 4 * slot as u64)
+    }
+
+    /// Address of the hero's current vessel id (`+0x2C` of the hero node, the
+    /// destination of the store at RVA `0x1dfe00`).
+    pub fn current_vessel_addr(&self) -> u64 {
+        self.hero_node + HERO_VESSEL as u64
+    }
+}
+
+/// The values at a [`VesselTarget`]: the vessel's six handles and the hero's
+/// current vessel id. `None` when a read fails.
+pub fn read_vessel_state<R: MemoryReader>(
+    reader: &R,
+    target: &VesselTarget,
+) -> Option<([u32; 6], u32)> {
+    let mut raw = [0u8; 24];
+    if !reader.read(target.handle_addr(0)?, &mut raw) {
+        return None;
+    }
+    let mut cur = [0u8; 4];
+    if !reader.read(target.current_vessel_addr(), &mut cur) {
+        return None;
+    }
+    let mut relics = [0u32; 6];
+    for (i, r) in relics.iter_mut().enumerate() {
+        *r = u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().ok()?);
+    }
+    Some((relics, u32::from_le_bytes(cur)))
+}
+
+/// Finds the nodes of `(hero, vessel_id)` the way the game's own lookup
+/// (RVA `0x1e0400`) does: hero vessels (x000-x006) live in the container's
+/// vessel tree, universal vessels (19xxx) in the hero's own tree. Read-only;
+/// the error says why it could not be located.
+pub fn locate_vessel<R: MemoryReader>(
+    reader: &R,
+    gdm_slot: u64,
+    hero: u8,
+    vessel_id: u32,
+) -> Result<VesselTarget, String> {
+    let mut w = Walker {
+        r: reader,
+        notes: Notes(Vec::new()),
+    };
+    let fail = |w: &Walker<'_, R>, what: &str| format!("{what} ({})", w.notes.0.join("; "));
+    let gdm = w
+        .pointer(gdm_slot, "GameDataMan")
+        .ok_or_else(|| fail(&w, "GameDataMan is not readable"))?;
+    let pgd = w
+        .pointer(gdm + GDM_PLAYER_DATA, "PlayerGameData")
+        .ok_or_else(|| fail(&w, "PlayerGameData is not readable"))?;
+    let container = w
+        .pointer(pgd + PGD_PRESETS, "preset container")
+        .ok_or_else(|| fail(&w, "the preset container is not readable"))?;
+    let head = w
+        .pointer(container + CONT_HERO_TREE, "hero tree head")
+        .ok_or_else(|| fail(&w, "the hero tree is not readable"))?;
+    let hero_node = w
+        .tree(head, HERO_NODE_LEN, MAX_HEROES, "hero tree")
+        .into_iter()
+        .find(|n| parse_hero_node(&n.bytes).is_some_and(|h| h.hero_type == hero))
+        .ok_or_else(|| format!("hero {hero} is not in the game's hero tree"))?;
+    let hero_info = parse_hero_node(&hero_node.bytes).ok_or("the hero node is too short")?;
+    let find_in = |w: &mut Walker<'_, R>, head: u64, what: &str| {
+        w.tree(head, VESSEL_NODE_LEN, MAX_VESSEL_NODES, what)
+            .into_iter()
+            .find(|n| {
+                parse_vessel_node(&n.bytes)
+                    .is_some_and(|(key, v)| key == vessel_id && v.vessel_id == vessel_id)
+            })
+            .map(|n| n.addr)
+    };
+    if let Some(vhead) = w.pointer(container + CONT_HERO_VESSELS, "hero vessel tree head")
+        && let Some(addr) = find_in(&mut w, vhead, "hero vessels")
+    {
+        if vessel_id / 1000 != u32::from(hero) {
+            return Err(format!(
+                "vessel {vessel_id} belongs to another hero, not {hero}"
+            ));
+        }
+        return Ok(VesselTarget {
+            hero_node: hero_node.addr,
+            vessel_node: addr,
+            universal: false,
+        });
+    }
+    if plausible_pointer(hero_info.vessel_head)
+        && let Some(addr) = find_in(&mut w, hero_info.vessel_head, "universal vessels")
+    {
+        return Ok(VesselTarget {
+            hero_node: hero_node.addr,
+            vessel_node: addr,
+            universal: true,
+        });
+    }
+    Err(format!(
+        "vessel {vessel_id} is not one of hero {hero}'s vessels in the game ({})",
+        w.notes.0.join("; ")
+    ))
 }
 
 /// Reads everything reachable from the `GameDataMan` global at `slot`.
@@ -763,7 +885,7 @@ impl Scheduler {
 // ---------------------------------------------------------------------------
 
 /// What the app asked for since the last poll.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Requests {
     /// A fresh probe was requested.
     pub probe: bool,
@@ -775,6 +897,17 @@ pub struct Requests {
     pub objects: Option<(u64, u32)>,
     /// A fast stack-only scan was requested (request id).
     pub stack: Option<u64>,
+    /// Apply and undo requests, in arrival order.
+    pub ops: Vec<ApplyOp>,
+}
+
+/// An in-memory apply request or undo request (issue #29).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplyOp {
+    /// Validate and apply (or dry-run) a build: request id and the request.
+    Apply(u64, crate::apply::ApplyRequest),
+    /// Undo the last real apply: request id.
+    Undo(u64),
 }
 
 /// Link side of the probe: connection state, incoming requests, outgoing
@@ -809,6 +942,9 @@ pub struct Driver<R, T> {
     relics_generation: u32,
     last_relics_key: Option<String>,
     last_objects: Vec<(usize, u64)>,
+    applier: crate::apply::Applier,
+    writer: Box<dyn crate::apply::MemoryWriter>,
+    config_path: Option<std::path::PathBuf>,
 }
 
 impl<R: crate::screen::AddressSpace, T: Transport> Driver<R, T> {
@@ -830,7 +966,22 @@ impl<R: crate::screen::AddressSpace, T: Transport> Driver<R, T> {
             relics_generation: 0,
             last_relics_key: None,
             last_objects: Vec::new(),
+            applier: crate::apply::Applier::new(),
+            writer: Box::new(crate::apply::RefuseWriter),
+            config_path: None,
         }
+    }
+
+    /// Sets the writer that real applies use (default: one that refuses).
+    pub fn with_writer(mut self, writer: Box<dyn crate::apply::MemoryWriter>) -> Self {
+        self.writer = writer;
+        self
+    }
+
+    /// Sets where `nr-mod.toml` is read from at each apply.
+    pub fn with_config_path(mut self, path: std::path::PathBuf) -> Self {
+        self.config_path = Some(path);
+        self
     }
 
     /// A driver whose `GameDataMan` slot is already known (tests). `base` and
@@ -867,6 +1018,84 @@ impl<R: crate::screen::AddressSpace, T: Transport> Driver<R, T> {
         if let (true, Some(id)) = (connected, requests.stack) {
             self.stack_request(id);
         }
+        if connected {
+            for op in requests.ops {
+                self.apply_op(op);
+            }
+        }
+    }
+
+    /// Runs one apply or undo request and answers it. A panic is an error
+    /// answer, never a crash.
+    fn apply_op(&mut self, op: ApplyOp) {
+        use crate::apply::{ApplyEnv, ApplyRequest, Outcome};
+        let slot = match &self.slot {
+            Some(s) => s.clone(),
+            None => {
+                let r = resolve_game_data_man(&self.reader, self.base);
+                self.slot = Some(r.clone());
+                r
+            }
+        };
+        let fail = |e: String, dry: bool| Outcome {
+            ok: false,
+            error: Some(e),
+            dry_run: dry,
+            plan: None,
+            undo_available: false,
+        };
+        let outcome = match slot {
+            Err(e) => fail(format!("GameDataMan not resolved: {e}"), false),
+            Ok(gdm_slot) => {
+                let env = ApplyEnv {
+                    reader: &self.reader,
+                    writer: &self.writer,
+                    base: self.base,
+                    gdm_slot,
+                    gaitem_slot: self.gaitem_slot,
+                    config_path: self.config_path.as_deref(),
+                    guard_ok: true,
+                    build_ok: true,
+                    log: &|l| (self.log)(l),
+                };
+                let applier = &mut self.applier;
+                let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match op {
+                    ApplyOp::Apply(_, req) => {
+                        let req: ApplyRequest = req;
+                        applier.apply(&env, &req)
+                    }
+                    ApplyOp::Undo(_) => applier.undo(&env),
+                }));
+                run.unwrap_or_else(|_| {
+                    (self.log)("apply: panicked");
+                    fail(
+                        "the mod panicked while handling the request (see nr-mod.log)".into(),
+                        false,
+                    )
+                })
+            }
+        };
+        // A panic may have left the snapshot in an unknown state; it is only
+        // ever set after a fully verified write, so it stays as it is.
+        let undo_available = self.applier.undo_available();
+        let msg = match op {
+            ApplyOp::Apply(request_id, req) => ModMessage::ApplyResult {
+                request_id,
+                ok: outcome.ok,
+                error: outcome.error,
+                dry_run: req.dry_run,
+                plan: outcome.plan,
+                undo_available,
+            },
+            ApplyOp::Undo(request_id) => ModMessage::UndoResult {
+                request_id,
+                ok: outcome.ok,
+                error: outcome.error,
+                plan: outcome.plan,
+                undo_available,
+            },
+        };
+        self.transport.send_messages(vec![msg]);
     }
 
     fn run_probe(&mut self, now: Instant) {
@@ -1228,7 +1457,11 @@ pub fn spawn<T: Transport + Send + 'static>(transport: T) {
     let spawned = std::thread::Builder::new()
         .name("nr-probe".into())
         .spawn(move || {
-            let mut driver = Driver::new(ProcessReader, transport, base, crate::log::info);
+            let mut driver = Driver::new(ProcessReader, transport, base, crate::log::info)
+                .with_writer(Box::new(crate::apply::ProcessWriter));
+            if let Some(dll) = crate::log::dll_path() {
+                driver = driver.with_config_path(dll.with_file_name(crate::apply::CONFIG_FILE));
+            }
             loop {
                 driver.tick(Instant::now());
                 std::thread::sleep(Duration::from_millis(100));
@@ -2189,6 +2422,7 @@ mod tests {
             screen: None,
             objects: None,
             stack: None,
+            ops: Vec::new(),
         });
         d.tick(t0 + Duration::from_secs(6));
         assert_eq!(t.sent.borrow().len(), 2);
@@ -2219,6 +2453,7 @@ mod tests {
             screen: None,
             objects: None,
             stack: None,
+            ops: Vec::new(),
         });
         d.tick(t0 + Duration::from_millis(10_200));
         assert_eq!(t.relics.borrow().len(), 2);
@@ -2228,6 +2463,7 @@ mod tests {
             screen: None,
             objects: None,
             stack: None,
+            ops: Vec::new(),
         });
         d.tick(t0 + Duration::from_millis(10_400));
         assert_eq!(t.relics.borrow().len(), 2, "within one second of the last");
@@ -2242,6 +2478,64 @@ mod tests {
     }
 
     #[test]
+    fn driver_answers_apply_and_undo_requests_and_never_writes_without_a_writer() {
+        let (m, slot, _) = world();
+        let t = FakeTransport::new();
+        let mut d = Driver::with_slot(m, &t, slot, 0, 0, |_| {});
+        let req = crate::apply::ApplyRequest {
+            hero_type: 3,
+            vessel_id: 3000,
+            relics: [0; 6],
+            dry_run: false,
+            replace: false,
+        };
+        t.request.set(Requests {
+            ops: vec![ApplyOp::Apply(11, req), ApplyOp::Undo(12)],
+            ..Requests::default()
+        });
+        d.tick(Instant::now());
+        let sent: Vec<ModMessage> = t
+            .relics
+            .borrow()
+            .iter()
+            .flatten()
+            .filter(|m| !matches!(m, ModMessage::Relics { .. }))
+            .cloned()
+            .collect();
+        assert!(
+            matches!(
+                &sent[0],
+                ModMessage::ApplyResult { request_id: 11, ok: false, dry_run: false, error: Some(e), .. }
+                    if e.contains("allow_apply")
+            ),
+            "{sent:?}"
+        );
+        assert!(
+            matches!(
+                &sent[1],
+                ModMessage::UndoResult { request_id: 12, ok: false, error: Some(e), .. } if e.contains("nothing to undo")
+            ),
+            "{sent:?}"
+        );
+        // Offline: requests are dropped, not answered.
+        t.connected.set(false);
+        t.request.set(Requests {
+            ops: vec![ApplyOp::Undo(13)],
+            ..Requests::default()
+        });
+        d.tick(Instant::now());
+        let answers = |t: &FakeTransport| {
+            t.relics
+                .borrow()
+                .iter()
+                .flatten()
+                .filter(|m| !matches!(m, ModMessage::Relics { .. }))
+                .count()
+        };
+        assert_eq!(answers(&t), 2);
+    }
+
+    #[test]
     fn driver_skips_relics_while_game_data_man_is_unresolved() {
         let t = FakeTransport::new();
         t.request.set(Requests {
@@ -2250,6 +2544,7 @@ mod tests {
             screen: None,
             objects: None,
             stack: None,
+            ops: Vec::new(),
         });
         let mut d = Driver::new(Mem::new(), &t, 0x1_4000_0000, |_| {});
         d.tick(Instant::now());

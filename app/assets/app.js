@@ -370,8 +370,9 @@ function renderModStatus() {
   } else if (m.connected) {
     kind = "ok";
     text = `Mod: connected (mod ${m.mod_version}, game ${m.game_version})`;
-    if (m.hero) text += `, hero ${m.hero.name}`;
-    if (m.screen) text += m.screen.relic_list_open ? ", relic list open" : ", relic list closed";
+    if (m.hero) text += `; selected hero (game): ${m.hero.name}`;
+    if (m.character_loaded === true) text += "; character loaded";
+    else if (m.character_loaded === false) text += "; no character loaded yet";
   } else {
     text = `Mod: waiting for the game (link file ${m.link.file || "?"})`;
   }
@@ -422,11 +423,10 @@ function gameApplyState(hero) {
   if (!m.connected) return { block: "The mod is not connected: start the game through me3 with the mod." };
   if (m.eac.status === "running") return { block: "Easy Anti-Cheat detected: Apply in game is disabled." };
   if (m.eac.status === "unknown" && !dry) return { block: "Could not check for Easy Anti-Cheat." };
-  if (!m.screen) return { warn: "The relic screen state is unknown; open the relic list in the game." };
-  if (!m.screen.relic_list_open) return { block: "Open the relic list in the game first." };
-  if (m.screen.hero && m.screen.hero.id !== hero.id) {
-    return { block: `The game shows the relic list of ${m.screen.hero.name}, not ${hero.name}.` };
+  if (m.character_loaded === null || m.character_loaded === undefined) {
+    return { block: "Waiting for the mod to report the game's state." };
   }
+  if (!m.character_loaded) return { block: "No character is loaded in the game: load it and stay in the Hold." };
   return {};
 }
 
@@ -434,16 +434,44 @@ function updateGameButtons() {
   for (const f of S.gameUpdaters) f();
 }
 
+// Shows an apply plan: hero, vessel and the old -> new relic per slot.
+function planView(r, hero, build) {
+  const rows = (r.slots || []).map((sl) => {
+    const label = `${sl.deep ? "Deep" : "Normal"} slot ${(sl.deep ? sl.slot - 3 : sl.slot) + 1}`;
+    const nm = (x) => (x.empty ? "(empty)" : x.name);
+    return el("li", {}, [
+      el("span", { class: "label", text: `${label}: ` }),
+      el("span", { text: `${nm(sl.old)} \u2192 ${nm(sl.new)}` }),
+    ]);
+  });
+  const cur = r.plan && r.plan.old_current_vessel !== null && r.plan.old_current_vessel !== r.plan.new_current_vessel
+    ? ` The hero's current vessel changes from ${r.plan.old_current_vessel} to ${r.plan.new_current_vessel}.`
+    : "";
+  return el("div", { class: "plan" }, [
+    el("div", { class: "muted", text: `${hero.name}, ${build.vessel_label} (vessel ${r.vessel_id}):${cur}` }),
+    el("ul", {}, rows),
+  ]);
+}
+
 async function applyInGame(build, hero, btn, out) {
   const dry = $("dry-run").checked;
   if (!dry && !window.confirm(
-    `Apply ${hero.name}, ${build.vessel_label} in the running game?\n\nThis goes through the in-game mod. The save file is not modified.`)) {
+    `Apply ${hero.name}, ${build.vessel_label} in the running game?\n\n` +
+    "This REPLACES the relics currently in that vessel in the game's memory and makes it the hero's current vessel. " +
+    "You must be in the Hold with the Relic Rites screen closed. " +
+    "The game keeps the change and writes it at its next save; the save file is not modified by this tool. " +
+    "You can undo it in this session.\n\n" +
+    "It only works if nr-mod.toml next to nr_mod.dll contains allow_apply = true; otherwise the mod refuses and tells you.")) {
     return;
   }
   btn.disabled = true;
   out.className = "game-result";
-  out.textContent = "Waiting for the game...";
-  const tail = " Path used: game (in-game mod). The save file (.sl2 or .co2) was not modified; .sl2 is never modified by this tool.";
+  out.replaceChildren(document.createTextNode("Waiting for the game..."));
+  const tail = " The save file (.sl2 or .co2) was not modified.";
+  const say = (cls, text, extra) => {
+    out.className = `game-result ${cls}`;
+    out.replaceChildren(document.createTextNode(text), ...(extra ? [extra] : []));
+  };
   try {
     const r = await api("/api/mod/apply", {
       profile: S.profile,
@@ -454,22 +482,45 @@ async function applyInGame(build, hero, btn, out) {
     });
     const warn = r.warnings && r.warnings.length ? ` ${r.warnings.join(" ")}` : "";
     if (r.ok) {
-      out.className = "game-result ok";
-      out.textContent = (dry
-        ? "Dry run succeeded: the mod accepted the build and changed nothing."
-        : "The mod reports the build was applied in the game.") + warn + tail;
+      say("ok", (dry
+        ? "Dry run succeeded: nothing was written. The mod would change:"
+        : "Applied in the running game. Open the Relic Rites screen to check it. Changed:") + warn + tail,
+      planView(r, hero, build));
     } else {
-      out.className = "game-result error";
-      out.textContent = `The mod reported an error: ${r.error || "unknown"}. Nothing was applied.${warn}${tail}`;
+      say("error", `The mod refused or failed: ${r.error || "unknown"}. ${dry ? "" : "Nothing was applied unless stated above."}${warn}${tail}`);
     }
   } catch (e) {
-    out.className = "game-result error";
-    out.textContent = e.code === "mod_timeout"
+    say("error", e.code === "mod_timeout"
       ? `${e.message[0].toUpperCase()}${e.message.slice(1)}. The in-game apply may not be available in this mod version. Nothing was applied.${tail}`
-      : `${e.message} Nothing was applied.${tail}`;
+      : `${e.message} Nothing was applied.${tail}`);
   } finally {
     updateGameButtons();
   }
+}
+
+async function undoInGame() {
+  const out = $("undo-result");
+  if (!window.confirm("Restore what the last in-game apply changed? (Only works while the game has not changed that vessel since.)")) return;
+  $("undo-btn").disabled = true;
+  out.className = "game-result";
+  out.textContent = "Waiting for the game...";
+  try {
+    const r = await api("/api/mod/undo", {});
+    out.className = `game-result ${r.ok ? "ok" : "error"}`;
+    out.textContent = r.ok ? "Restored the previous relics in the game." : `Undo refused or failed: ${r.error || "unknown"}.`;
+  } catch (e) {
+    out.className = "game-result error";
+    out.textContent = `${e.message} Nothing was changed.`;
+  } finally {
+    await refreshState();
+  }
+}
+
+function updateUndoButton() {
+  const m = modState();
+  const btn = $("undo-btn");
+  btn.disabled = !(m && m.connected && m.undo_available && m.eac.status === "not_running");
+  btn.title = btn.disabled ? "Nothing to undo (or the mod is not connected)" : "Restore the vessel as it was before the last in-game apply";
 }
 
 // Polls the state so the Mod line, the game hero and the Apply in game
@@ -488,6 +539,7 @@ async function refreshState() {
   renderBanners();
   renderHeroSource();
   updateGameButtons();
+  updateUndoButton();
 }
 
 function wire() {
@@ -503,6 +555,7 @@ function wire() {
   };
   $("game-hero-btn").onclick = useGameHero;
   $("dry-run").onchange = updateGameButtons;
+  $("undo-btn").onclick = undoInGame;
   for (const tab of document.querySelectorAll("#tabs button")) {
     tab.onclick = () => {
       S.objective = tab.dataset.objective;

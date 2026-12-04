@@ -5,6 +5,7 @@
 //! spawns an init thread. That thread runs [`init`]. Every entry point catches
 //! panics so the host game never crashes because of the mod.
 
+pub mod apply;
 pub mod gaitem;
 pub mod guard;
 pub mod link;
@@ -163,8 +164,7 @@ mod entry {
             let Some(link) = guard.as_ref() else {
                 return out;
             };
-            // Other app messages (`Apply`, `Refuse`) have no consumer yet and
-            // are dropped here; later slices take over this poll.
+            // Other app messages (`Refuse`, `Welcome`) have no consumer here.
             for m in link.poll() {
                 match m {
                     crate::link::AppMessage::ProbeRequest => out.probe = true,
@@ -178,6 +178,26 @@ mod entry {
                     } => out.objects = Some((request_id, max_per_object)),
                     crate::link::AppMessage::ScreenRequest { request_id, dump } => {
                         out.screen = Some((request_id, dump))
+                    }
+                    crate::link::AppMessage::Apply {
+                        request_id,
+                        hero_type,
+                        vessel_id,
+                        relics,
+                        dry_run,
+                        replace,
+                    } => out.ops.push(crate::probe::ApplyOp::Apply(
+                        request_id,
+                        crate::apply::ApplyRequest {
+                            hero_type,
+                            vessel_id,
+                            relics,
+                            dry_run,
+                            replace,
+                        },
+                    )),
+                    crate::link::AppMessage::Undo { request_id } => {
+                        out.ops.push(crate::probe::ApplyOp::Undo(request_id))
                     }
                     _ => {}
                 }

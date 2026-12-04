@@ -2,13 +2,19 @@
 //!
 //! [`ModIntegration`] holds the optional [`ModLink`] (started by
 //! [`crate::cli`] at startup) and the EAC check. `/api/state` reports the mod
-//! through [`AppState::mod_json`]; `POST /api/mod/apply` validates a build
-//! against the loaded profile, refuses under Easy Anti-Cheat and when the
-//! relic screen is not open for the same hero, sends the request to the mod
-//! and waits for its answer. The save file is never touched on this path.
+//! through [`AppState::mod_json`]. `POST /api/mod/apply` validates a build
+//! against the loaded profile, refuses under Easy Anti-Cheat and while no
+//! character is loaded in the game, translates the save's relic handles to the
+//! game's by content ([`crate::probe_api::handle_map`]), sends the request to
+//! the mod and waits for its answer; `POST /api/mod/undo` restores the last
+//! in-game apply. A request is a **dry run unless it says `dry_run: false`**
+//! (ADR 0008: no screen detection; the hero comes from the app's picker; the
+//! player applies from the Hold with the Relic Rites screen closed; the mod
+//! writes only with its opt-in file, see `docs/mod-apply.md`). The save file
+//! is never touched on this path.
 //!
-//! The current hero comes from the mod's reports (`ModLink::state`); the UI
-//! reads it on demand and never tracks it (CONTEXT.md).
+//! The hero the mod reports (`ModLink::state`) is information only
+//! (CONTEXT.md).
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -16,6 +22,7 @@ use std::time::Duration;
 
 use nr_core::save::profile::Ownership;
 use nr_core::weights::Hero;
+use nr_proto::{ApplyPlan, RelicsSnapshot};
 use serde_json::{Value, json};
 
 use crate::api::{
@@ -23,7 +30,8 @@ use crate::api::{
     vessel_states,
 };
 use crate::eac::{EacState, eac_running};
-use crate::modlink::{ModLink, ScreenState};
+use crate::modlink::{ApplyOutcome, ModLink};
+use crate::probe_api::handle_map::Translation;
 
 /// How long `POST /api/mod/apply` waits for the mod's answer.
 pub const DEFAULT_APPLY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -94,43 +102,11 @@ fn eac_json(state: &EacState) -> Value {
     }
 }
 
-/// Checks the relic screen against the hero of the build. `Ok` carries a
-/// warning when nothing is known about the screen.
-fn check_screen(screen: Option<ScreenState>, hero: Hero) -> Result<Option<String>, ApiError> {
-    let Some(screen) = screen else {
-        return Ok(Some(
-            "The mod has not reported the relic screen yet, so it was not checked that the \
-             relic list is open for this hero."
-                .to_owned(),
-        ));
-    };
-    if !screen.relic_list_open {
-        return Err(ApiError::new(
-            409,
-            "relic_list_closed",
-            "The relic list is not open in the game. Open it for this hero and try again.",
-        ));
-    }
-    match screen.hero_type {
-        Some(h) if h != hero.hero_type() => Err(ApiError::new(
-            409,
-            "hero_mismatch",
-            format!(
-                "The game shows the relic list of another hero ({}); open it for {hero:?}.",
-                hero_json(Some(h))["name"].as_str().unwrap_or("unknown")
-            ),
-        )),
-        Some(_) => Ok(None),
-        None => Ok(Some(
-            "The mod could not tell which hero the relic list belongs to.".to_owned(),
-        )),
-    }
-}
-
 impl AppState {
-    /// The `mod` object of `/api/state`: link, connection, identity, latest
-    /// hero and screen, EAC scan and a one-word `status` (`unavailable`,
-    /// `eac`, `connected` or `waiting`).
+    /// The `mod` object of `/api/state`: link, connection, identity, the
+    /// hero the game has selected (information only), whether a character is
+    /// loaded, whether an undo is pending, EAC scan and a one-word `status`
+    /// (`unavailable`, `eac`, `connected` or `waiting`).
     pub fn mod_json(&self) -> Value {
         let m = &self.modlink;
         let state = m.link.as_ref().map(ModLink::state).unwrap_or_default();
@@ -158,37 +134,132 @@ impl AppState {
             "game_version": info.map(|i| i.game_version.as_str()),
             "build_hash": info.map(|i| i.build_hash.as_str()),
             "hero": hero_json(state.hero_type),
-            "screen": state.screen.map(|s| json!({
-                "relic_list_open": s.relic_list_open,
-                "hero": hero_json(s.hero_type),
-            })),
+            "character_loaded": state.probe.as_ref().and_then(|p| p.character_loaded),
+            "undo_available": state.undo_available,
             "eac": eac_json(&eac),
+        })
+    }
+
+    /// The connected link, or the matching refusal.
+    fn connected_link(&self) -> Result<&ModLink, ApiError> {
+        let m = &self.modlink;
+        let link = m.link.as_ref().ok_or_else(|| {
+            ApiError::new(
+                409,
+                "mod_unavailable",
+                m.error
+                    .clone()
+                    .unwrap_or_else(|| "the link to the in-game mod is not running".to_owned()),
+            )
+        })?;
+        if !link.state().connected {
+            return Err(ApiError::new(
+                409,
+                "mod_not_connected",
+                "the in-game mod is not connected; start the game through me3 with the mod",
+            ));
+        }
+        Ok(link)
+    }
+
+    /// Refuses under Easy Anti-Cheat. An unreadable process list refuses a
+    /// real write (`writes`) and only warns for a dry run.
+    fn check_eac(&self, writes: bool, warnings: &mut Vec<String>) -> Result<(), ApiError> {
+        match (self.modlink.eac)() {
+            EacState::NotRunning => Ok(()),
+            EacState::Running { .. } => Err(ApiError::new(
+                403,
+                "eac_detected",
+                "Easy Anti-Cheat is running. Apply in game is refused: it is for offline \
+                 play and Seamless Co-op only, never with Easy Anti-Cheat.",
+            )),
+            EacState::Unknown(why) if writes => Err(ApiError::new(
+                403,
+                "eac_unknown",
+                format!(
+                    "could not check whether Easy Anti-Cheat is running ({why}); \
+                     Apply in game is refused"
+                ),
+            )),
+            EacState::Unknown(_) => {
+                warnings.push("Could not check whether Easy Anti-Cheat is running.".to_owned());
+                Ok(())
+            }
+        }
+    }
+
+    /// `{handle, name}` per slot for the UI: the relic's name from the game's
+    /// inventory (`0` is an empty slot).
+    fn plan_slots(&self, plan: &ApplyPlan, inventory: Option<&RelicsSnapshot>) -> Vec<Value> {
+        let name = |handle: u32| -> Value {
+            if handle == 0 {
+                return json!({"handle": 0, "name": null, "empty": true});
+            }
+            let entry = inventory.and_then(|i| i.relics.iter().find(|r| r.handle == handle));
+            let name = entry.map(|e| {
+                let id = (e.item_id & 0x00FF_FFFF) as i32;
+                self.data()
+                    .ok()
+                    .and_then(|d| d.texts.relic_name(id))
+                    .map_or_else(|| format!("Relic #{id}"), str::to_owned)
+            });
+            json!({"handle": handle, "name": name.unwrap_or_else(|| format!("{handle:#010x}")), "empty": false})
+        };
+        (0..6)
+            .map(|i| {
+                json!({
+                    "slot": i,
+                    "deep": i >= 3,
+                    "old": name(plan.old_relics[i]),
+                    "new": name(plan.new_relics[i]),
+                })
+            })
+            .collect()
+    }
+
+    fn outcome_json(&self, outcome: &ApplyOutcome, request_id: u64) -> Value {
+        let inventory = self.modlink.link.as_ref().and_then(|l| l.state().relics);
+        json!({
+            "ok": outcome.ok,
+            "error": outcome.error,
+            "dry_run": outcome.dry_run,
+            "undo_available": outcome.undo_available,
+            "plan": outcome.plan,
+            "slots": outcome.plan.as_ref().map(|p| self.plan_slots(p, inventory.as_ref())),
+            "path": "game",
+            "save_modified": false,
+            "request_id": request_id,
         })
     }
 
     /// `POST /api/mod/apply`: sends a build of the loaded profile to the mod.
     ///
-    /// Body: `{profile, hero, vessel_id, relics: [6 handles, 0 = empty],
-    /// dry_run?}`. The build is validated against the loaded profile first
-    /// (hero and vessel in the profile's loadout, vessel not known to be
-    /// unowned, every relic present, no relic twice); then the mod must be
-    /// connected, Easy Anti-Cheat must not be detected (an unreadable process
-    /// list also refuses a real apply; a dry run changes nothing and goes
-    /// through) and the reported relic screen must be open for this hero. A
-    /// mod that does not answer in time yields `504 mod_timeout`. A reported
-    /// failure is an `ok: false` answer, not an HTTP error. The save file is
-    /// not involved.
+    /// Body: `{profile, hero, vessel_id, relics: [6 save handles, 0 = empty],
+    /// dry_run?, replace?}`. **`dry_run` defaults to true**; only an explicit
+    /// `false` asks the mod to write (it still needs its opt-in file). The
+    /// build is validated against the loaded profile first (hero and vessel in
+    /// the profile's loadout, vessel not known to be unowned, every relic
+    /// present, no relic twice); then the mod must be connected, a character
+    /// must be loaded in the game, Easy Anti-Cheat must not be detected (an
+    /// unreadable process list also refuses a real apply) and every relic must
+    /// map to exactly one relic in the game's inventory by content
+    /// (`HandleMap`; ambiguous or unmatched relics refuse). The game's handles
+    /// go to the mod. No screen state is checked (ADR 0008). A mod that does
+    /// not answer in time yields `504 mod_timeout`; a refusal by the mod is an
+    /// `ok: false` answer, not an HTTP error. The save file is not involved.
     pub fn mod_apply(&self, body: &Value) -> Result<Value, ApiError> {
         let profile_index = uint_field(body, "profile")? as usize;
         let hero = hero_field(body)?;
         let vessel_id = u32::try_from(uint_field(body, "vessel_id")?)
             .map_err(|_| ApiError::bad("`vessel_id` out of range"))?;
         let relics = relics_field(body)?;
-        let dry_run = match body.get("dry_run") {
-            None | Some(Value::Null) => false,
-            Some(Value::Bool(b)) => *b,
-            Some(_) => return Err(ApiError::bad("`dry_run` must be true or false")),
+        let flag = |key: &str, default: bool| match body.get(key) {
+            None | Some(Value::Null) => Ok(default),
+            Some(Value::Bool(b)) => Ok(*b),
+            Some(_) => Err(ApiError::bad(format!("`{key}` must be true or false"))),
         };
+        let dry_run = flag("dry_run", true)?;
+        let replace = flag("replace", false)?;
 
         let loaded = self.loaded.as_ref().ok_or_else(not_loaded)?;
         let profile = &find_profile(loaded, profile_index)?.profile;
@@ -234,76 +305,105 @@ impl AppState {
             }
         }
 
-        let m = &self.modlink;
-        let link = m.link.as_ref().ok_or_else(|| {
-            ApiError::new(
-                409,
-                "mod_unavailable",
-                m.error
-                    .clone()
-                    .unwrap_or_else(|| "the link to the in-game mod is not running".to_owned()),
-            )
-        })?;
+        let link = self.connected_link()?;
         let state = link.state();
-        if !state.connected {
+        self.check_eac(!dry_run, &mut warnings)?;
+        if state.probe.as_ref().and_then(|p| p.character_loaded) != Some(true) {
             return Err(ApiError::new(
                 409,
-                "mod_not_connected",
-                "the in-game mod is not connected; start the game through me3 with the mod",
+                "character_not_loaded",
+                "the game has no loaded character yet: load your character and stand in the Hold, \
+                 then try again (the mod reports this after its next probe)",
             ));
         }
-        match (m.eac)() {
-            EacState::NotRunning => {}
-            EacState::Running { .. } => {
-                return Err(ApiError::new(
-                    403,
-                    "eac_detected",
-                    "Easy Anti-Cheat is running. Apply in game is refused: it is for offline \
-                     play and Seamless Co-op only, never with Easy Anti-Cheat.",
-                ));
+
+        // Save handles -> the game's handles, by content. The map is built
+        // from the mod's latest inventory; an error here asks to wait or
+        // refresh the probe (`/api/mod/probe?refresh=1`).
+        let map = self.handle_map(profile_index)?;
+        let mut game = [0u32; 6];
+        for (slot, &h) in relics.iter().enumerate() {
+            if h == 0 {
+                continue;
             }
-            EacState::Unknown(why) if !dry_run => {
-                return Err(ApiError::new(
-                    403,
-                    "eac_unknown",
-                    format!(
-                        "could not check whether Easy Anti-Cheat is running ({why}); \
-                         Apply in game is refused"
-                    ),
-                ));
-            }
-            EacState::Unknown(_) => {
-                warnings.push("Could not check whether Easy Anti-Cheat is running.".to_owned());
-            }
+            let label = || {
+                profile.relic(h).map_or_else(
+                    || format!("{h:#010x}"),
+                    |r| {
+                        self.data()
+                            .ok()
+                            .and_then(|d| d.texts.relic_name(r.real_item_id as i32))
+                            .map_or_else(
+                                || format!("relic {:#010x}", r.real_item_id),
+                                str::to_owned,
+                            )
+                    },
+                )
+            };
+            game[slot] = match map.lookup(h) {
+                Translation::Unique(g) => g,
+                Translation::Ambiguous(_) => {
+                    return Err(ApiError::new(
+                        409,
+                        "relic_ambiguous",
+                        format!(
+                            "{} (save handle {h:#010x}) has identical copies, so the game's copy \
+                             cannot be told apart by content; this build is not applied in game",
+                            label()
+                        ),
+                    ));
+                }
+                Translation::Unmatched => {
+                    return Err(ApiError::new(
+                        409,
+                        "relic_unmatched",
+                        format!(
+                            "{} (save handle {h:#010x}) is not in the game's relic inventory; \
+                             wait for the mod's inventory or refresh the probe, and check that the \
+                             save matches the loaded character",
+                            label()
+                        ),
+                    ));
+                }
+            };
         }
-        warnings.extend(check_screen(state.screen, hero)?);
 
         let request_id = link
-            .send_apply(hero.hero_type(), vessel_id, relics, dry_run)
+            .send_apply(hero.hero_type(), vessel_id, game, dry_run, replace)
             .map_err(|e| ApiError::new(409, "mod_not_connected", e.to_string()))?;
-        let outcome = link
-            .wait_apply_result(request_id, m.apply_timeout)
-            .ok_or_else(|| {
-                ApiError::new(
-                    504,
-                    "mod_timeout",
-                    format!(
-                        "the mod did not answer within {} s",
-                        m.apply_timeout.as_secs_f32()
-                    ),
-                )
-            })?;
-        Ok(json!({
-            "ok": outcome.ok,
-            "error": outcome.error,
-            "dry_run": dry_run,
-            "path": "game",
-            "save_modified": false,
-            "request_id": request_id,
-            "hero": hero_json(Some(hero.hero_type())),
-            "vessel_id": vessel_id,
-            "warnings": warnings,
-        }))
+        let outcome = self.wait_outcome(link, request_id)?;
+        let mut v = self.outcome_json(&outcome, request_id);
+        v["dry_run"] = json!(dry_run);
+        v["hero"] = hero_json(Some(hero.hero_type()));
+        v["vessel_id"] = json!(vessel_id);
+        v["relics_game"] = json!(game);
+        v["warnings"] = json!(warnings);
+        Ok(v)
+    }
+
+    /// `POST /api/mod/undo`: asks the mod to restore what its last real apply
+    /// changed. Needs the same gates as a real apply (connected, no Easy
+    /// Anti-Cheat; the mod needs its opt-in file).
+    pub fn mod_undo(&self) -> Result<Value, ApiError> {
+        let link = self.connected_link()?;
+        let mut warnings = Vec::new();
+        self.check_eac(true, &mut warnings)?;
+        let request_id = link
+            .send_undo()
+            .map_err(|e| ApiError::new(409, "mod_not_connected", e.to_string()))?;
+        let outcome = self.wait_outcome(link, request_id)?;
+        Ok(self.outcome_json(&outcome, request_id))
+    }
+
+    fn wait_outcome(&self, link: &ModLink, request_id: u64) -> Result<ApplyOutcome, ApiError> {
+        let timeout = self.modlink.apply_timeout;
+        link.wait_apply_result(request_id, timeout).ok_or_else(|| {
+            ApiError::new(
+                504,
+                "mod_timeout",
+                format!("the mod did not answer within {} s", timeout.as_secs_f32()),
+            )
+        })
     }
 }
 
@@ -319,6 +419,7 @@ mod tests {
     use nr_core::save::profile::{HeroLoadout, LoadoutLayout, Profile, Relic, Vessel};
     use nr_core::weights::WeightProfile;
     use nr_mod::link::{AppMessage, Link, LinkConfig, ModMessage};
+    use nr_proto::ApplyPlan;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Instant;
@@ -405,8 +506,36 @@ mod tests {
         false
     }
 
+    /// How the stand-in answers an `Apply`.
+    #[derive(Clone, Copy)]
+    enum Reply {
+        /// Never answers.
+        Silent,
+        /// Answers `ok: false` with this error.
+        Fail(&'static str),
+        /// Answers with a plan (and keeps an undo snapshot after a real apply).
+        Ok,
+    }
+
+    /// Game handles of the profile's relics (the game's differ from the save's).
+    const G1: u32 = R1 - 2;
+    const G2: u32 = R2 - 2;
+
+    fn plan(hero: u8, vessel: u32, new: [u32; 6]) -> ApplyPlan {
+        ApplyPlan {
+            hero_type: hero,
+            vessel_id: vessel,
+            old_relics: [G2, 0, 0, 0, 0, 0],
+            new_relics: new,
+            old_current_vessel: Some(1001),
+            new_current_vessel: vessel,
+            mechanism: "test".into(),
+            steps: vec![],
+        }
+    }
+
     /// An in-process stand-in for the game mod: the real mod client, plus a
-    /// thread that answers every `Apply` with `reply` and records them.
+    /// thread that answers every `Apply` and `Undo` and records them.
     struct FakeMod {
         link: Arc<std::sync::Mutex<Link>>,
         stop: Arc<AtomicBool>,
@@ -415,7 +544,7 @@ mod tests {
     }
 
     impl FakeMod {
-        fn start(st: &AppState, reply: Option<Option<&'static str>>) -> FakeMod {
+        fn start(st: &AppState, reply: Reply) -> FakeMod {
             let path = st.modlink.link_file.clone().unwrap();
             let mut cfg = LinkConfig::new(path, "0.0.1-fake", "1.03.3.0", "ab12");
             cfg.backoff_base = Duration::from_millis(10);
@@ -425,15 +554,53 @@ mod tests {
             let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
             let (l, s, sn) = (link.clone(), stop.clone(), seen.clone());
             let thread = std::thread::spawn(move || {
+                let mut pending = false;
                 while !s.load(Ordering::Relaxed) {
                     let polled = l.lock().unwrap().poll();
                     for m in polled {
-                        if let (AppMessage::Apply { request_id, .. }, Some(error)) = (&m, reply) {
-                            l.lock().unwrap().send(ModMessage::ApplyResult {
-                                request_id: *request_id,
-                                ok: error.is_none(),
-                                error: error.map(str::to_owned),
-                            });
+                        match (&m, reply) {
+                            (_, Reply::Silent) => {}
+                            (
+                                AppMessage::Apply {
+                                    request_id,
+                                    hero_type,
+                                    vessel_id,
+                                    relics,
+                                    dry_run,
+                                    ..
+                                },
+                                reply,
+                            ) => {
+                                let fail = if let Reply::Fail(e) = reply {
+                                    Some(e)
+                                } else {
+                                    None
+                                };
+                                if fail.is_none() && !dry_run {
+                                    pending = true;
+                                }
+                                l.lock().unwrap().send(ModMessage::ApplyResult {
+                                    request_id: *request_id,
+                                    ok: fail.is_none(),
+                                    error: fail.map(str::to_owned),
+                                    dry_run: *dry_run,
+                                    plan: fail
+                                        .is_none()
+                                        .then(|| plan(*hero_type, *vessel_id, *relics)),
+                                    undo_available: pending,
+                                });
+                            }
+                            (AppMessage::Undo { request_id }, _) => {
+                                let ok = std::mem::take(&mut pending);
+                                l.lock().unwrap().send(ModMessage::UndoResult {
+                                    request_id: *request_id,
+                                    ok,
+                                    error: (!ok).then(|| "there is nothing to undo".to_owned()),
+                                    plan: ok.then(|| plan(3, 1000, [G2, 0, 0, 0, 0, 0])),
+                                    undo_available: false,
+                                });
+                            }
+                            _ => {}
                         }
                         sn.lock().unwrap().push(m);
                     }
@@ -456,19 +623,40 @@ mod tests {
             fake
         }
 
-        fn report(&self, st: &AppState, hero: Option<u8>, open: bool) {
-            self.link
-                .lock()
-                .unwrap()
-                .send(ModMessage::Hero { hero_type: hero });
-            self.link.lock().unwrap().send(ModMessage::Screen {
-                relic_list_open: open,
-                hero_type: hero,
+        /// Reports the selected hero, a probe (`loaded` or not) and the relic
+        /// inventory holding the profile's two relics under game handles.
+        fn report(&self, st: &AppState, hero: Option<u8>, loaded: bool) {
+            let relic = |handle, item_id| nr_proto::RelicEntry {
+                handle,
+                item_id,
+                effects: [1, u32::MAX, u32::MAX],
+                curses: [u32::MAX; 3],
+                aux: [0; 4],
+            };
+            let l = self.link.lock().unwrap();
+            l.send(ModMessage::Hero { hero_type: hero });
+            l.send(ModMessage::Probe {
+                snapshot: nr_proto::ProbeSnapshot {
+                    game_data_man_ok: true,
+                    character_loaded: Some(loaded),
+                    ..Default::default()
+                },
             });
-            let want = Some(open);
+            l.send(ModMessage::Relics {
+                generation: 1,
+                part: 0,
+                parts: 1,
+                relics: vec![relic(G1, 100), relic(G2, 2_000_100)],
+                slots_scanned: 2,
+                other_objects: 0,
+                notes: vec![],
+            });
+            drop(l);
             assert!(until(|| {
                 let s = st.modlink.link.as_ref().unwrap().state();
-                s.hero_type == hero && s.screen.map(|x| x.relic_list_open) == want
+                s.hero_type == hero
+                    && s.probe.and_then(|p| p.character_loaded) == Some(loaded)
+                    && s.relics.is_some()
             }));
         }
     }
@@ -521,9 +709,9 @@ mod tests {
             (Some("waiting"), Some(false))
         );
         assert!(m["link"]["port"].as_u64().unwrap() > 0);
-        assert!(m["mod_version"].is_null() && m["screen"].is_null());
+        assert!(m["mod_version"].is_null() && m["character_loaded"].is_null());
 
-        let fake = FakeMod::start(&st, None);
+        let fake = FakeMod::start(&st, Reply::Silent);
         fake.report(&st, Some(3), true);
         let m = st.mod_json();
         assert_eq!(m["status"], "connected");
@@ -531,8 +719,9 @@ mod tests {
         assert_eq!(m["game_version"], "1.03.3.0");
         assert_eq!(m["build_hash"], "ab12");
         assert_eq!(m["hero"]["key"], "ironeye");
-        assert_eq!(m["screen"]["relic_list_open"], true);
-        assert_eq!(m["screen"]["hero"]["id"], 3);
+        assert_eq!(m["character_loaded"], true);
+        assert_eq!(m["undo_available"], false);
+        assert!(m.get("screen").is_none(), "no screen detection (ADR 0008)");
     }
 
     #[test]
@@ -593,7 +782,7 @@ mod tests {
             game_running: true,
         };
         let (st, _d) = app(running, Duration::from_millis(300));
-        let fake = FakeMod::start(&st, Some(None));
+        let fake = FakeMod::start(&st, Reply::Ok);
         fake.report(&st, Some(3), true);
         for dry in [true, false] {
             let e = st
@@ -601,11 +790,12 @@ mod tests {
                 .unwrap_err();
             assert_eq!((e.status, e.code), (403, "eac_detected"));
         }
+        assert_eq!(st.mod_undo().unwrap_err().code, "eac_detected");
         assert!(fake.seen.lock().unwrap().is_empty());
         drop(fake);
 
         let (st, _d) = app(EacState::Unknown("no /proc".into()), Duration::from_secs(2));
-        let fake = FakeMod::start(&st, Some(None));
+        let fake = FakeMod::start(&st, Reply::Ok);
         fake.report(&st, Some(3), true);
         let e = st
             .mod_apply(&body(3, 1000, [R1, 0, 0, 0, 0, 0], false))
@@ -619,24 +809,22 @@ mod tests {
     }
 
     #[test]
-    fn the_relic_screen_must_be_open_for_the_same_hero() {
+    fn no_screen_is_needed_but_a_loaded_character_is() {
         let (st, _d) = app(EacState::NotRunning, Duration::from_secs(2));
-        let fake = FakeMod::start(&st, Some(None));
-        // No screen report yet: allowed, with a warning.
-        let r = st.mod_apply(&good()).unwrap();
-        assert!(
-            r["warnings"]
-                .to_string()
-                .contains("not reported the relic screen")
+        let fake = FakeMod::start(&st, Reply::Ok);
+        // Nothing reported yet: no probe, so no loaded character.
+        assert_eq!(
+            st.mod_apply(&good()).unwrap_err().code,
+            "character_not_loaded"
         );
         fake.report(&st, Some(3), false);
-        assert_eq!(st.mod_apply(&good()).unwrap_err().code, "relic_list_closed");
+        let e = st.mod_apply(&good()).unwrap_err();
+        assert_eq!((e.status, e.code), (409, "character_not_loaded"));
+        // The game's selected hero is irrelevant: the app's picker decides.
         fake.report(&st, Some(5), true);
-        assert_eq!(st.mod_apply(&good()).unwrap_err().code, "hero_mismatch");
+        assert_eq!(st.mod_apply(&good()).unwrap()["ok"], true);
         fake.report(&st, None, true);
-        let r = st.mod_apply(&good()).unwrap();
-        assert!(r["warnings"].to_string().contains("which hero"));
-        fake.report(&st, Some(3), true);
+        assert_eq!(st.mod_apply(&good()).unwrap()["ok"], true);
         let r = st.mod_apply(&good()).unwrap();
         assert_eq!(
             r["warnings"].as_array().map(Vec::len),
@@ -646,25 +834,45 @@ mod tests {
     }
 
     #[test]
-    fn dry_run_and_real_apply_reach_the_mod_and_its_answer_is_returned() {
+    fn requests_default_to_a_dry_run_and_send_the_games_handles() {
         let (st, _d) = app(EacState::NotRunning, Duration::from_secs(2));
-        let fake = FakeMod::start(&st, Some(None));
+        let fake = FakeMod::start(&st, Reply::Ok);
         fake.report(&st, Some(3), true);
-        let r = st.mod_apply(&good()).unwrap();
+        // No dry_run field: dry run.
+        let mut b = good();
+        b.as_object_mut().unwrap().remove("dry_run");
+        let r = st.mod_apply(&b).unwrap();
         assert_eq!(
             (r["ok"].clone(), r["dry_run"].clone()),
             (json!(true), json!(true))
         );
+        assert_eq!(r["undo_available"], false);
         assert_eq!(
             (r["path"].as_str(), r["save_modified"].as_bool()),
             (Some("game"), Some(false))
         );
-        let r = st
-            .mod_apply(&body(3, 1000, [R1, 0, 0, R2, 0, 0], false))
-            .unwrap();
-        assert_eq!(r["dry_run"], false);
-        let seen = fake.seen.lock().unwrap().clone();
-        let applies: Vec<_> = seen
+        assert_eq!(r["relics_game"], json!([G1, 0, 0, G2, 0, 0]));
+        // The plan is shown per slot, old and new, with names (here the
+        // placeholder names of an empty text table).
+        let slot0 = &r["slots"][0];
+        assert_eq!(slot0["old"]["handle"], G2);
+        assert_eq!(slot0["new"]["handle"], G1);
+        assert_eq!(slot0["new"]["name"], "Relic #100");
+        assert_eq!(r["slots"][1]["new"]["empty"], true);
+        assert_eq!(r["slots"][3]["deep"], true);
+        // A real apply, with replace.
+        let mut real = body(3, 1000, [R1, 0, 0, R2, 0, 0], false);
+        real["replace"] = json!(true);
+        let r = st.mod_apply(&real).unwrap();
+        assert_eq!(
+            (r["dry_run"].clone(), r["undo_available"].clone()),
+            (json!(false), json!(true))
+        );
+        assert!(until(|| st.mod_json()["undo_available"] == true));
+        let applies: Vec<_> = fake
+            .seen
+            .lock()
+            .unwrap()
             .iter()
             .filter_map(|m| match m {
                 AppMessage::Apply {
@@ -672,37 +880,122 @@ mod tests {
                     vessel_id,
                     relics,
                     dry_run,
+                    replace,
                     ..
-                } => Some((*hero_type, *vessel_id, *relics, *dry_run)),
+                } => Some((*hero_type, *vessel_id, *relics, *dry_run, *replace)),
                 _ => None,
             })
             .collect();
         assert_eq!(
             applies,
             vec![
-                (3, 1000, [R1, 0, 0, R2, 0, 0], true),
-                (3, 1000, [R1, 0, 0, R2, 0, 0], false)
+                (3, 1000, [G1, 0, 0, G2, 0, 0], true, false),
+                (3, 1000, [G1, 0, 0, G2, 0, 0], false, true)
             ]
+        );
+        // Undo.
+        let u = st.mod_undo().unwrap();
+        assert_eq!(
+            (u["ok"].clone(), u["undo_available"].clone()),
+            (json!(true), json!(false))
+        );
+        assert!(until(|| st.mod_json()["undo_available"] == false));
+        let again = st.mod_undo().unwrap();
+        assert_eq!(again["ok"], false);
+        assert!(again["error"].as_str().unwrap().contains("nothing to undo"));
+    }
+
+    #[test]
+    fn untranslatable_relics_refuse_before_the_mod_is_asked() {
+        let (st, _d) = app(EacState::NotRunning, Duration::from_secs(2));
+        let fake = FakeMod::start(&st, Reply::Ok);
+        // No inventory yet: the map cannot be built.
+        let l = fake.link.lock().unwrap();
+        l.send(ModMessage::Probe {
+            snapshot: nr_proto::ProbeSnapshot {
+                game_data_man_ok: true,
+                character_loaded: Some(true),
+                ..Default::default()
+            },
+        });
+        drop(l);
+        assert!(until(|| st
+            .modlink
+            .link
+            .as_ref()
+            .unwrap()
+            .state()
+            .probe
+            .is_some()));
+        assert_eq!(st.mod_apply(&good()).unwrap_err().code, "no_relics");
+        // An inventory with one relic missing (unmatched) and one duplicated
+        // (ambiguous).
+        let entry = |handle, item_id| nr_proto::RelicEntry {
+            handle,
+            item_id,
+            effects: [1, u32::MAX, u32::MAX],
+            curses: [u32::MAX; 3],
+            aux: [0; 4],
+        };
+        fake.link.lock().unwrap().send(ModMessage::Relics {
+            generation: 1,
+            part: 0,
+            parts: 1,
+            relics: vec![entry(G1, 100), entry(G1 + 50, 100)],
+            slots_scanned: 2,
+            other_objects: 0,
+            notes: vec![],
+        });
+        assert!(until(|| st
+            .modlink
+            .link
+            .as_ref()
+            .unwrap()
+            .state()
+            .relics
+            .is_some()));
+        let e = st
+            .mod_apply(&body(3, 1000, [R2, 0, 0, 0, 0, 0], true))
+            .unwrap_err();
+        assert_eq!((e.status, e.code), (409, "relic_unmatched"));
+        let e = st
+            .mod_apply(&body(3, 1000, [R1, 0, 0, 0, 0, 0], true))
+            .unwrap_err();
+        assert_eq!((e.status, e.code), (409, "relic_ambiguous"));
+        assert!(
+            fake.seen
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|m| !matches!(m, AppMessage::Apply { .. })),
+            "the mod was never asked"
         );
     }
 
     #[test]
     fn a_failure_reported_by_the_mod_is_not_shown_as_success() {
         let (st, _d) = app(EacState::NotRunning, Duration::from_secs(2));
-        let fake = FakeMod::start(&st, Some(Some("not implemented")));
+        let fake = FakeMod::start(
+            &st,
+            Reply::Fail("real apply is disabled: create nr-mod.toml"),
+        );
         fake.report(&st, Some(3), true);
-        let r = st.mod_apply(&good()).unwrap();
+        let r = st
+            .mod_apply(&body(3, 1000, [R1, 0, 0, R2, 0, 0], false))
+            .unwrap();
         assert_eq!(r["ok"], false);
-        assert_eq!(r["error"], "not implemented");
+        assert!(r["error"].as_str().unwrap().contains("nr-mod.toml"));
+        assert!(r["plan"].is_null() && r["slots"].is_null());
     }
 
     #[test]
     fn a_silent_mod_times_out() {
         let (st, _d) = app(EacState::NotRunning, Duration::from_millis(150));
-        let fake = FakeMod::start(&st, None);
+        let fake = FakeMod::start(&st, Reply::Silent);
         fake.report(&st, Some(3), true);
         let e = st.mod_apply(&good()).unwrap_err();
         assert_eq!((e.status, e.code), (504, "mod_timeout"));
         assert!(e.message.contains("did not answer"));
+        assert_eq!(st.mod_undo().unwrap_err().code, "mod_timeout");
     }
 }

@@ -204,6 +204,7 @@ fn api(state: &mut AppState, req: &HttpRequest) -> Result<Value, ApiError> {
             let body = parse_body(req)?;
             state.mod_apply(&body)
         }
+        ("POST", "/api/mod/undo") => state.mod_undo(),
         ("GET", "/api/mod/probe") => state.mod_probe(&req.query),
         ("GET", "/api/mod/screen") => state.mod_screen(&req.query),
         ("GET", "/api/mod/screen/capture") => state.mod_screen_capture(&req.query),
@@ -231,6 +232,7 @@ fn api(state: &mut AppState, req: &HttpRequest) -> Result<Value, ApiError> {
             | "/api/builds"
             | "/api/apply"
             | "/api/mod/apply"
+            | "/api/mod/undo"
             | "/api/mod/probe"
             | "/api/mod/screen"
             | "/api/mod/screen/capture"

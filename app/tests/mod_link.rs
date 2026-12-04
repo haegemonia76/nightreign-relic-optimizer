@@ -167,13 +167,40 @@ fn the_mod_connects_reports_and_answers_a_dry_run_apply() {
             || http(port, "GET", "/api/state", None).1["mod"]["connected"] == true
         ));
         client.send(ModMessage::Hero { hero_type: Some(3) });
-        client.send(ModMessage::Screen {
-            relic_list_open: true,
-            hero_type: Some(3),
+        // A loaded character and the game's relic inventory (its handles
+        // differ from the save's by content-neutral -2).
+        let entry = |handle, item_id| nr_proto::RelicEntry {
+            handle,
+            item_id,
+            effects: [1, u32::MAX, u32::MAX],
+            curses: [u32::MAX; 3],
+            aux: [0; 4],
+        };
+        client.send(ModMessage::Probe {
+            snapshot: nr_proto::ProbeSnapshot {
+                game_data_man_ok: true,
+                character_loaded: Some(true),
+                ..Default::default()
+            },
+        });
+        client.send(ModMessage::Relics {
+            generation: 1,
+            part: 0,
+            parts: 1,
+            relics: vec![entry(R1 - 2, 100), entry(R2 - 2, 2_000_100)],
+            slots_scanned: 2,
+            other_objects: 0,
+            notes: vec![],
         });
         assert!(until(|| {
             let m = http(port, "GET", "/api/state", None).1["mod"].clone();
-            m["hero"]["key"] == "ironeye" && m["screen"]["relic_list_open"] == true
+            m["hero"]["key"] == "ironeye" && m["character_loaded"] == true
+        }));
+        // Wait for the inventory too: apply needs it.
+        assert!(until(|| {
+            http(port, "GET", "/api/mod/probe", None).1["relics"]["count"]
+                .as_u64()
+                .is_some_and(|c| c == 2)
         }));
         let (_, st) = http(port, "GET", "/api/state", None);
         assert_eq!(st["mod"]["status"], "connected");
@@ -194,6 +221,7 @@ fn the_mod_connects_reports_and_answers_a_dry_run_apply() {
                         vessel_id,
                         relics,
                         dry_run,
+                        ..
                     } => Some((request_id, hero_type, vessel_id, relics, dry_run)),
                     _ => None,
                 }) {
@@ -204,12 +232,24 @@ fn the_mod_connects_reports_and_answers_a_dry_run_apply() {
             };
             assert_eq!(
                 (seen.1, seen.2, seen.3, seen.4),
-                (3, 1000, [R1, 0, 0, R2, 0, 0], true)
+                (3, 1000, [R1 - 2, 0, 0, R2 - 2, 0, 0], true)
             );
             client.send(ModMessage::ApplyResult {
                 request_id: seen.0,
                 ok: true,
                 error: None,
+                dry_run: true,
+                plan: Some(nr_proto::ApplyPlan {
+                    hero_type: 3,
+                    vessel_id: 1000,
+                    old_relics: [0; 6],
+                    new_relics: seen.3,
+                    old_current_vessel: Some(1001),
+                    new_current_vessel: 1000,
+                    mechanism: "test".into(),
+                    steps: vec![],
+                }),
+                undo_available: false,
             });
             post.join().unwrap()
         });
@@ -218,6 +258,7 @@ fn the_mod_connects_reports_and_answers_a_dry_run_apply() {
         assert_eq!(applied.1["dry_run"], true);
         assert_eq!(applied.1["path"], "game");
         assert_eq!(applied.1["save_modified"], false);
+        assert_eq!(applied.1["slots"][0]["new"]["handle"], R1 - 2);
 
         // A mod that replies with a failure is reported as one.
         let post = std::thread::scope(|inner| {
@@ -235,6 +276,9 @@ fn the_mod_connects_reports_and_answers_a_dry_run_apply() {
                 request_id: id,
                 ok: false,
                 error: Some("apply is not implemented".into()),
+                dry_run: false,
+                plan: None,
+                undo_available: false,
             });
             post.join().unwrap()
         });

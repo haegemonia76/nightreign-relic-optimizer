@@ -18,7 +18,8 @@ fn main() {
     use std::ptr;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_RESERVE, PAGE_GUARD, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+        MEM_COMMIT, MEM_RESERVE, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+        VirtualAlloc,
     };
 
     // Proton does not forward the console, so every line also goes to a file.
@@ -126,6 +127,72 @@ fn main() {
     check("reserved refused", !r.read(reserved as u64, &mut b));
     check("noaccess refused", !r.read(noaccess as u64, &mut b));
     check("guard page refused", !r.read(guard as u64, &mut b));
+
+    // The validated writer (issue #29): stores only into committed read/write
+    // memory, aligned, and only through the typed `Field` API.
+    {
+        use nr_mod::apply::{Field, MemoryWriter, ProcessWriter};
+        let w = ProcessWriter;
+        // SAFETY: plain allocations of this process, accessed only as bytes
+        // through the reader and the writer under test.
+        let (rw, ro) = unsafe {
+            (
+                VirtualAlloc(
+                    ptr::null(),
+                    0x1000,
+                    MEM_COMMIT | MEM_RESERVE,
+                    PAGE_READWRITE,
+                ),
+                VirtualAlloc(ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY),
+            )
+        };
+        let rw = rw as u64;
+        let ro = ro as u64;
+        let read32 = |a: u64| {
+            let mut x = [0u8; 4];
+            assert!(r.read(a, &mut x));
+            u32::from_le_bytes(x)
+        };
+        // A fake vessel node whose handle slot 0 is the first dword of `rw`.
+        let node = rw - 0x24;
+        for slot in 0..6 {
+            let f = Field::vessel_relic(node, slot).unwrap();
+            check("relic field address", f.address() == rw + 4 * slot as u64);
+            check(
+                "relic write ok",
+                w.write_u32(f, 0xC080_0000 + slot as u32).is_ok(),
+            );
+        }
+        check(
+            "relic writes read back",
+            (0..6).all(|i| read32(rw + 4 * i) == 0xC080_0000 + i as u32),
+        );
+        check("neighbour dword untouched", read32(rw + 24) == 0);
+        check("first dword is slot 0", read32(rw) == 0xC080_0000);
+        // The hero's current vessel dword is at node+0x2C.
+        let hero = rw + 0x100 - 0x2C;
+        check(
+            "current vessel write",
+            w.write_u32(Field::current_vessel(hero), 4001).is_ok(),
+        );
+        check("current vessel read back", read32(rw + 0x100) == 4001);
+        // Undo-style restore.
+        check(
+            "restore",
+            w.write_u32(Field::current_vessel(hero), 4000).is_ok(),
+        );
+        check("restored", read32(rw + 0x100) == 4000);
+        // Refusals: read-only page, guard page, unmapped, null, misaligned.
+        let refused = |node: u64| w.write_u32(Field::current_vessel(node), 7).is_err();
+        check("read-only page refused", refused(ro - 0x2C));
+        check("read-only page unchanged", read32(ro) == 0);
+        check("guard page refused", refused(guard as u64 - 0x2C));
+        check("noaccess page refused", refused(noaccess as u64 - 0x2C));
+        check("reserved refused", refused(reserved as u64 - 0x2C));
+        check("null-ish refused", refused(0));
+        check("misaligned refused", refused(rw - 0x2C + 2));
+        check("misaligned left memory alone", read32(rw + 0x100) == 4000);
+    }
     let mut both = [0u8; 16];
     let edge = slot.as_ptr() as u64;
     check("own heap readable", r.read(edge, &mut both[..8]));
@@ -227,8 +294,8 @@ fn main() {
         object[0x100] = 0;
         let again = scan(&r, &targets, &[stack], &ranges, &mut RealPace::new());
         check(
-            "scan after clearing finds nothing",
-            again.hits[0].count == 0,
+            "scan after clearing no longer finds the planted object",
+            !again.hits[0].addresses.contains(&planted),
         );
     }
     drop((

@@ -1,7 +1,9 @@
 //! A stand-in for the in-game mod, to try the app's "Apply in game" UI without
 //! the game: it uses the real mod-side link client, reads `nr-link.json` the app
-//! wrote, announces itself, reports a hero and the relic screen, and answers
-//! every apply request.
+//! wrote, announces itself, reports a hero and a loaded character (no relic
+//! inventory, so a real save's relics cannot be translated: the app refuses
+//! with "wait for the inventory"; the UI paths up to there can be tried), and
+//! answers every apply request with a made-up plan.
 //!
 //! ```sh
 //! cargo run -p nr-app --example fake_mod -- <link dir or nr-link.json> \
@@ -58,6 +60,7 @@ fn main() -> Result<(), String> {
     ));
     eprintln!("fake mod: hero {hero}, relic list open: {open}, answers: {answer}");
     let mut announced = false;
+    let mut pending = false;
     loop {
         if link.is_connected() && !announced {
             eprintln!("fake mod: connected");
@@ -67,6 +70,14 @@ fn main() -> Result<(), String> {
             link.send(ModMessage::Screen {
                 relic_list_open: open,
                 hero_type: Some(hero),
+            });
+            link.send(ModMessage::Probe {
+                snapshot: nr_proto::ProbeSnapshot {
+                    game_data_man_ok: true,
+                    hero_type: Some(hero),
+                    character_loaded: Some(true),
+                    ..Default::default()
+                },
             });
             announced = true;
         } else if !link.is_connected() {
@@ -133,6 +144,7 @@ fn main() -> Result<(), String> {
                 vessel_id,
                 relics,
                 dry_run,
+                ..
             } = message
             {
                 eprintln!(
@@ -144,12 +156,34 @@ fn main() -> Result<(), String> {
                     _ => None,
                 };
                 if let Some(error) = reply {
+                    pending |= error.is_none() && !dry_run;
                     link.send(ModMessage::ApplyResult {
                         request_id,
                         ok: error.is_none(),
-                        error,
+                        error: error.clone(),
+                        dry_run,
+                        plan: error.is_none().then(|| nr_proto::ApplyPlan {
+                            hero_type,
+                            vessel_id,
+                            old_relics: [0; 6],
+                            new_relics: relics,
+                            old_current_vessel: Some(vessel_id),
+                            new_current_vessel: vessel_id,
+                            mechanism: "fake".into(),
+                            steps: vec![],
+                        }),
+                        undo_available: pending,
                     });
                 }
+            } else if let AppMessage::Undo { request_id } = message {
+                let ok = std::mem::take(&mut pending);
+                link.send(ModMessage::UndoResult {
+                    request_id,
+                    ok,
+                    error: (!ok).then(|| "there is nothing to undo".to_owned()),
+                    plan: None,
+                    undo_available: false,
+                });
             }
         }
         std::thread::sleep(Duration::from_millis(50));
