@@ -5,6 +5,7 @@
 //! - [`applog`]: the app's log file, `nr-app.log`.
 //! - [`loadouts_api`]: read-only view of the vessels and presets a save holds.
 //! - [`server`]: the loopback HTTP layer and request guards.
+//! - [`ttl`]: the short-lived cache of the process-list checks.
 //! - [`targets_api`]: the Nightlord targets a Damage build can be tuned to.
 //! - [`weights_api`]: weight contributions and the user override file.
 //! - [`cli`]: command-line flags and startup.
@@ -24,4 +25,5 @@ pub mod server;
 pub mod session;
 pub mod targets_api;
 pub mod testpresets;
+pub mod ttl;
 pub mod weights_api;

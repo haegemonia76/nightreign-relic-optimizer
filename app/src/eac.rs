@@ -5,7 +5,7 @@
 //! [`eac_running`] is the entry point; `/api/state` may call it to show a
 //! warning. It is not wired into the server here. Linux scans `/proc/*/comm`
 //! and `/proc/*/cmdline` (Wine processes carry the Windows image path in
-//! their arguments), Windows runs `tasklist`. [`scan`] is pure over an
+//! their arguments), Windows takes a Toolhelp process snapshot. [`scan`] is pure over an
 //! injectable [`ProcessLister`].
 
 use std::io;
@@ -93,13 +93,13 @@ fn system_list() -> io::Result<Vec<ProcEntry>> {
 
 #[cfg(windows)]
 fn system_list() -> io::Result<Vec<ProcEntry>> {
-    let o = std::process::Command::new("tasklist")
-        .args(["/FO", "CSV", "/NH"])
-        .output()?;
-    if !o.status.success() {
-        return Err(io::Error::other("tasklist failed"));
-    }
-    Ok(parse_tasklist(&String::from_utf8_lossy(&o.stdout)))
+    Ok(nr_core::save::apply::process_image_names()?
+        .into_iter()
+        .map(|name| ProcEntry {
+            name,
+            cmdline: String::new(),
+        })
+        .collect())
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
@@ -108,21 +108,6 @@ fn system_list() -> io::Result<Vec<ProcEntry>> {
         io::ErrorKind::Unsupported,
         "process listing not supported on this platform",
     ))
-}
-
-/// Parses `tasklist /FO CSV /NH` output (first CSV field is the image name).
-#[cfg_attr(not(windows), allow(dead_code))]
-fn parse_tasklist(text: &str) -> Vec<ProcEntry> {
-    text.lines()
-        .filter_map(|l| {
-            let l = l.trim().strip_prefix('"')?;
-            let name = l.split("\",\"").next()?.trim_end_matches('"');
-            Some(ProcEntry {
-                name: name.to_owned(),
-                cmdline: String::new(),
-            })
-        })
-        .collect()
 }
 
 /// Pure scan over a process list.
@@ -240,16 +225,6 @@ mod tests {
     fn injected_list_is_used() {
         let f = || Ok(vec![pe("start_protected_game.exe", "")]);
         assert!(matches!(eac_running_with(&f), EacState::Running { .. }));
-    }
-
-    #[test]
-    fn tasklist_csv() {
-        let t = "\"nightreign.exe\",\"123\",\"Console\",\"1\",\"1 K\"\r\n\"EasyAntiCheat_EOS.exe\",\"9\",\"Services\",\"0\",\"2 K\"\r\n";
-        let p = parse_tasklist(t);
-        assert_eq!(
-            p.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
-            ["nightreign.exe", "EasyAntiCheat_EOS.exe"]
-        );
     }
 
     #[test]

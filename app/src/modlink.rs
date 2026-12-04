@@ -228,7 +228,8 @@ struct Inner {
     state: ModState,
     outgoing: VecDeque<AppMessage>,
     pending: HashSet<u64>,
-    finished: HashMap<u64, ApplyOutcome>,
+    /// Answers not yet taken, with the time they arrived.
+    finished: HashMap<u64, (ApplyOutcome, Instant)>,
     next_id: u64,
     relics_asm: RelicsAssembler,
     screens: HashMap<u64, ScreenSnapshot>,
@@ -576,7 +577,18 @@ impl ModLink {
     /// Takes the outcome of `request_id` if it has arrived. A mod disconnect
     /// resolves all pending requests as failed.
     pub fn take_apply_result(&self, request_id: u64) -> Option<ApplyOutcome> {
+        self.take_apply_answer(request_id).map(|(o, _)| o)
+    }
+
+    /// Like [`ModLink::take_apply_result`], with the time the answer arrived
+    /// (a late answer is still stored here after the app stopped waiting).
+    pub fn take_apply_answer(&self, request_id: u64) -> Option<(ApplyOutcome, Instant)> {
         self.shared.lock().finished.remove(&request_id)
+    }
+
+    /// Whether request `request_id` is still waiting for the mod's answer.
+    pub fn apply_pending(&self, request_id: u64) -> bool {
+        self.shared.lock().pending.contains(&request_id)
     }
 
     /// Waits up to `timeout` for the outcome of `request_id` and takes it.
@@ -584,7 +596,7 @@ impl ModLink {
         let deadline = Instant::now() + timeout;
         let mut inner = self.shared.lock();
         loop {
-            if let Some(o) = inner.finished.remove(&request_id) {
+            if let Some((o, _)) = inner.finished.remove(&request_id) {
                 return Some(o);
             }
             let left = deadline.checked_duration_since(Instant::now())?;
@@ -1001,7 +1013,7 @@ fn finish(inner: &mut Inner, id: u64, outcome: ApplyOutcome) {
     {
         inner.finished.remove(&oldest);
     }
-    inner.finished.insert(id, outcome);
+    inner.finished.insert(id, (outcome, Instant::now()));
 }
 
 fn send(stream: &mut TcpStream, message: &AppMessage) -> io::Result<()> {

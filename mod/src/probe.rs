@@ -42,8 +42,9 @@
 //!
 //! Structured exceptions cannot be caught in Rust, so no game pointer is
 //! dereferenced directly. All reads go through [`MemoryReader`]; the real
-//! implementation ([`ProcessReader`], Windows only) checks every page with
-//! `VirtualQuery` (committed, readable, not a guard page) and copies with
+//! implementation ([`ProcessReader`], Windows only) checks every region with
+//! `VirtualQuery` (committed, readable, not a guard page; verdicts are cached
+//! per scan, see [`RegionCache`]) and copies with
 //! `ReadProcessMemory`, which reports a failure instead of faulting. Pointers
 //! read from the game are checked for null, alignment and range before they are
 //! used, trees are walked with a node cap and a visited set (loops end the
@@ -115,6 +116,148 @@ pub trait MemoryReader {
     /// Fills `buf` from `addr`. Returns `false` (leaving `buf` unspecified)
     /// unless every byte lies in committed, readable memory.
     fn read(&self, addr: u64, buf: &mut [u8]) -> bool;
+
+    /// Drops cached verdicts about the address space. Called at the start of
+    /// every probe pass, relic scan and apply. The default has no cache.
+    fn reset(&self) {}
+
+    /// Cumulative cost of the underlying system calls; the default does not
+    /// measure.
+    fn stats(&self) -> ReaderStats {
+        ReaderStats::default()
+    }
+}
+
+/// Time spent in the two Windows calls behind a [`MemoryReader`]; cumulative,
+/// the difference of two readings is what a step cost.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReaderStats {
+    /// `VirtualQuery` calls.
+    pub vq_calls: u64,
+    /// Nanoseconds spent in them.
+    pub vq_nanos: u64,
+    /// `ReadProcessMemory` calls.
+    pub rpm_calls: u64,
+    /// Nanoseconds spent in them.
+    pub rpm_nanos: u64,
+}
+
+impl ReaderStats {
+    /// What was spent since `earlier`.
+    pub fn since(self, earlier: ReaderStats) -> ReaderStats {
+        ReaderStats {
+            vq_calls: self.vq_calls.saturating_sub(earlier.vq_calls),
+            vq_nanos: self.vq_nanos.saturating_sub(earlier.vq_nanos),
+            rpm_calls: self.rpm_calls.saturating_sub(earlier.rpm_calls),
+            rpm_nanos: self.rpm_nanos.saturating_sub(earlier.rpm_nanos),
+        }
+    }
+
+    /// `vq <n> calls <ms> ms, rpm <n> calls <ms> ms` for the log.
+    pub fn describe(&self) -> String {
+        format!(
+            "vq {} calls {:.1} ms, rpm {} calls {:.1} ms",
+            self.vq_calls,
+            self.vq_nanos as f64 / 1e6,
+            self.rpm_calls,
+            self.rpm_nanos as f64 / 1e6
+        )
+    }
+}
+
+/// Most regions a [`RegionCache`] keeps.
+pub const REGION_CACHE_LEN: usize = 64;
+
+/// What `VirtualQuery` said about one region: `[base, end)` and whether it is
+/// committed, readable and not a guard page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Region {
+    /// First address of the region.
+    pub base: u64,
+    /// One past the last address.
+    pub end: u64,
+    /// Safe to read.
+    pub ok: bool,
+}
+
+/// A few remembered [`Region`] verdicts. A verdict only ever covers what the
+/// query reported, so an address outside every entry is queried afresh.
+#[derive(Debug, Default)]
+pub struct RegionCache {
+    entries: Vec<Region>,
+    next: usize,
+}
+
+impl RegionCache {
+    /// Forgets everything.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.next = 0;
+    }
+
+    /// Forgets the entries overlapping `[from, to)`.
+    pub fn forget(&mut self, from: u64, to: u64) {
+        self.entries.retain(|r| r.end <= from || r.base >= to);
+        self.next = 0;
+    }
+
+    /// Number of cached regions.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether nothing is cached.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn find(&self, addr: u64) -> Option<Region> {
+        self.entries
+            .iter()
+            .find(|r| r.base <= addr && addr < r.end)
+            .copied()
+    }
+
+    fn insert(&mut self, r: Region) {
+        if self.entries.len() < REGION_CACHE_LEN {
+            self.entries.push(r);
+        } else {
+            self.entries[self.next % REGION_CACHE_LEN] = r;
+            self.next = (self.next + 1) % REGION_CACHE_LEN;
+        }
+    }
+
+    /// Whether every byte of `[addr, end)` is in a readable region. Cached
+    /// verdicts are used first; `query` is asked for each address no entry
+    /// covers (`None` = the query failed, which refuses and caches nothing).
+    pub fn check(
+        &mut self,
+        addr: u64,
+        end: u64,
+        mut query: impl FnMut(u64) -> Option<Region>,
+    ) -> bool {
+        let mut cur = addr;
+        while cur < end {
+            let region = match self.find(cur) {
+                Some(r) => r,
+                None => {
+                    let Some(r) = query(cur) else {
+                        return false;
+                    };
+                    if r.base > cur || r.end <= cur {
+                        return false;
+                    }
+                    self.insert(r);
+                    r
+                }
+            };
+            if !region.ok {
+                return false;
+            }
+            cur = region.end;
+        }
+        true
+    }
 }
 
 /// Whether `value` can be the address of an 8-byte aligned game object.
@@ -1031,6 +1174,14 @@ pub trait Transport {
 /// Minimum time between two relic scans.
 const RELICS_MIN_INTERVAL: Duration = Duration::from_secs(1);
 
+/// The object addresses of the most recent relic scan, kept so an apply can
+/// find the relics without scanning the inventory again.
+struct StoredInventory {
+    at: Instant,
+    generation: u32,
+    objects: Vec<crate::gaitem::Located>,
+}
+
 /// Runs the probe on a schedule. One instance, driven by [`Driver::tick`].
 pub struct Driver<R, T> {
     reader: R,
@@ -1047,6 +1198,7 @@ pub struct Driver<R, T> {
     relics_generation: u32,
     last_relics_key: Option<String>,
     last_objects: Vec<(usize, u64)>,
+    last_inventory: Option<StoredInventory>,
     applier: crate::apply::Applier,
     writer: Box<dyn crate::apply::MemoryWriter>,
     hero: Option<u8>,
@@ -1075,6 +1227,7 @@ impl<R: crate::screen::AddressSpace, T: Transport> Driver<R, T> {
             relics_generation: 0,
             last_relics_key: None,
             last_objects: Vec::new(),
+            last_inventory: None,
             applier: crate::apply::Applier::new(),
             writer: Box::new(crate::apply::RefuseWriter),
             hero: None,
@@ -1111,6 +1264,7 @@ impl<R: crate::screen::AddressSpace, T: Transport> Driver<R, T> {
     /// says so. Never panics: a panic inside is turned into a note.
     pub fn tick(&mut self, now: Instant) {
         let started = Instant::now();
+        self.reader.reset();
         let requests = self.transport.take_requests();
         let connected = self.transport.connected();
         for r in &requests.received {
@@ -1198,6 +1352,7 @@ impl<R: crate::screen::AddressSpace, T: Transport> Driver<R, T> {
     fn apply_op(&mut self, op: ApplyOp) {
         use crate::apply::{ApplyEnv, ApplyRequest, Outcome};
         let started = Instant::now();
+        self.reader.reset();
         let slot = match &self.slot {
             Some(s) => s.clone(),
             None => {
@@ -1216,6 +1371,14 @@ impl<R: crate::screen::AddressSpace, T: Transport> Driver<R, T> {
         let outcome = match slot {
             Err(e) => fail(format!("GameDataMan not resolved: {e}"), false),
             Ok(gdm_slot) => {
+                let inventory = self
+                    .last_inventory
+                    .as_ref()
+                    .map(|s| crate::gaitem::Inventory {
+                        objects: &s.objects,
+                        age: s.at.elapsed(),
+                        generation: s.generation,
+                    });
                 let env = ApplyEnv {
                     reader: &self.reader,
                     writer: &self.writer,
@@ -1224,6 +1387,7 @@ impl<R: crate::screen::AddressSpace, T: Transport> Driver<R, T> {
                     gaitem_slot: self.gaitem_slot,
                     guard_ok: true,
                     build_ok: true,
+                    inventory,
                     log: &|l| (self.log)(l),
                 };
                 let applier = &mut self.applier;
@@ -1276,6 +1440,8 @@ impl<R: crate::screen::AddressSpace, T: Transport> Driver<R, T> {
 
     fn run_probe(&mut self, now: Instant) {
         let log = self.log;
+        self.reader.reset();
+        let stats_before = self.reader.stats();
         let started = Instant::now();
         let snapshot = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run()))
             .unwrap_or_else(|payload| {
@@ -1290,7 +1456,11 @@ impl<R: crate::screen::AddressSpace, T: Transport> Driver<R, T> {
             });
         let took = started.elapsed();
         if took >= SLOW_PROBE {
-            log(&format!("probe: took {} ms", took.as_millis()));
+            log(&format!(
+                "probe: took {} ms ({})",
+                took.as_millis(),
+                self.reader.stats().since(stats_before).describe()
+            ));
         }
         self.loaded = snapshot.character_loaded == Some(true);
         self.hero = snapshot.hero_type;
@@ -1520,24 +1690,29 @@ impl<R: crate::screen::AddressSpace, T: Transport> Driver<R, T> {
             self.relics_auto_done = true;
         }
         let log = self.log;
+        self.reader.reset();
+        let stats_before = self.reader.stats();
         let started = Instant::now();
-        let (scan, timings) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::gaitem::scan_timed(&self.reader, self.base, self.gaitem_slot)
-        }))
-        .unwrap_or_else(|payload| {
-            log(&format!(
-                "relics: scan panicked: {}",
-                crate::log::panic_message(&*payload)
-            ));
-            (
-                nr_proto::RelicsSnapshot {
-                    notes: vec!["relic scan panicked, see the mod log".into()],
-                    ..Default::default()
-                },
-                crate::gaitem::ScanTimings::default(),
-            )
-        });
+        let (scan, timings, objects) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::gaitem::scan_located(&self.reader, self.base, self.gaitem_slot)
+            }))
+            .unwrap_or_else(|payload| {
+                log(&format!(
+                    "relics: scan panicked: {}",
+                    crate::log::panic_message(&*payload)
+                ));
+                (
+                    nr_proto::RelicsSnapshot {
+                        notes: vec!["relic scan panicked, see the mod log".into()],
+                        ..Default::default()
+                    },
+                    crate::gaitem::ScanTimings::default(),
+                    Vec::new(),
+                )
+            });
         let took = started.elapsed();
+        let stats = self.reader.stats().since(stats_before);
         let key = format!(
             "{}|{}|{}|{:?}",
             scan.relics.len(),
@@ -1556,18 +1731,24 @@ impl<R: crate::screen::AddressSpace, T: Transport> Driver<R, T> {
             self.last_relics_key = Some(key);
         }
         self.relics_generation = self.relics_generation.wrapping_add(1);
+        self.last_inventory = Some(StoredInventory {
+            at: Instant::now(),
+            generation: self.relics_generation,
+            objects,
+        });
         let send_started = Instant::now();
         self.transport
             .send_messages(scan.to_chunks(self.relics_generation));
         let send_took = send_started.elapsed();
         if took + send_took >= SLOW_RELICS {
             (self.log)(&format!(
-                "relics: scan took {} ms (table read {} ms, objects read {} ms, {} reads, chunk send {} ms)",
+                "relics: scan took {} ms (table read {} ms, objects read {} ms, {} reads, chunk send {} ms) ({})",
                 took.as_millis(),
                 timings.table.as_millis(),
                 timings.objects.as_millis(),
                 timings.reads,
-                send_took.as_millis()
+                send_took.as_millis(),
+                stats.describe()
             ));
         }
         if let Some(at) = self.relics_requested_at.take() {
@@ -1598,23 +1779,34 @@ impl<R: crate::screen::AddressSpace, T: Transport> Driver<R, T> {
 // Real memory access (Windows)
 // ---------------------------------------------------------------------------
 
-/// Reads the current process with `VirtualQuery` validation.
+/// Reads the current process. Every region touched is checked with
+/// `VirtualQuery` (committed, readable, not a guard page); the verdicts are
+/// kept in a small [`RegionCache`] until [`MemoryReader::reset`], so a scan
+/// that touches thousands of objects in the same heap region asks Windows
+/// once. Copies use `ReadProcessMemory`.
 #[cfg(windows)]
-#[derive(Debug, Default, Clone, Copy)]
-pub struct ProcessReader;
+#[derive(Debug, Default)]
+pub struct ProcessReader {
+    cache: std::cell::RefCell<RegionCache>,
+    stats: std::cell::Cell<ReaderStats>,
+}
 
 #[cfg(windows)]
-impl MemoryReader for ProcessReader {
-    fn read(&self, addr: u64, buf: &mut [u8]) -> bool {
+impl ProcessReader {
+    /// A reader with an empty cache.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// One `VirtualQuery` verdict for the region holding `addr`, timed.
+    fn query(&self, addr: u64) -> Option<Region> {
         use std::ffi::c_void;
         use std::mem::{size_of, zeroed};
-        use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
             PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
             VirtualQuery,
         };
-        use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
         const READABLE: u32 = PAGE_READONLY
             | PAGE_READWRITE
@@ -1622,6 +1814,42 @@ impl MemoryReader for ProcessReader {
             | PAGE_EXECUTE_READ
             | PAGE_EXECUTE_READWRITE
             | PAGE_EXECUTE_WRITECOPY;
+        // SAFETY: `info` is a plain-old-data out parameter of the size
+        // passed; VirtualQuery only reads the address space description.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { zeroed() };
+        let started = Instant::now();
+        let got = unsafe {
+            VirtualQuery(
+                addr as usize as *const c_void,
+                &mut info,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        let mut s = self.stats.get();
+        s.vq_calls += 1;
+        s.vq_nanos += started.elapsed().as_nanos() as u64;
+        self.stats.set(s);
+        if got == 0 {
+            return None;
+        }
+        let base = info.BaseAddress as usize as u64;
+        Some(Region {
+            base,
+            end: base.saturating_add(info.RegionSize as u64),
+            ok: info.State == MEM_COMMIT
+                && info.Protect & READABLE != 0
+                && info.Protect & PAGE_GUARD == 0,
+        })
+    }
+}
+
+#[cfg(windows)]
+impl MemoryReader for ProcessReader {
+    fn read(&self, addr: u64, buf: &mut [u8]) -> bool {
+        use std::ffi::c_void;
+        use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
         if buf.is_empty() {
             return true;
         }
@@ -1631,33 +1859,15 @@ impl MemoryReader for ProcessReader {
         if addr < MIN_PTR || end > MAX_PTR {
             return false;
         }
-        let mut cur = addr;
-        while cur < end {
-            // SAFETY: `info` is a plain-old-data out parameter of the size
-            // passed; VirtualQuery only reads the address space description.
-            let mut info: MEMORY_BASIC_INFORMATION = unsafe { zeroed() };
-            let got = unsafe {
-                VirtualQuery(
-                    cur as usize as *const c_void,
-                    &mut info,
-                    size_of::<MEMORY_BASIC_INFORMATION>(),
-                )
-            };
-            if got == 0
-                || info.State != MEM_COMMIT
-                || info.Protect & READABLE == 0
-                || info.Protect & PAGE_GUARD != 0
-            {
-                return false;
-            }
-            let region_end =
-                (info.BaseAddress as usize as u64).saturating_add(info.RegionSize as u64);
-            if region_end <= cur {
-                return false;
-            }
-            cur = region_end;
+        if !self
+            .cache
+            .borrow_mut()
+            .check(addr, end, |at| self.query(at))
+        {
+            return false;
         }
         let mut read = 0usize;
+        let started = Instant::now();
         // SAFETY: the range was just verified committed and readable;
         // ReadProcessMemory on the own process returns an error instead of
         // faulting should the pages vanish in between, and `buf` is valid for
@@ -1671,7 +1881,24 @@ impl MemoryReader for ProcessReader {
                 &mut read,
             )
         };
-        ok != 0 && read == buf.len()
+        let mut s = self.stats.get();
+        s.rpm_calls += 1;
+        s.rpm_nanos += started.elapsed().as_nanos() as u64;
+        self.stats.set(s);
+        let ok = ok != 0 && read == buf.len();
+        if !ok {
+            // The cached verdict was wrong (the pages changed): forget it.
+            self.cache.borrow_mut().forget(addr, end);
+        }
+        ok
+    }
+
+    fn reset(&self) {
+        self.cache.borrow_mut().clear();
+    }
+
+    fn stats(&self) -> ReaderStats {
+        self.stats.get()
     }
 }
 
@@ -1691,7 +1918,7 @@ pub fn spawn<T: Transport + Send + 'static>(transport: T) {
     let spawned = std::thread::Builder::new()
         .name("nr-probe".into())
         .spawn(move || {
-            let mut driver = Driver::new(ProcessReader, transport, base, crate::log::info)
+            let mut driver = Driver::new(ProcessReader::new(), transport, base, crate::log::info)
                 .with_writer(Box::new(crate::apply::ProcessWriter));
             loop {
                 driver.tick(Instant::now());
@@ -2968,9 +3195,101 @@ mod tests {
     #[test]
     fn relic_scan_reports_timings_and_read_count() {
         let m = Mem::new();
-        let (snap, timings) = crate::gaitem::scan_timed(&m, 0, 0x1000);
+        let (snap, timings, _) = crate::gaitem::scan_located(&m, 0, 0x1000);
         assert!(!snap.notes.is_empty());
         assert_eq!(timings.reads, 1, "only the global was tried");
         assert_eq!(timings.objects, Duration::ZERO);
+    }
+
+    fn region(base: u64, end: u64, ok: bool) -> Region {
+        Region { base, end, ok }
+    }
+
+    #[test]
+    fn the_region_cache_asks_once_per_region_and_refuses_unreadable_ones() {
+        let mut c = RegionCache::default();
+        let mut asked = Vec::new();
+        let mut q = |at: u64| {
+            asked.push(at);
+            Some(match at {
+                0x1000..0x9000 => region(0x1000, 0x9000, true),
+                0x9000..0xA000 => region(0x9000, 0xA000, false),
+                _ => return None,
+            })
+        };
+        assert!(c.check(0x2000, 0x2010, &mut q));
+        assert!(c.check(0x3000, 0x8FFF, &mut q));
+        assert!(c.check(0x1000, 0x9000, &mut q));
+        // A read crossing into a guard/uncommitted region is refused, and so
+        // is every later one touching it, without a new query.
+        assert!(!c.check(0x8FF0, 0x9010, &mut q));
+        assert!(!c.check(0x9100, 0x9108, &mut q));
+        // An address the query cannot describe is refused and not cached.
+        assert!(!c.check(0xB000, 0xB008, &mut q));
+        assert!(!c.check(0xB000, 0xB008, &mut q));
+        assert_eq!(asked, [0x2000, 0x9000, 0xB000, 0xB000]);
+        assert_eq!(c.len(), 2);
+    }
+
+    #[test]
+    fn the_region_cache_never_trusts_more_than_the_query_reported() {
+        let mut c = RegionCache::default();
+        // The query returns a region that does not contain the address.
+        assert!(!c.check(0x5000, 0x5008, |_| Some(region(0x6000, 0x7000, true))));
+        assert!(c.is_empty());
+        // Only the reported span is covered; the next page asks again.
+        let mut asked = 0;
+        let mut q = |at: u64| {
+            asked += 1;
+            Some(region(at & !0xFFF, (at & !0xFFF) + 0x1000, true))
+        };
+        assert!(c.check(0x5000, 0x5FF8, &mut q));
+        assert!(c.check(0x5FF8, 0x6008, &mut q));
+        assert_eq!(asked, 2, "the second page needed its own query");
+    }
+
+    #[test]
+    fn the_region_cache_is_bounded_and_forgets_on_demand() {
+        let mut c = RegionCache::default();
+        let page = |at: u64| Some(region(at, at + 0x1000, true));
+        for i in 0..(REGION_CACHE_LEN as u64 + 10) {
+            assert!(c.check(i * 0x1000 + 0x1_0000, i * 0x1000 + 0x1_0008, page));
+        }
+        assert_eq!(c.len(), REGION_CACHE_LEN);
+        let asked = Cell::new(0);
+        let mut q = |at: u64| {
+            asked.set(asked.get() + 1);
+            page(at & !0xFFF)
+        };
+        // The newest is cached; forgetting it makes the next read ask again.
+        let last = (REGION_CACHE_LEN as u64 + 9) * 0x1000 + 0x1_0000;
+        assert!(c.check(last, last + 8, &mut q));
+        assert_eq!(asked.get(), 0);
+        c.forget(last, last + 8);
+        assert!(c.check(last, last + 8, &mut q));
+        assert_eq!(asked.get(), 1);
+        c.clear();
+        assert!(c.is_empty());
+    }
+
+    #[test]
+    fn reader_stats_subtract_and_print_the_log_shape() {
+        let a = ReaderStats {
+            vq_calls: 10,
+            vq_nanos: 5_000_000,
+            rpm_calls: 30,
+            rpm_nanos: 2_500_000,
+        };
+        let b = ReaderStats {
+            vq_calls: 4,
+            vq_nanos: 1_000_000,
+            rpm_calls: 10,
+            rpm_nanos: 500_000,
+        };
+        assert_eq!(
+            a.since(b).describe(),
+            "vq 6 calls 4.0 ms, rpm 20 calls 2.0 ms"
+        );
+        assert_eq!(b.since(a), ReaderStats::default(), "never negative");
     }
 }

@@ -155,28 +155,59 @@ impl<F: Fn() -> bool> GameProbe for F {
     }
 }
 
-#[cfg(any(not(windows), test))]
 fn is_game_process(token: &str) -> bool {
     let base = token.rsplit(['/', '\\']).next().unwrap_or(token);
     GAME_PROCESSES.iter().any(|p| base.eq_ignore_ascii_case(p))
 }
 
+/// Image names of every running process, from one Toolhelp snapshot
+/// (`CreateToolhelp32Snapshot`, a few milliseconds; spawning `tasklist` took
+/// over a second on a loaded machine).
+#[cfg(windows)]
+pub fn process_image_names() -> std::io::Result<Vec<String>> {
+    use std::mem::{size_of, zeroed};
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+
+    // SAFETY: plain Toolhelp enumeration; the snapshot handle is closed on
+    // every path and `entry` is a plain-old-data out parameter whose size
+    // field is set as the API requires.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap.is_null() || snap as isize == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut entry: PROCESSENTRY32W = zeroed();
+        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        let mut names = Vec::new();
+        let mut more = Process32FirstW(snap, &mut entry) != 0;
+        while more {
+            let len = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            names.push(String::from_utf16_lossy(&entry.szExeFile[..len]));
+            more = Process32NextW(snap, &mut entry) != 0;
+        }
+        CloseHandle(snap);
+        Ok(names)
+    }
+}
+
 /// Whether a Nightreign process (`nightreign.exe`, `start_protected_game.exe`)
 /// is running. Linux: scans `/proc/*/comm` and `/proc/*/cmdline` (the game
 /// runs under Proton, where the Wine process keeps the `.exe` name). Windows:
-/// parses `tasklist`. Other systems: `false`.
+/// a Toolhelp process snapshot ([`process_image_names`]). Other systems:
+/// `false`.
 pub fn game_running() -> bool {
     #[cfg(windows)]
     {
-        std::process::Command::new("tasklist")
-            .args(["/FO", "CSV", "/NH"])
-            .output()
-            .map(|o| {
-                String::from_utf8_lossy(&o.stdout)
-                    .to_ascii_lowercase()
-                    .lines()
-                    .any(|l| GAME_PROCESSES.iter().any(|p| l.contains(p)))
-            })
+        process_image_names()
+            .map(|names| names.iter().any(|n| is_game_process(n)))
             .unwrap_or(false)
     }
     #[cfg(not(windows))]

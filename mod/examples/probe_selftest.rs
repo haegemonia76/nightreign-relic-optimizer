@@ -41,7 +41,7 @@ fn main() {
             failed += 1;
         }
     };
-    let r = ProcessReader;
+    let r = ProcessReader::new();
 
     // Fake world on the heap (u64 vectors keep 8-byte alignment).
     let mut slot = vec![0u64; 1];

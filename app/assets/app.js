@@ -766,12 +766,42 @@ async function applyInGame(build, hero, btn, out) {
       refreshState(true);
       return;
     }
-    say("error", e.code === "mod_timeout"
-      ? `${e.message[0].toUpperCase()}${e.message.slice(1)}. The mod may be busy scanning relics, and ${dry ? "this check" : "the request"} may still be handled when it is free. ${dry ? "" : "Look at the game before applying again."}${tail}`
-      : `${e.message} Nothing was applied.${tail}`);
+    if (e.code === "mod_timeout") {
+      say("error", `${e.message[0].toUpperCase()}${e.message.slice(1)}. The mod may be busy scanning relics. Waiting up to 2 minutes for its answer...${dry ? "" : " Look at the game before applying again."}${tail}`);
+      const late = await lateAnswer();
+      say(late && late.ok ? "ok" : "error", `${lateAnswerText(late, dry ? "dry run" : "apply")}${tail}`);
+      refreshState(true);
+    } else {
+      say("error", `${e.message} Nothing was applied.${tail}`);
+    }
   } finally {
     updateGameButtons();
   }
+}
+
+// After a mod_timeout the mod may still answer. Asks the app for that late
+// answer every 2 s for up to 120 s; resolves with `{state: "answered", ...}`
+// or null when none came.
+async function lateAnswer() {
+  const end = Date.now() + 120000;
+  while (Date.now() < end) {
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    let v;
+    try { v = await api("/api/mod/last-apply"); } catch (e) { return null; }
+    if (v.state === "answered") return v;
+    if (v.state === "none") return null;
+  }
+  return null;
+}
+
+// What the user reads once the late answer (or its absence) is known.
+function lateAnswerText(late, what) {
+  if (!late) return "The mod did not answer within 2 minutes. Look at the game before trying again.";
+  const secs = fmt((late.answered_after_ms || 0) / 1000);
+  if (!late.ok) return `The mod answered after ${secs} s: refused: ${late.error || "unknown"}.`;
+  if (what === "dry run") return `The mod answered after ${secs} s: dry run succeeded, nothing was written.`;
+  if (what === "undo") return `The mod answered after ${secs} s: restored the previous relics in the game.`;
+  return `The mod answered after ${secs} s: applied in the running game. Open the Relic Rites screen to check it.`;
 }
 
 async function undoInGame() {
@@ -791,9 +821,16 @@ async function undoInGame() {
     out.textContent = r.ok ? `Restored the previous relics in the game.${changesSentence(r, "Restored:")} The save file (.sl2 or .co2) was not modified.` : `Undo refused or failed: ${r.error || "unknown"}.`;
   } catch (e) {
     out.className = "game-result error";
-    out.textContent = e.code === "confirmation_required"
-      ? `Confirmation needed: ${e.message} Nothing was changed.`
-      : `${e.message} Nothing was changed.`;
+    if (e.code === "mod_timeout") {
+      out.textContent = `${e.message[0].toUpperCase()}${e.message.slice(1)}. Waiting up to 2 minutes for its answer...`;
+      const late = await lateAnswer();
+      out.className = `game-result ${late && late.ok ? "ok" : "error"}`;
+      out.textContent = lateAnswerText(late, "undo");
+    } else {
+      out.textContent = e.code === "confirmation_required"
+        ? `Confirmation needed: ${e.message} Nothing was changed.`
+        : `${e.message} Nothing was changed.`;
+    }
   } finally {
     await refreshState();
   }

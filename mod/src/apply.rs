@@ -245,6 +245,9 @@ pub struct ApplyEnv<'a, R, W> {
     pub guard_ok: bool,
     /// The build gate passed at start (always true where this runs).
     pub build_ok: bool,
+    /// Objects of the most recent relic scan, if any: only used to locate
+    /// the relics (see [`gaitem::Inventory::verify`]).
+    pub inventory: Option<gaitem::Inventory<'a>>,
     /// Log sink (`nr-mod.log`).
     pub log: &'a dyn Fn(&str),
 }
@@ -442,34 +445,52 @@ impl Applier {
             Ok(t) => t,
             Err(e) => return refuse(e, dry, pending),
         };
-        // 5. Every handle in the live inventory (scanned again now).
-        let inv = gaitem::scan(env.reader, env.base, env.gaitem_slot);
-        if inv.relics.is_empty() {
-            return refuse(
-                format!(
-                    "the relic inventory could not be read ({}); nothing is applied",
-                    inv.notes.join("; ")
-                ),
-                dry,
-                pending,
-            );
-        }
-        let known: HashSet<u32> = inv.relics.iter().map(|r| r.handle).collect();
-        let missing: Vec<String> = req
-            .relics
-            .iter()
-            .filter(|&&h| h != 0 && !known.contains(&h))
-            .map(|h| format!("{h:#010x}"))
-            .collect();
-        if !missing.is_empty() {
-            return refuse(
-                format!(
-                    "relic handle(s) {} are not in the game's inventory (refresh the probe and translate again)",
-                    missing.join(", ")
-                ),
-                dry,
-                pending,
-            );
+        // 5. Every handle in the live inventory. The objects of a recent scan
+        // are enough to locate them when each is re-read and still matches;
+        // otherwise the whole inventory is scanned again.
+        let wanted: Vec<u32> = req.relics.iter().copied().filter(|&h| h != 0).collect();
+        let reused = env
+            .inventory
+            .map(|inv| (inv, inv.verify(env.reader, env.base, &wanted)));
+        match reused {
+            Some((inv, Ok(()))) => (env.log)(&format!(
+                "apply: relics located from the scan of generation {} ({} ms old), {} verified",
+                inv.generation,
+                inv.age.as_millis(),
+                wanted.len()
+            )),
+            other => {
+                if let Some((_, Err(why))) = other {
+                    (env.log)(&format!("apply: scanning the inventory again: {why}"));
+                }
+                let inv = gaitem::scan(env.reader, env.base, env.gaitem_slot);
+                if inv.relics.is_empty() {
+                    return refuse(
+                        format!(
+                            "the relic inventory could not be read ({}); nothing is applied",
+                            inv.notes.join("; ")
+                        ),
+                        dry,
+                        pending,
+                    );
+                }
+                let known: HashSet<u32> = inv.relics.iter().map(|r| r.handle).collect();
+                let missing: Vec<String> = wanted
+                    .iter()
+                    .filter(|h| !known.contains(h))
+                    .map(|h| format!("{h:#010x}"))
+                    .collect();
+                if !missing.is_empty() {
+                    return refuse(
+                        format!(
+                            "relic handle(s) {} are not in the game's inventory (refresh the probe and translate again)",
+                            missing.join(", ")
+                        ),
+                        dry,
+                        pending,
+                    );
+                }
+            }
         }
         // 6. The current state, read before anything else.
         let Some(old) = read_vessel_state(env.reader, &target) else {
@@ -695,10 +716,15 @@ mod tests {
         fail_write_at: RefCell<Option<usize>>,
         /// Writes that report success but store nothing (for the read-back check).
         lie: RefCell<bool>,
+        /// Reads of the size of the whole item table (one per inventory scan).
+        table_reads: RefCell<u32>,
     }
 
     impl MemoryReader for Space {
         fn read(&self, addr: u64, buf: &mut [u8]) -> bool {
+            if buf.len() == gaitem::TABLE_SLOTS * 8 {
+                *self.table_reads.borrow_mut() += 1;
+            }
             let regions = self.regions.borrow();
             let Some((&start, data)) = regions.range(..=addr).next_back() else {
                 return false;
@@ -746,6 +772,7 @@ mod tests {
                 writes: RefCell::new(Vec::new()),
                 fail_write_at: RefCell::new(None),
                 lie: RefCell::new(false),
+                table_reads: RefCell::new(0),
             }
         }
         fn alloc(&self, len: usize) -> u64 {
@@ -913,6 +940,7 @@ mod tests {
                 gaitem_slot: self.w.gaitem_slot,
                 guard_ok: true,
                 build_ok: true,
+                inventory: None,
                 log: logf,
             }
         }
@@ -1232,5 +1260,101 @@ mod tests {
             (0x2000 + 0x2C, FieldKind::CurrentVessel)
         );
         assert!(RefuseWriter.write_u32(c, 1).is_err());
+    }
+
+    fn located(fx: &Fx) -> Vec<gaitem::Located> {
+        gaitem::scan_located(&fx.w.s, BASE, fx.w.gaitem_slot).2
+    }
+
+    /// Applies `r` with the inventory of an earlier scan (`objects`, `age`) in
+    /// the environment; returns the outcome and the table reads it cost.
+    fn apply_reusing(
+        fx: &Fx,
+        inv: Option<(&[gaitem::Located], std::time::Duration)>,
+        r: &ApplyRequest,
+    ) -> (Outcome, u32) {
+        let logf = |_: &str| {};
+        let mut env = fx.env(&logf);
+        env.inventory = inv.map(|(objects, age)| gaitem::Inventory {
+            objects,
+            age,
+            generation: 7,
+        });
+        *fx.w.s.table_reads.borrow_mut() = 0;
+        let out = Applier::new().apply(&env, r);
+        let reads = *fx.w.s.table_reads.borrow();
+        (out, reads)
+    }
+
+    const FRESH: std::time::Duration = std::time::Duration::from_secs(5);
+
+    #[test]
+    fn a_fresh_inventory_locates_the_relics_without_scanning_the_table() {
+        let r = req(4, 4000, [R2, R3, 0, R4, 0, 0], true);
+        let fx = Fx::new(true, &[R1, R2, R3, R4]);
+        let objects = located(&fx);
+        let (reused, reads) = apply_reusing(&fx, Some((&objects, FRESH)), &r);
+        let (scanned, scan_reads) = apply_reusing(&fx, None, &r);
+        assert_eq!((reads, scan_reads), (0, 1));
+        assert!(reused.ok, "{reused:?}");
+        assert_eq!(reused, scanned, "same outcome as the scanning path");
+        // A real apply takes the same path and writes the same stores.
+        let real = ApplyRequest {
+            dry_run: false,
+            ..r
+        };
+        let (out, reads) = apply_reusing(&fx, Some((&objects, FRESH)), &real);
+        assert_eq!(reads, 0);
+        assert!(out.ok && !out.dry_run, "{out:?}");
+        assert_eq!(fx.w.s.writes.borrow().len(), 7);
+    }
+
+    #[test]
+    fn a_stale_or_missing_inventory_means_a_full_scan() {
+        let r = req(4, 4000, [R2, R3, 0, 0, 0, 0], true);
+        let fx = Fx::new(true, &[R1, R2, R3, R4]);
+        let objects = located(&fx);
+        let (want, _) = apply_reusing(&fx, None, &r);
+        let stale = gaitem::INVENTORY_MAX_AGE + std::time::Duration::from_secs(1);
+        let (out, reads) = apply_reusing(&fx, Some((&objects, stale)), &r);
+        assert_eq!((out, reads), (want.clone(), 1));
+        // A relic the old scan did not know (it appeared since).
+        let without_r3: Vec<_> = objects.iter().copied().filter(|l| l.handle != R3).collect();
+        let (out, reads) = apply_reusing(&fx, Some((&without_r3, FRESH)), &r);
+        assert_eq!((out, reads), (want.clone(), 1));
+        // An empty earlier scan.
+        let (out, reads) = apply_reusing(&fx, Some((&[], FRESH)), &r);
+        assert_eq!((out, reads), (want, 1));
+    }
+
+    #[test]
+    fn a_changed_object_means_a_full_scan_and_the_scan_decides() {
+        let r = req(4, 4000, [R2, R3, 0, 0, 0, 0], true);
+        let fx = Fx::new(true, &[R1, R2, R3, R4]);
+        let (want, _) = apply_reusing(&fx, None, &r);
+        // The remembered address of R2 now holds R3's object: handle mismatch.
+        let mut objects = located(&fx);
+        let r3_addr = objects.iter().find(|l| l.handle == R3).unwrap().addr;
+        objects.iter_mut().find(|l| l.handle == R2).unwrap().addr = r3_addr;
+        let (out, reads) = apply_reusing(&fx, Some((&objects, FRESH)), &r);
+        assert_eq!((out, reads), (want.clone(), 1));
+        // The object was freed and reused: vtable no longer a relic's.
+        let objects = located(&fx);
+        let r2_addr = objects.iter().find(|l| l.handle == R2).unwrap().addr;
+        fx.w.s.put64(r2_addr, 0x1234_5670);
+        let (out, reads) = apply_reusing(&fx, Some((&objects, FRESH)), &r);
+        assert_eq!(reads, 1);
+        assert!(
+            !out.ok && out.error.unwrap().contains("not in the game's inventory"),
+            "the full scan no longer finds R2"
+        );
+        // The handle in the object changed: also refused by the scan.
+        let fx = Fx::new(true, &[R1, R2, R3, R4]);
+        let objects = located(&fx);
+        let r2_addr = objects.iter().find(|l| l.handle == R2).unwrap().addr;
+        fx.w.s.put32(r2_addr + 8, 0xC080_0999);
+        let (out, reads) = apply_reusing(&fx, Some((&objects, FRESH)), &r);
+        assert_eq!(reads, 1);
+        assert!(!out.ok, "{out:?}");
     }
 }

@@ -19,6 +19,7 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use nr_core::save::profile::Ownership;
@@ -35,6 +36,7 @@ use crate::applog;
 use crate::eac::{EacState, eac_running};
 use crate::modlink::{ApplyOutcome, ModLink};
 use crate::probe_api::handle_map::Translation;
+use crate::ttl::CachedCheck;
 
 /// How long `POST /api/mod/apply` waits for the mod's answer.
 pub const DEFAULT_APPLY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -56,6 +58,22 @@ pub struct ModIntegration {
     /// directory); `None` when there is no config directory, which means it
     /// can never be given.
     pub ack_path: Option<PathBuf>,
+    /// The last [`ModIntegration::eac`] answer, reused for a few seconds by
+    /// `/api/state`; a real apply or undo always asks afresh.
+    pub eac_cache: CachedCheck<EacState>,
+    /// The most recent apply or undo sent to the mod, so an answer that comes
+    /// after the app stopped waiting is still reported.
+    last_apply: Mutex<Option<LastApply>>,
+}
+
+/// The most recent apply or undo request and, once it came, its answer.
+struct LastApply {
+    request_id: u64,
+    kind: &'static str,
+    dry_run: bool,
+    sent: Instant,
+    /// The mod's answer and how long it took.
+    answer: Option<(ApplyOutcome, u64)>,
 }
 
 impl Default for ModIntegration {
@@ -67,6 +85,8 @@ impl Default for ModIntegration {
             eac: Box::new(eac_running),
             apply_timeout: DEFAULT_APPLY_TIMEOUT,
             ack_path: None,
+            eac_cache: CachedCheck::new(),
+            last_apply: Mutex::new(None),
         }
     }
 }
@@ -188,7 +208,7 @@ impl AppState {
     pub fn mod_json(&self) -> Value {
         let m = &self.modlink;
         let state = m.link.as_ref().map(ModLink::state).unwrap_or_default();
-        let eac = (m.eac)();
+        let eac = m.eac_cache.get(|| (m.eac)());
         let status = if m.link.is_none() {
             "unavailable"
         } else if matches!(eac, EacState::Running { .. }) {
@@ -341,7 +361,7 @@ impl AppState {
     /// Refuses under Easy Anti-Cheat. An unreadable process list refuses a
     /// real write (`writes`) and only warns for a dry run.
     fn check_eac(&self, writes: bool, warnings: &mut Vec<String>) -> Result<(), ApiError> {
-        match (self.modlink.eac)() {
+        match self.modlink.eac_cache.fresh(|| (self.modlink.eac)()) {
             EacState::NotRunning => Ok(()),
             EacState::Running { .. } => Err(ApiError::new(
                 403,
@@ -607,7 +627,7 @@ impl AppState {
                 !dry_run,
             )
             .map_err(|e| ApiError::new(409, "mod_not_connected", e.to_string()))?;
-        let outcome = self.wait_outcome(link, request_id)?;
+        let outcome = self.wait_outcome(link, request_id, "apply", dry_run)?;
         let mut v = self.outcome_json(&outcome, request_id);
         v["dry_run"] = json!(dry_run);
         v["hero"] = hero_json(Some(hero.hero_type()));
@@ -643,27 +663,118 @@ impl AppState {
         let request_id = link
             .send_undo(true)
             .map_err(|e| ApiError::new(409, "mod_not_connected", e.to_string()))?;
-        let outcome = self.wait_outcome(link, request_id)?;
+        let outcome = self.wait_outcome(link, request_id, "undo", false)?;
         Ok(self.outcome_json(&outcome, request_id))
     }
 
-    fn wait_outcome(&self, link: &ModLink, request_id: u64) -> Result<ApplyOutcome, ApiError> {
+    fn last_apply_slot(&self) -> std::sync::MutexGuard<'_, Option<LastApply>> {
+        self.modlink
+            .last_apply
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn wait_outcome(
+        &self,
+        link: &ModLink,
+        request_id: u64,
+        kind: &'static str,
+        dry_run: bool,
+    ) -> Result<ApplyOutcome, ApiError> {
         let timeout = self.modlink.apply_timeout;
         let started = Instant::now();
-        link.wait_apply_result(request_id, timeout).ok_or_else(|| {
-            applog::warn(&format!(
-                "mod: mod_timeout, request id={request_id} got no answer within {} ms \
-                 (limit {} s); the mod may still be busy",
-                started.elapsed().as_millis(),
-                timeout.as_secs_f32()
-            ));
-            ApiError::new(
-                504,
-                "mod_timeout",
-                format!("the mod did not answer within {} s", timeout.as_secs_f32()),
-            )
-        })
+        *self.last_apply_slot() = Some(LastApply {
+            request_id,
+            kind,
+            dry_run,
+            sent: started,
+            answer: None,
+        });
+        match link.wait_apply_result(request_id, timeout) {
+            Some(outcome) => {
+                if let Some(last) = self.last_apply_slot().as_mut()
+                    && last.request_id == request_id
+                {
+                    last.answer = Some((outcome.clone(), started.elapsed().as_millis() as u64));
+                }
+                Ok(outcome)
+            }
+            None => {
+                applog::warn(&format!(
+                    "mod: mod_timeout, request id={request_id} got no answer within {} ms \
+                     (limit {} s); the request may still be processed, a late answer is \
+                     kept for /api/mod/last-apply",
+                    started.elapsed().as_millis(),
+                    timeout.as_secs_f32()
+                ));
+                Err(ApiError::new(
+                    504,
+                    "mod_timeout",
+                    format!(
+                        "the mod did not answer within {} s; the request may still be processed",
+                        timeout.as_secs_f32()
+                    ),
+                ))
+            }
+        }
     }
+
+    /// `GET /api/mod/last-apply`: the outcome of the most recent apply or
+    /// undo, including one the mod answered after the app stopped waiting.
+    /// `{request_id, kind, state: pending|answered|none, ok, error, dry_run,
+    /// undo_available, answered_after_ms}`. `pending` means the mod has not
+    /// answered yet; `none` means nothing was sent (or the request is no
+    /// longer tracked, for example after the link restarted).
+    pub fn mod_last_apply(&self) -> Result<Value, ApiError> {
+        let mut slot = self.last_apply_slot();
+        let Some(last) = slot.as_mut() else {
+            return Ok(last_apply_json(None, "none"));
+        };
+        if last.answer.is_none()
+            && let Some(link) = &self.modlink.link
+            && let Some((outcome, at)) = link.take_apply_answer(last.request_id)
+        {
+            let after = at.saturating_duration_since(last.sent).as_millis() as u64;
+            applog::info(&format!(
+                "mod: late answer to {} id={} after {after} ms: ok={}{}",
+                last.kind,
+                last.request_id,
+                outcome.ok,
+                outcome
+                    .error
+                    .as_deref()
+                    .map_or_else(String::new, |e| format!(", error: {e}"))
+            ));
+            last.answer = Some((outcome, after));
+        }
+        let state = if last.answer.is_some() {
+            "answered"
+        } else if self
+            .modlink
+            .link
+            .as_ref()
+            .is_some_and(|l| l.apply_pending(last.request_id))
+        {
+            "pending"
+        } else {
+            "none"
+        };
+        Ok(last_apply_json(Some(last), state))
+    }
+}
+
+fn last_apply_json(last: Option<&LastApply>, state: &str) -> Value {
+    let answer = last.and_then(|l| l.answer.as_ref());
+    json!({
+        "request_id": last.filter(|_| state != "none").map(|l| l.request_id),
+        "kind": last.filter(|_| state != "none").map(|l| l.kind),
+        "state": state,
+        "ok": answer.map(|(o, _)| o.ok),
+        "error": answer.and_then(|(o, _)| o.error.clone()),
+        "dry_run": last.filter(|_| state != "none").map(|l| l.dry_run),
+        "undo_available": answer.map(|(o, _)| o.undo_available),
+        "answered_after_ms": answer.map(|(_, ms)| *ms),
+    })
 }
 
 #[cfg(test)]
@@ -773,6 +884,8 @@ mod tests {
         Silent,
         /// Answers `ok: false` with this error.
         Fail(&'static str),
+        /// Answers like `Ok`, but only after this long.
+        Late(Duration),
         /// Answers with a plan (and keeps an undo snapshot after a real apply).
         Ok,
     }
@@ -836,6 +949,9 @@ mod tests {
                                 } else {
                                     None
                                 };
+                                if let Reply::Late(d) = reply {
+                                    std::thread::sleep(d);
+                                }
                                 if fail.is_none() && !dry_run {
                                     pending = true;
                                 }
@@ -1297,6 +1413,68 @@ mod tests {
         assert_eq!((e.status, e.code), (504, "mod_timeout"));
         assert!(e.message.contains("did not answer"));
         assert_eq!(st.mod_undo().unwrap_err().code, "mod_timeout");
+    }
+
+    #[test]
+    fn a_late_answer_is_kept_and_reported_by_last_apply() {
+        let (st, _d) = app(EacState::NotRunning, Duration::from_millis(100));
+        let fake = FakeMod::start(&st, Reply::Late(Duration::from_millis(600)));
+        fake.report(&st, Some(3), true);
+        confirm(&st);
+        assert_eq!(st.mod_last_apply().unwrap()["state"], "none");
+        let e = st.mod_apply(&good()).unwrap_err();
+        assert_eq!((e.status, e.code), (504, "mod_timeout"));
+        assert!(
+            e.message.contains("may still be processed"),
+            "{}",
+            e.message
+        );
+        assert!(!e.message.contains("Nothing was applied"));
+        // Right after the timeout the request is known and unanswered.
+        let pending = st.mod_last_apply().unwrap();
+        assert_eq!(pending["state"], "pending", "{pending}");
+        assert_eq!(
+            (pending["kind"].clone(), pending["dry_run"].clone()),
+            (json!("apply"), json!(true))
+        );
+        assert_eq!(pending["ok"], Value::Null);
+        // The answer arrives later and is exposed with how late it was.
+        let end = Instant::now() + Duration::from_secs(10);
+        let answered = loop {
+            let v = st.mod_last_apply().unwrap();
+            if v["state"] == "answered" {
+                break v;
+            }
+            assert!(Instant::now() < end, "never answered: {v}");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(answered["request_id"], pending["request_id"]);
+        assert_eq!(answered["ok"], true);
+        assert!(
+            answered["answered_after_ms"].as_u64().unwrap() >= 500,
+            "{answered}"
+        );
+        // Taking it did not lose it.
+        assert_eq!(st.mod_last_apply().unwrap()["state"], "answered");
+    }
+
+    #[test]
+    fn last_apply_follows_the_most_recent_request_and_a_fast_answer_is_stored() {
+        let (st, _d) = app(EacState::NotRunning, Duration::from_secs(2));
+        let fake = FakeMod::start(&st, Reply::Fail("nope"));
+        fake.report(&st, Some(3), true);
+        let v = st.mod_apply(&good()).unwrap();
+        assert_eq!(v["ok"], false);
+        let last = st.mod_last_apply().unwrap();
+        assert_eq!(
+            (
+                last["state"].clone(),
+                last["ok"].clone(),
+                last["error"].clone()
+            ),
+            (json!("answered"), json!(false), json!("nope"))
+        );
+        assert_eq!(last["request_id"], v["request_id"]);
     }
 
     #[test]

@@ -321,3 +321,144 @@ fn the_mod_connects_reports_and_answers_a_dry_run_apply() {
         ));
     });
 }
+
+/// The mod answers after the app's wait ran out: the HTTP answer is a 504 that
+/// says the request may still be processed, and `GET /api/mod/last-apply`
+/// reports the pending request and then the late answer with its delay. The
+/// app log is printed (`--nocapture`) to show the lines this leaves.
+#[test]
+fn a_late_answer_is_reported_by_last_apply_over_http() {
+    let dir = tempfile::tempdir().unwrap();
+    let log_path = dir.path().join(nr_app::applog::FILE_NAME);
+    nr_app::applog::init(Some(log_path.clone()));
+    let link_file = dir.path().join(nr_proto::LINK_FILE_NAME);
+    let (weights, _) = WeightProfile::builtin(None).unwrap();
+    let mut state = AppState::new(
+        Located::default(),
+        Ok(GameData {
+            regulation: Regulation::default(),
+            texts: Texts::default(),
+            values: EffectValues::build(&Regulation::default()),
+        }),
+        weights,
+        WeightsInfo::default(),
+        Box::new(|| false),
+    );
+    state.loaded = Some(LoadedSave::new(
+        "/does/not/exist/NR0000.co2".into(),
+        SaveKind::Co2,
+        None,
+        vec![LoadedProfile {
+            index: 0,
+            profile: profile(),
+        }],
+        vec![],
+    ));
+    let link = ModLink::start(ModLinkConfig::new(&link_file, "app-test")).unwrap();
+    state.modlink.attach(link, link_file.clone());
+    state.modlink.eac = Box::new(|| EacState::NotRunning);
+    // Shorter than the mod's answer below.
+    state.modlink.apply_timeout = Duration::from_millis(300);
+
+    let server = LocalServer::bind(0).unwrap();
+    let port = server.port();
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| server.serve(&mut state, &stop));
+        let _guard = StopOnDrop(&stop);
+        let mut cfg = LinkConfig::new(vec![link_file.clone()], "0.1.0-test", "1.03.3.0", "dead");
+        cfg.backoff_base = Duration::from_millis(10);
+        cfg.tick = Duration::from_millis(5);
+        let client = Link::start(cfg);
+        assert!(until(
+            || http(port, "GET", "/api/state", None).1["mod"]["connected"] == true
+        ));
+        client.send(ModMessage::Hero { hero_type: Some(3) });
+        client.send(ModMessage::Probe {
+            snapshot: nr_proto::ProbeSnapshot {
+                game_data_man_ok: true,
+                character_loaded: Some(true),
+                ..Default::default()
+            },
+        });
+        client.send(ModMessage::Relics {
+            generation: 1,
+            part: 0,
+            parts: 1,
+            relics: vec![],
+            slots_scanned: 0,
+            other_objects: 0,
+            notes: vec![],
+        });
+        assert!(until(|| {
+            let m = http(port, "GET", "/api/state", None).1["mod"].clone();
+            m["character_loaded"] == true
+        }));
+        let (_, none) = http(port, "GET", "/api/mod/last-apply", None);
+        assert_eq!(none["state"], "none");
+
+        // An empty build is a dry run the mod answers 700 ms after the 300 ms wait.
+        let build = json!({
+            "profile": 0, "hero": "ironeye", "vessel_id": 1000,
+            "relics": [0, 0, 0, 0, 0, 0], "dry_run": true,
+        });
+        let (status, timeout, id) = std::thread::scope(|inner| {
+            let post = inner.spawn(|| http(port, "POST", "/api/mod/apply", Some(&build)));
+            let id = loop {
+                if let Some(id) = client.poll().into_iter().find_map(|m| match m {
+                    AppMessage::Apply { request_id, .. } => Some(request_id),
+                    _ => None,
+                }) {
+                    break id;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            let (status, body) = post.join().unwrap();
+            (status, body, id)
+        });
+        assert_eq!(status, 504, "{timeout}");
+        assert_eq!(timeout["error"]["code"], "mod_timeout");
+        let message = timeout["error"]["message"].as_str().unwrap();
+        assert!(message.contains("may still be processed"), "{message}");
+        let (_, pending) = http(port, "GET", "/api/mod/last-apply", None);
+        assert_eq!(pending["state"], "pending");
+        assert_eq!(pending["request_id"], id);
+
+        std::thread::sleep(Duration::from_millis(700));
+        client.send(ModMessage::ApplyResult {
+            request_id: id,
+            ok: true,
+            error: None,
+            dry_run: true,
+            plan: None,
+            undo_available: false,
+        });
+        let mut answered = Value::Null;
+        assert!(until(|| {
+            answered = http(port, "GET", "/api/mod/last-apply", None).1;
+            answered["state"] == "answered"
+        }));
+        assert_eq!(
+            (answered["ok"].clone(), answered["dry_run"].clone()),
+            (json!(true), json!(true))
+        );
+        assert!(
+            answered["answered_after_ms"].as_u64().unwrap() >= 900,
+            "{answered}"
+        );
+        client.shutdown();
+    });
+    eprintln!("--- nr-app.log ---");
+    for line in std::fs::read_to_string(&log_path)
+        .unwrap_or_default()
+        .lines()
+    {
+        if line.contains("mod apply")
+            || line.contains("mod_timeout")
+            || line.contains("late answer")
+            || line.contains("mod link: answer")
+        {
+            eprintln!("{line}");
+        }
+    }
+}

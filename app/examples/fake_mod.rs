@@ -7,7 +7,7 @@
 //!
 //! ```sh
 //! cargo run -p nr-app --example fake_mod -- <link dir or nr-link.json> \
-//!     [--hero N] [--closed] [--answer ok|error|silent]
+//!     [--hero N] [--closed] [--answer ok|error|silent] [--delay-ms N]
 //! ```
 //!
 //! `--demo-screen` makes it answer the guided session's stack and object
@@ -23,7 +23,10 @@
 //! `--hero N` is the hero_type (1-10) the fake game shows (default 3),
 //! `--closed` reports the relic list as closed, `--answer` is how apply
 //! requests are answered (default `ok`; `silent` never answers, which makes
-//! the app time out). It never touches any file but reading the link file.
+//! the app time out). `--delay-ms N` waits N milliseconds before every
+//! answer: longer than the app's apply wait (30 s) it makes the app time out
+//! and then exercises `GET /api/mod/last-apply` and the UI's late-answer
+//! message (tests shorten the wait with `ModIntegration::apply_timeout`). It never touches any file but reading the link file.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -34,10 +37,11 @@ fn main() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     let target: PathBuf = args
         .next()
-        .ok_or("usage: fake_mod <link dir or nr-link.json> [--hero N] [--closed] [--answer ok|error|silent]")?
+        .ok_or("usage: fake_mod <link dir or nr-link.json> [--hero N] [--closed] [--answer ok|error|silent] [--delay-ms N]")?
         .into();
     let (mut hero, mut open, mut answer) = (3u8, true, "ok".to_owned());
     let (mut demo, mut requests, mut inventory) = (false, 0u64, false);
+    let mut delay = Duration::ZERO;
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--hero" => {
@@ -49,6 +53,13 @@ fn main() -> Result<(), String> {
             "--closed" => open = false,
             "--demo-screen" => demo = true,
             "--inventory" => inventory = true,
+            "--delay-ms" => {
+                delay = Duration::from_millis(
+                    args.next()
+                        .and_then(|v| v.parse().ok())
+                        .ok_or("--delay-ms needs a number")?,
+                );
+            }
             "--answer" => answer = args.next().ok_or("--answer needs a value")?,
             other => return Err(format!("unknown argument `{other}`")),
         }
@@ -167,6 +178,7 @@ fn main() -> Result<(), String> {
                     _ => None,
                 };
                 if let Some(error) = reply {
+                    std::thread::sleep(delay);
                     pending |= error.is_none() && !dry_run;
                     link.send(ModMessage::ApplyResult {
                         request_id,

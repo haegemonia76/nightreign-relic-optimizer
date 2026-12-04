@@ -187,6 +187,9 @@ pub struct AppState {
     pub loaded: Option<LoadedSave>,
     /// The link to the in-game mod and what the UI needs to show about it.
     pub modlink: ModIntegration,
+    /// The last `probe` answer for `/api/state`, reused for a few seconds.
+    /// Writing to a save asks the probe itself, never this cache.
+    pub game_running_cache: crate::ttl::CachedCheck<bool>,
 }
 
 /// Ownership of every vessel of the regulation in `profile`.
@@ -496,6 +499,7 @@ impl AppState {
             probe,
             loaded: None,
             modlink: ModIntegration::default(),
+            game_running_cache: crate::ttl::CachedCheck::new(),
         }
     }
 
@@ -534,7 +538,7 @@ impl AppState {
                 "error": self.data.as_ref().err(),
             },
             "saves": saves,
-            "game_running": self.probe.game_running(),
+            "game_running": self.game_running_cache.get(|| self.probe.game_running()),
             "weights": {
                 "path": self.weights_info.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
                 "user_file_loaded": self.weights_info.user_file_loaded,
