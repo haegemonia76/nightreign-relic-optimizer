@@ -210,20 +210,53 @@ fn state_load_builds_and_apply_on_a_temp_copy() {
             assert_eq!(status, 409, "{done}");
         }
 
-        // The .sl2 copy loads and optimises but can never be applied to.
+        // The .sl2 copy loads and optimises; editing it needs the explicit,
+        // per-request risk acceptance.
         let (status, l) = http(port, "POST", "/api/load", Some(&json!({"path": sl2})), None);
         assert_eq!(status, 200, "{l}");
-        assert_eq!(l["writable"], false);
+        assert_eq!(l["needs_risk_acceptance"], true);
         let (status, b) = http(port, "GET", &q, None, None);
         assert_eq!(status, 200);
         assert!(!b["results"][0]["builds"].as_array().unwrap().is_empty());
         let apply_sl2 = json!({
             "path": sl2, "profile": index, "hero": hero,
-            "vessel_id": top["vessel_id"], "relics": top["handles"], "name": "NR e2e",
+            "vessel_id": top["vessel_id"], "relics": top["handles"], "name": "NR e2e sl2",
         });
         let (status, e) = http(port, "POST", "/api/apply", Some(&apply_sl2), None);
-        assert_eq!(status, 403);
-        assert_eq!(e["error"]["code"], "sl2_read_only");
+        assert_eq!(status, 409);
+        assert_eq!(e["error"]["code"], "risk_acceptance_required");
+        assert_eq!(
+            e["error"]["message"],
+            "Editing the .sl2 needs your explicit acceptance of the ban risk."
+        );
         assert_eq!(fs::read(&sl2).unwrap(), original);
+        let mut declined = apply_sl2.clone();
+        declined["accept_ban_risk"] = json!(false);
+        let (status, _) = http(port, "POST", "/api/apply", Some(&declined), None);
+        assert_eq!(status, 409);
+        assert_eq!(fs::read(&sl2).unwrap(), original);
+
+        let mut accepted = apply_sl2.clone();
+        accepted["accept_ban_risk"] = json!(true);
+        let (status, done) = http(port, "POST", "/api/apply", Some(&accepted), None);
+        if first_profile_of(&sl2).free_preset_slots().next().is_some() {
+            assert_eq!(status, 200, "{done}");
+            let backup = PathBuf::from(done["backup"].as_str().unwrap());
+            assert!(backup.to_string_lossy().contains("NR0000.sl2.bak-"));
+            assert_eq!(fs::read(backup).unwrap(), original);
+            let after = first_profile_of(&sl2);
+            assert!(
+                after
+                    .presets
+                    .iter()
+                    .any(|p| p.valid && p.name == "NR e2e sl2")
+            );
+            // The acceptance was not remembered: the next request is refused.
+            let (status, e) = http(port, "POST", "/api/apply", Some(&apply_sl2), None);
+            assert_eq!(status, 409);
+            assert_eq!(e["error"]["code"], "risk_acceptance_required");
+        } else {
+            assert_eq!(status, 409, "{done}");
+        }
     });
 }

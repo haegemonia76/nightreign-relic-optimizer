@@ -246,3 +246,7 @@ code { background: var(--bg); padding: 1px 4px; border-radius: 3px; font-size: .
   .lo-head .seg button { flex: 1; }
   .lo-grid { grid-template-columns: minmax(0, 1fr); }
 }
+#risk-dialog { max-width: min(560px, calc(100vw - 32px)); }
+#risk-dialog .buttons { display: flex; gap: 8px; justify-content: flex-end; }
+#risk-dialog .check { margin: 12px 0; }
+#risk-dialog button:disabled { opacity: .5; cursor: not-allowed; }

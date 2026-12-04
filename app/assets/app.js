@@ -99,9 +99,6 @@ function renderBanners() {
   if (S.loadError) box.append(banner("error", `Save unreadable: ${S.loadError}`));
   const l = S.loaded;
   if (l) {
-    if (!l.writable) {
-      box.append(banner("warn", "This is an .sl2 file: it is read-only. You can see proposals, but Apply is disabled. Use the Seamless Co-op .co2 save to add presets."));
-    }
     if (l.profiles.length === 0) {
       box.append(banner("warn", "This save has no populated profile."));
     }
@@ -119,11 +116,17 @@ function renderSaves() {
   for (const s of S.state.saves) {
     const id = s.steam_id ? `Steam ${shortSteamId(String(s.steam_id))}` : "Steam ?";
     const day = s.modified ? new Date(s.modified * 1000).toLocaleDateString() : "unknown date";
-    const label = `${s.kind.toUpperCase()}${s.writable ? "" : " (read-only)"} \u00b7 ${id} \u00b7 ${day}`;
+    const label = `${s.kind.toUpperCase()}${s.needs_risk_acceptance ? " (online)" : ""} \u00b7 ${id} \u00b7 ${day}`;
     sel.append(el("option", { value: s.path, text: label, title: s.path }));
   }
-  sel.onchange = () => { $("save-path").value = sel.value; };
+  sel.onchange = () => { $("save-path").value = sel.value; updateSaveNote(); };
   if (S.state.saves.length) $("save-path").value = sel.value;
+  updateSaveNote();
+}
+
+// Grey warning under the save selector while an online save (.sl2) is chosen.
+function updateSaveNote() {
+  $("save-note").hidden = !/\.sl2$/i.test(chosenPath());
 }
 
 function chosenPath() {
@@ -139,6 +142,7 @@ async function loadSave(keepSelection) {
     return;
   }
   const prev = { profile: S.profile, hero: S.hero };
+  updateSaveNote();
   S.buildToken++;
   S.notice = null;
   try {
@@ -320,9 +324,7 @@ function renderBuilds() {
   S.current = { build, hero: data.hero };
   box.append(card(build));
   $("legend").replaceChildren(legend(data.colour_legend || []));
-  const writable = S.loaded && S.loaded.writable;
-  $("preset-btn").disabled = !writable;
-  $("preset-btn").title = writable ? "" : "Read-only save (.sl2): builds can only be added to .co2";
+  $("preset-btn").disabled = !(S.loaded && S.loaded.writable);
   updateGameButtons();
 }
 
@@ -424,39 +426,59 @@ async function openApply(build, hero) {
   }
   S.pending = { build, hero };
   const obj = S.objective.slice(0, 3);
-  $("preset-name").value = `NR ${hero.name} ${obj}${build.rank}`.slice(0, 18);
-  $("apply-summary").textContent =
+  const online = !!S.loaded.needs_risk_acceptance;
+  const prefix = online ? "risk" : "apply";
+  $(`${prefix}-name`).value = `NR ${hero.name} ${obj}${build.rank}`.slice(0, 18);
+  $(`${prefix}-summary`).textContent =
     `${hero.name}, ${build.vessel_label}, score ${fmt(build.score)}, in profile ${S.profile + 1} of ${S.loaded.path}`;
-  $("apply-error").hidden = true;
-  $("apply-dialog").showModal();
+  $(`${prefix}-error`).hidden = true;
+  if (online) {
+    $("risk-accept").checked = false;
+    $("risk-confirm").disabled = true;
+  }
+  $(`${prefix}-dialog`).showModal();
 }
 
-async function confirmApply(ev) {
-  ev.preventDefault();
+// Sends the pending build; `risk` is true only from the .sl2 risk dialog,
+// where the user ticked the acceptance for this very action.
+async function submitApply(prefix, risk) {
   const { build, hero } = S.pending;
-  const btn = $("apply-confirm");
+  const btn = $(`${prefix}-confirm`);
   btn.disabled = true;
   try {
-    const r = await api("/api/apply", {
+    const body = {
       path: S.loaded.path,
       profile: S.profile,
       hero: hero.key,
       vessel_id: build.vessel_id,
       relics: build.handles,
-      name: $("preset-name").value,
-    });
-    $("apply-dialog").close();
+      name: $(`${prefix}-name`).value,
+    };
+    if (risk) body.accept_ban_risk = true;
+    const r = await api("/api/apply", body);
+    $(`${prefix}-dialog`).close();
     S.loaded = r.loaded;
-    S.notice = `Preset added. Backup written to ${r.backup}`;
+    S.notice = `Preset added${risk ? " to the .sl2" : ""}. Backup written to ${r.backup}`;
     try { S.state = await api("/api/state"); } catch (e) { /* ignore */ }
     renderBanners();
     renderLoaded({ profile: S.profile, hero: S.hero });
+    window.scrollTo(0, 0);
   } catch (e) {
-    $("apply-error").textContent = e.message;
-    $("apply-error").hidden = false;
+    $(`${prefix}-error`).textContent = risk ? `The .sl2 was not edited: ${e.message}` : e.message;
+    $(`${prefix}-error`).hidden = false;
   } finally {
-    btn.disabled = false;
+    btn.disabled = risk ? !$("risk-accept").checked : false;
   }
+}
+
+function confirmApply(ev) {
+  ev.preventDefault();
+  submitApply("apply", false);
+}
+
+function confirmRisk(ev) {
+  ev.preventDefault();
+  if ($("risk-accept").checked) submitApply("risk", true);
 }
 
 // The mod as the game reported it, from the last /api/state poll.
@@ -810,6 +832,10 @@ function wire() {
   }
   $("apply-cancel").onclick = () => $("apply-dialog").close();
   $("apply-form").onsubmit = confirmApply;
+  $("risk-cancel").onclick = () => $("risk-dialog").close();
+  $("risk-accept").onchange = () => { $("risk-confirm").disabled = !$("risk-accept").checked; };
+  $("risk-form").onsubmit = confirmRisk;
+  $("save-path").addEventListener("input", updateSaveNote);
 }
 
 async function init() {

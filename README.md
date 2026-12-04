@@ -5,15 +5,21 @@ Proposes relic builds for Elden Ring Nightreign from the relics you own, for the
 ## Warning
 
 - Works offline or in Seamless Co-op only. Never run modified saves or mods with Easy Anti-Cheat enabled.
-- Editing save files can get an online account banned. Writes are limited to `.co2` saves (ADR 0002); `.sl2` is read-only.
+- Editing save files can get an online account banned. The `.co2` (Seamless Co-op) is the recommended target. The online `.sl2` is only edited after you explicitly accept the ban risk for that action (ADR 0015).
 - Always keep your own backup. The tool makes one before each write.
 - Not affiliated with FromSoftware or Bandai Namco.
 
 See `CONTEXT.md` and `docs/adr/`.
 
+## Disclaimer
+
+This is a hobby tool, provided "as is", without warranty of any kind. It is not affiliated with, endorsed by or connected to FromSoftware or Bandai Namco. Use it at your own risk.
+
+Editing the online save (`NR0000.sl2`) can get your account suspended or banned, and any edit of a save can corrupt it. The app only edits the `.sl2` after you tick an explicit acceptance of that risk, every time; it writes a backup first. The author and contributors are not responsible for any ban, suspension, lost save, loss or damage resulting from the use of this software. Whether the online services react to an edited `.sl2` has not been verified. This section is a plain-language disclaimer, not legal advice.
+
 ## In-game mod (phase 2, experimental)
 
-A Rust DLL loaded by me3 as a native. With the app it can apply a build to a vessel in the running game's memory (dry run by default, undo available, nothing written to `.sl2`).
+A Rust DLL loaded by me3 as a native. With the app it can apply a build to a vessel in the running game's memory (dry run by default, undo available, no save file is written on this path).
 
 **Offline, Seamless Co-op or private servers only. Never with Easy Anti-Cheat, never via `start_protected_game.exe`; ban safety cannot be guaranteed.** Install, me3 profile, confirmation, troubleshooting: `docs/mod-install.md`. Build: `docs/mod-build.md`. After a game update: `docs/mod-updates.md`.
 
@@ -30,7 +36,7 @@ Without `--link-dir` the file goes to `nr-optimizer/mod/` in your config directo
 With the mod connected:
 
 - **Hero:** the picker takes the hero the game shows once, when the mod first connects, and labels it "(from game)". After that the selection is yours; **Use game hero** reads it again on demand.
-- **Apply in game** (next to **Add preset to save** on every build) sends the build to the mod. It is enabled only while the mod is connected and no Easy Anti-Cheat process is detected; the hero is the one chosen in the app, and you apply from the Hold with the Relic Rites screen closed (the mod does not detect screens, ADR 0008). **Dry run** makes the mod check the build and change nothing. The result states that the game path was used and that no save file was modified; `.sl2` is never modified by the app.
+- **Apply in game** (next to **Add preset to save** on every build) sends the build to the mod. It is enabled only while the mod is connected and no Easy Anti-Cheat process is detected; the hero is the one chosen in the app, and you apply from the Hold with the Relic Rites screen closed (the mod does not detect screens, ADR 0008). **Dry run** makes the mod check the build and change nothing. The result states that the game path was used and that no save file was modified; this path never edits any save.
 - A real apply (and undo) needs a one-time confirmation in the app that the mod may edit the running game (`mod-ack.toml` in the app's config directory, `docs/mod-install.md`); without it the app answers `confirmation_required` and does not contact the mod. Dry runs never need it. A timeout reads "the mod did not answer"; the UI never shows success it did not get.
 
 `POST /api/mod/apply` takes `{profile, hero, vessel_id, relics: [6], dry_run}` for the loaded profile, `GET /api/mod/ack` / `POST /api/mod/ack {accept}` / `DELETE /api/mod/ack` read, give and withdraw the confirmation, and `GET /api/state` has a `mod` object with the connection, versions, latest hero and screen, `apply_confirmed`, and the Easy Anti-Cheat scan.
@@ -79,4 +85,4 @@ nr-app test-presets --save NR0000.co2 --write
 nr-app test-presets --save NR0000.co2 --remove-tests --write
 ```
 
-`--hero N` restricts the loadouts to one hero (default: Wylder, then Ironeye, then the others, per test), `--profile N` picks the profile and `--game-dir DIR` the install. Presets whose name already exists are never added twice, and `.sl2` saves are never written.
+`--hero N` restricts the loadouts to one hero (default: Wylder, then Ironeye, then the others, per test), `--profile N` picks the profile and `--game-dir DIR` the install. Presets whose name already exists are never added twice, and this command never writes `.sl2` saves.

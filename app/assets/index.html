@@ -47,6 +47,7 @@
           <button id="refresh-btn" type="button" disabled title="Read the file again, e.g. after playing">Refresh</button>
         </div>
         <p id="save-info" class="muted small"></p>
+        <p id="save-note" class="muted small" hidden>Online save (.sl2): editing it can get your account banned. See the warning when you add a preset.</p>
       </section>
 
       <section id="profile-section" class="card" hidden>
@@ -120,7 +121,7 @@
         <button type="button" id="revoke-btn" class="quiet" hidden>Revoke permission</button>
         <span id="undo-result" class="game-result" role="status"></span>
       </div>
-      <p class="muted notes">Apply in game edits the running game from the Hold (Relic Rites closed). <strong>Add preset to save</strong> edits the <code>.co2</code> while the game is closed (backup first). The <code>.sl2</code> is never modified.</p>
+      <p class="muted notes">Apply in game edits the running game from the Hold (Relic Rites closed). <strong>Add preset to save</strong> edits the <code>.co2</code> while the game is closed (backup first). The <code>.sl2</code> is only edited after an explicit risk acceptance.</p>
     </div>
     <div id="build-tabs" class="build-tabs" role="tablist" aria-label="Build"></div>
     <div id="results"></div>
@@ -166,7 +167,7 @@
     <ul class="warnings">
       <li><strong>Close the game first.</strong> The save is rewritten and the game must not be running.</li>
       <li>A backup of the save is made next to it before anything is written.</li>
-      <li>Only <code>.co2</code> (Seamless Co-op) saves are written. <code>.sl2</code> is never touched.</li>
+      <li>This edits the <code>.co2</code> (Seamless Co-op). The <code>.sl2</code> is only edited after an explicit risk acceptance.</li>
       <li>Use offline or Seamless Co-op only, never with Easy Anti-Cheat enabled. Editing saves can get an online account banned.</li>
       <li>Existing vessel loadouts are left alone; a new preset is added.</li>
     </ul>
@@ -178,6 +179,25 @@
     <div class="btns buttons">
       <button type="button" id="apply-cancel">Cancel</button>
       <button type="submit" id="apply-confirm" class="danger">Add preset</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="risk-dialog" aria-labelledby="risk-title">
+  <form method="dialog" id="risk-form">
+    <h2 id="risk-title">Edit the online save (.sl2)?</h2>
+    <p id="risk-summary"></p>
+    <p>This changes <code>NR0000.sl2</code>, the save used by the online game, which is protected by Easy Anti-Cheat. FromSoftware / Bandai Namco may treat a modified save as cheating and can suspend or ban your account. The safer way is to edit the <code>.co2</code> and play offline with me3.</p>
+    <p>This tool is not affiliated with FromSoftware or Bandai Namco. It is provided &ldquo;as is&rdquo;, without warranty. By continuing you accept the risk of a ban or of a lost save, and you agree that the author and contributors are not responsible or liable for any ban, suspension, loss or damage. A backup of the file is written next to it first. Close the game first.</p>
+    <div class="field">
+      <label for="risk-name">Preset name</label>
+      <input id="risk-name" type="text" maxlength="18" required>
+    </div>
+    <label class="check"><input type="checkbox" id="risk-accept"><span class="box" aria-hidden="true"></span><span>I understand and accept the risk of a ban, and that the author is not responsible</span></label>
+    <p id="risk-error" class="error" hidden></p>
+    <div class="btns buttons">
+      <button type="button" id="risk-cancel" autofocus>Cancel</button>
+      <button type="submit" id="risk-confirm" class="danger" disabled>Edit the .sl2</button>
     </div>
   </form>
 </dialog>

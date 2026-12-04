@@ -1,11 +1,16 @@
 //! Apply a build: write one preset into a save file (ADR 0002).
 //!
-//! Policy, in order: only `.co2` may be written (`.sl2` is refused, there is
-//! no bypass), the game must not be running, every relic handle and the
+//! Policy, in order: only `.co2` may be written, unless the caller passes
+//! [`WritePolicy::ALLOW_SL2`] (ADR 0015; the default refuses the `.sl2`, ADR
+//! 0002; the app only passes it after an explicit per-request risk
+//! acceptance), the game must not be running, every relic handle and the
 //! vessel must exist in the chosen Profile, a free preset slot must exist.
-//! Only then is a timestamped backup written next to the save (the write is
-//! refused when the backup cannot be made) and the new file replaces the old
-//! one atomically (temp file in the same directory, then rename).
+//! The new bytes are re-parsed and compared with the original before anything
+//! is written ([`verify_presets_added`]). Only then is a timestamped backup
+//! written next to the save (the write is refused when the backup cannot be
+//! made) and the new file replaces the old one atomically (temp file in the
+//! same directory, then rename); the file is read back and compared.
+//! Removing presets stays `.co2` only.
 //!
 //! The edit itself touches only the first free preset slot, the recency
 //! counters of the existing valid presets (+1) and, through
@@ -44,6 +49,29 @@ const FILETIME_UNIX_EPOCH_SECS: u64 = 11_644_473_600;
 /// Process names that mean the game is running (compared case-insensitively).
 const GAME_PROCESSES: [&str; 2] = ["nightreign.exe", "start_protected_game.exe"];
 
+/// Which save kinds a write may touch. The default is `.co2` only (ADR 0002);
+/// the `.sl2` needs the caller to opt in (ADR 0015).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WritePolicy {
+    /// Allow writing the `.sl2` (the online save). Only set after the user
+    /// accepted the ban risk for this very action.
+    pub allow_sl2: bool,
+}
+
+impl WritePolicy {
+    /// Only the `.co2` may be written.
+    pub const CO2_ONLY: WritePolicy = WritePolicy { allow_sl2: false };
+    /// The `.sl2` may be written too.
+    pub const ALLOW_SL2: WritePolicy = WritePolicy { allow_sl2: true };
+
+    fn check(self, kind: SaveKind) -> Result<(), ApplyError> {
+        if kind == SaveKind::Sl2 && !self.allow_sl2 {
+            return Err(ApplyError::Sl2WriteRefused);
+        }
+        Ok(())
+    }
+}
+
 /// The preset to add.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildRequest {
@@ -60,9 +88,15 @@ pub struct BuildRequest {
 /// Errors of [`apply_build`] and friends.
 #[derive(Debug, Error)]
 pub enum ApplyError {
-    /// `.sl2` writes are refused by policy (ADR 0002); there is no bypass.
-    #[error("writing .sl2 saves is refused (ADR 0002): work on the .co2 file instead")]
+    /// `.sl2` writes are refused unless the caller opted in (ADR 0002, 0015).
+    #[error(
+        "writing .sl2 saves needs an explicit opt-in (ADR 0015): work on the .co2 file instead"
+    )]
     Sl2WriteRefused,
+    /// The edited bytes did not pass the post-edit verification; nothing was
+    /// written (or, for the read-back check, the backup holds the original).
+    #[error("verification of the edited save failed: {0}")]
+    VerificationFailed(String),
     #[error("Nightreign is running; close the game before applying a build")]
     GameRunning,
     #[error("profile entry {0} does not exist in this save")]
@@ -286,9 +320,28 @@ pub fn apply_to_bytes(
     now: SystemTime,
     utc_offset: i64,
 ) -> Result<Vec<u8>, ApplyError> {
-    if kind == SaveKind::Sl2 {
-        return Err(ApplyError::Sl2WriteRefused);
-    }
+    apply_to_bytes_with(
+        bytes,
+        kind,
+        profile_index,
+        request,
+        now,
+        utc_offset,
+        WritePolicy::CO2_ONLY,
+    )
+}
+
+/// [`apply_to_bytes`] under an explicit [`WritePolicy`].
+pub fn apply_to_bytes_with(
+    bytes: Vec<u8>,
+    kind: SaveKind,
+    profile_index: usize,
+    request: &BuildRequest,
+    now: SystemTime,
+    utc_offset: i64,
+    policy: WritePolicy,
+) -> Result<Vec<u8>, ApplyError> {
+    policy.check(kind)?;
     let mut container = Container::from_bytes(bytes)?;
     insert_preset(&mut container, profile_index, request, now, utc_offset)?;
     Ok(container.to_bytes())
@@ -350,9 +403,28 @@ pub fn apply_builds_to_bytes(
     now: SystemTime,
     utc_offset: i64,
 ) -> Result<Vec<u8>, ApplyError> {
-    if kind == SaveKind::Sl2 {
-        return Err(ApplyError::Sl2WriteRefused);
-    }
+    apply_builds_to_bytes_with(
+        bytes,
+        kind,
+        profile_index,
+        requests,
+        now,
+        utc_offset,
+        WritePolicy::CO2_ONLY,
+    )
+}
+
+/// [`apply_builds_to_bytes`] under an explicit [`WritePolicy`].
+pub fn apply_builds_to_bytes_with(
+    bytes: Vec<u8>,
+    kind: SaveKind,
+    profile_index: usize,
+    requests: &[BuildRequest],
+    now: SystemTime,
+    utc_offset: i64,
+    policy: WritePolicy,
+) -> Result<Vec<u8>, ApplyError> {
+    policy.check(kind)?;
     let mut container = Container::from_bytes(bytes)?;
     for request in requests {
         let entry = container
@@ -514,6 +586,25 @@ pub fn apply_to_file(
     request: &BuildRequest,
     probe: &dyn GameProbe,
 ) -> Result<PathBuf, ApplyError> {
+    apply_to_file_with(
+        path,
+        kind,
+        profile_index,
+        request,
+        probe,
+        WritePolicy::CO2_ONLY,
+    )
+}
+
+/// [`apply_to_file`] under an explicit [`WritePolicy`].
+pub fn apply_to_file_with(
+    path: &Path,
+    kind: SaveKind,
+    profile_index: usize,
+    request: &BuildRequest,
+    probe: &dyn GameProbe,
+    policy: WritePolicy,
+) -> Result<PathBuf, ApplyError> {
     apply_to_file_at(
         path,
         kind,
@@ -522,9 +613,11 @@ pub fn apply_to_file(
         probe,
         SystemTime::now(),
         local_utc_offset_secs(),
+        policy,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_to_file_at(
     path: &Path,
     kind: SaveKind,
@@ -533,24 +626,128 @@ fn apply_to_file_at(
     probe: &dyn GameProbe,
     now: SystemTime,
     utc_offset: i64,
+    policy: WritePolicy,
 ) -> Result<PathBuf, ApplyError> {
-    if kind == SaveKind::Sl2 {
-        return Err(ApplyError::Sl2WriteRefused);
-    }
+    policy.check(kind)?;
     if probe.game_running() {
         return Err(ApplyError::GameRunning);
     }
     let original = fs::read(path).map_err(io_err(path))?;
-    let new = apply_to_bytes(
+    let new = apply_to_bytes_with(
         original.clone(),
         kind,
         profile_index,
         request,
         now,
         utc_offset,
+        policy,
     )?;
-
+    verify_presets_added(
+        &original,
+        &new,
+        profile_index,
+        std::slice::from_ref(request),
+    )?;
     write_with_backup(path, &original, &new, now, utc_offset)
+}
+
+/// Post-edit check on the bytes about to be written (see the module docs):
+/// same entry count, valid checksums, every other entry byte-equal, relics,
+/// heroes and layout equal, existing presets unchanged but for their counter,
+/// exactly the requested presets added, nothing else changed.
+fn verify_presets_added(
+    original: &[u8],
+    new: &[u8],
+    profile_index: usize,
+    requests: &[BuildRequest],
+) -> Result<(), ApplyError> {
+    let fail = |m: &str| Err(ApplyError::VerificationFailed(m.to_owned()));
+    let old_c = Container::from_bytes(original.to_vec())?;
+    let new_c = Container::from_bytes(new.to_vec())?;
+    if old_c.len() != new_c.len() {
+        return fail("the number of container entries changed");
+    }
+    let old_bad = old_c.verify_checksums();
+    if new_c
+        .verify_checksums()
+        .iter()
+        .any(|i| !old_bad.contains(i))
+    {
+        return fail("an entry checksum does not match its content");
+    }
+    for i in (0..old_c.len()).filter(|&i| i != profile_index) {
+        if old_c.entry(i) != new_c.entry(i) {
+            return fail("an entry other than the edited profile changed");
+        }
+    }
+    let (Some(old_e), Some(new_e)) = (old_c.entry(profile_index), new_c.entry(profile_index))
+    else {
+        return Err(ApplyError::NoSuchProfile(profile_index));
+    };
+    let (old_p, new_p) = (Profile::parse(old_e)?, Profile::parse(new_e)?);
+    if old_p.player_name != new_p.player_name
+        || old_p.murk != new_p.murk
+        || old_p.relics != new_p.relics
+        || old_p.heroes != new_p.heroes
+        || old_p.layout != new_p.layout
+        || old_p.ownership != new_p.ownership
+    {
+        return fail("relics, vessels or other profile data changed");
+    }
+    // Every byte outside the preset array and the checksum is unchanged.
+    let (Some(first), true) = (
+        old_p.presets.first(),
+        old_p.presets.len() == new_p.presets.len(),
+    ) else {
+        return fail("the preset array changed size");
+    };
+    let array = first.offset..first.offset + old_p.presets.len() * PRESET_SIZE;
+    let n = old_e.len();
+    let checksum = n - 28..n - 12;
+    if old_e.len() != new_e.len()
+        || (0..n).any(|i| old_e[i] != new_e[i] && !array.contains(&i) && !checksum.contains(&i))
+    {
+        return fail("bytes outside the preset array changed");
+    }
+    // Presets that existed keep everything but their recency counter.
+    let mut added = Vec::new();
+    for (o, nw) in old_p.presets.iter().zip(&new_p.presets) {
+        if o.valid {
+            let same = (
+                nw.valid,
+                nw.hero_id,
+                &nw.name,
+                nw.vessel_id,
+                nw.relics,
+                nw.filetime,
+            ) == (true, o.hero_id, &o.name, o.vessel_id, o.relics, o.filetime);
+            if !same || nw.counter != o.counter.saturating_add(requests.len() as u8) {
+                return fail("an existing preset changed");
+            }
+        } else if nw.valid {
+            added.push(nw);
+        } else if (o.offset..o.offset + PRESET_SIZE).any(|i| old_e[i] != new_e[i]) {
+            return fail("an unused preset slot changed");
+        }
+    }
+    if added.len() != requests.len() {
+        return fail("the number of added presets is not the number requested");
+    }
+    for r in requests {
+        let found = added.iter().position(|p| {
+            p.hero_id == r.hero_type
+                && p.vessel_id == r.vessel_id
+                && p.relics == r.relics
+                && p.name == r.name
+        });
+        match found {
+            Some(at) => {
+                added.swap_remove(at);
+            }
+            None => return fail("the requested preset is not present"),
+        }
+    }
+    Ok(())
 }
 
 /// Writes the timestamped backup of `original` next to `path` (refused when it
@@ -582,7 +779,14 @@ fn write_with_backup(
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
-    result.map(|()| backup)
+    result?;
+    if fs::read(path).map_err(io_err(path))? != new {
+        return Err(ApplyError::VerificationFailed(format!(
+            "{name} does not hold the bytes that were written; the original is in {}",
+            backup.display()
+        )));
+    }
+    Ok(backup)
 }
 
 /// Adds every preset of `requests` to Profile `profile_index` of the save at
@@ -596,22 +800,41 @@ pub fn apply_builds_to_file(
     requests: &[BuildRequest],
     probe: &dyn GameProbe,
 ) -> Result<PathBuf, ApplyError> {
+    apply_builds_to_file_with(
+        path,
+        kind,
+        profile_index,
+        requests,
+        probe,
+        WritePolicy::CO2_ONLY,
+    )
+}
+
+/// [`apply_builds_to_file`] under an explicit [`WritePolicy`].
+pub fn apply_builds_to_file_with(
+    path: &Path,
+    kind: SaveKind,
+    profile_index: usize,
+    requests: &[BuildRequest],
+    probe: &dyn GameProbe,
+    policy: WritePolicy,
+) -> Result<PathBuf, ApplyError> {
     let (now, utc_offset) = (SystemTime::now(), local_utc_offset_secs());
-    if kind == SaveKind::Sl2 {
-        return Err(ApplyError::Sl2WriteRefused);
-    }
+    policy.check(kind)?;
     if probe.game_running() {
         return Err(ApplyError::GameRunning);
     }
     let original = fs::read(path).map_err(io_err(path))?;
-    let new = apply_builds_to_bytes(
+    let new = apply_builds_to_bytes_with(
         original.clone(),
         kind,
         profile_index,
         requests,
         now,
         utc_offset,
+        policy,
     )?;
+    verify_presets_added(&original, &new, profile_index, requests)?;
     write_with_backup(path, &original, &new, now, utc_offset)
 }
 
@@ -624,6 +847,17 @@ pub fn apply_builds(
 ) -> Result<PathBuf, ApplyError> {
     let kind = SaveCandidate::from_path(path)?.kind;
     apply_builds_to_file(path, kind, profile_index, requests, &SystemProbe)
+}
+
+/// [`apply_builds`] under an explicit [`WritePolicy`].
+pub fn apply_builds_with(
+    path: &Path,
+    profile_index: usize,
+    requests: &[BuildRequest],
+    policy: WritePolicy,
+) -> Result<PathBuf, ApplyError> {
+    let kind = SaveCandidate::from_path(path)?.kind;
+    apply_builds_to_file_with(path, kind, profile_index, requests, &SystemProbe, policy)
 }
 
 /// What [`remove_presets_from_file`] did.
@@ -686,8 +920,18 @@ pub fn apply_build(
     profile_index: usize,
     request: &BuildRequest,
 ) -> Result<PathBuf, ApplyError> {
+    apply_build_with(path, profile_index, request, WritePolicy::CO2_ONLY)
+}
+
+/// [`apply_build`] under an explicit [`WritePolicy`].
+pub fn apply_build_with(
+    path: &Path,
+    profile_index: usize,
+    request: &BuildRequest,
+    policy: WritePolicy,
+) -> Result<PathBuf, ApplyError> {
     let kind = SaveCandidate::from_path(path)?.kind;
-    apply_to_file(path, kind, profile_index, request, &SystemProbe)
+    apply_to_file_with(path, kind, profile_index, request, &SystemProbe, policy)
 }
 
 #[cfg(test)]
@@ -844,7 +1088,16 @@ mod tests {
     }
 
     fn apply(path: &Path, kind: SaveKind, req: &BuildRequest) -> Result<PathBuf, ApplyError> {
-        apply_to_file_at(path, kind, 0, req, &|| false, now(), 3600)
+        apply_to_file_at(
+            path,
+            kind,
+            0,
+            req,
+            &|| false,
+            now(),
+            3600,
+            WritePolicy::CO2_ONLY,
+        )
     }
 
     #[test]
@@ -928,8 +1181,17 @@ mod tests {
     #[test]
     fn running_game_is_refused() {
         let (dir, path, original) = setup(3, "NR0000.co2");
-        let e =
-            apply_to_file_at(&path, SaveKind::Co2, 0, &request(), &|| true, now(), 0).unwrap_err();
+        let e = apply_to_file_at(
+            &path,
+            SaveKind::Co2,
+            0,
+            &request(),
+            &|| true,
+            now(),
+            0,
+            WritePolicy::CO2_ONLY,
+        )
+        .unwrap_err();
         assert!(matches!(e, ApplyError::GameRunning));
         assert_untouched(&dir, &path, &original);
     }
@@ -962,7 +1224,16 @@ mod tests {
             Err(ApplyError::NameTooLong { units: 19 })
         ));
         assert!(matches!(
-            apply_to_file_at(&path, SaveKind::Co2, 5, &request(), &|| false, now(), 0),
+            apply_to_file_at(
+                &path,
+                SaveKind::Co2,
+                5,
+                &request(),
+                &|| false,
+                now(),
+                0,
+                WritePolicy::CO2_ONLY,
+            ),
             Err(ApplyError::NoSuchProfile(5)) | Err(ApplyError::Profile(_))
         ));
         assert_untouched(&dir, &path, &original);
@@ -1091,6 +1362,190 @@ mod tests {
             name: name.into(),
             ..request()
         }
+    }
+
+    fn apply_sl2(path: &Path, req: &BuildRequest) -> Result<PathBuf, ApplyError> {
+        apply_to_file_at(
+            path,
+            SaveKind::Sl2,
+            0,
+            req,
+            &|| false,
+            now(),
+            3600,
+            WritePolicy::ALLOW_SL2,
+        )
+    }
+
+    #[test]
+    fn sl2_is_refused_by_every_default_entry_point() {
+        let (dir, path, original) = setup(3, "NR0000.sl2");
+        let e = apply_to_file(&path, SaveKind::Sl2, 0, &request(), &|| false).unwrap_err();
+        assert!(matches!(e, ApplyError::Sl2WriteRefused));
+        let e = apply_builds_to_file(&path, SaveKind::Sl2, 0, &[request()], &|| false).unwrap_err();
+        assert!(matches!(e, ApplyError::Sl2WriteRefused));
+        let e =
+            apply_to_bytes(original.clone(), SaveKind::Sl2, 0, &request(), now(), 0).unwrap_err();
+        assert!(matches!(e, ApplyError::Sl2WriteRefused));
+        let e = apply_to_file_with(
+            &path,
+            SaveKind::Sl2,
+            0,
+            &request(),
+            &|| false,
+            WritePolicy::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(e, ApplyError::Sl2WriteRefused));
+        assert_untouched(&dir, &path, &original);
+    }
+
+    #[test]
+    fn sl2_with_the_option_is_written_like_a_co2() {
+        let (dir, path, original) = setup(3, "NR0000.sl2");
+        let (_, span) = build_save(3);
+        let backup = apply_sl2(&path, &request()).unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), original);
+        assert!(
+            backup
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("NR0000.sl2.bak-")
+        );
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        // Byte-identical to what the .co2 path produces.
+        let (_co2_dir, co2_path, _) = setup(3, "NR0000.co2");
+        apply(&co2_path, SaveKind::Co2, &request()).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), fs::read(&co2_path).unwrap());
+        let pa = Profile::parse(&decrypt_entry0(&fs::read(&path).unwrap(), &span)).unwrap();
+        assert_eq!(pa.presets.iter().filter(|p| p.valid).count(), 4);
+        // The game check still applies.
+        let (dir, path, original) = setup(3, "NR0000.sl2");
+        let e = apply_to_file_at(
+            &path,
+            SaveKind::Sl2,
+            0,
+            &request(),
+            &|| true,
+            now(),
+            0,
+            WritePolicy::ALLOW_SL2,
+        )
+        .unwrap_err();
+        assert!(matches!(e, ApplyError::GameRunning));
+        assert_untouched(&dir, &path, &original);
+    }
+
+    #[test]
+    fn verification_rejects_a_tampered_result() {
+        let (original, _) = build_save(3);
+        let good =
+            apply_to_bytes(original.clone(), SaveKind::Co2, 0, &request(), now(), 0).unwrap();
+        let reqs = [request()];
+        verify_presets_added(&original, &good, 0, &reqs).unwrap();
+        // Another request than the one applied.
+        let other = [named("other")];
+        assert!(matches!(
+            verify_presets_added(&original, &good, 0, &other),
+            Err(ApplyError::VerificationFailed(_))
+        ));
+        // A relic changed along the way.
+        let bad = patch(good.clone(), |d, p| d[p.relics[0].state_offset + 1] ^= 1);
+        assert!(matches!(
+            verify_presets_added(&original, &bad, 0, &reqs),
+            Err(ApplyError::VerificationFailed(_))
+        ));
+        // An existing preset's relic changed.
+        let bad = patch(good.clone(), |d, p| d[p.presets[0].offset + 0x30] ^= 1);
+        assert!(matches!(
+            verify_presets_added(&original, &bad, 0, &reqs),
+            Err(ApplyError::VerificationFailed(_))
+        ));
+        // Nothing changed at all: the preset is missing.
+        assert!(matches!(
+            verify_presets_added(&original, &original, 0, &reqs),
+            Err(ApplyError::VerificationFailed(_))
+        ));
+    }
+
+    /// Real save, copied to a temporary `NR0000.sl2` (the format is the same
+    /// for both kinds): an unmodified re-encode is byte-identical, and a
+    /// write with the opt-in keeps everything else.
+    #[test]
+    fn real_sl2_copy_round_trips_and_is_written_with_the_option() {
+        let Some(src) = std::env::var_os("NR_SAVE") else {
+            eprintln!("NR_SAVE not set, skipping");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("NR0000.sl2");
+        fs::copy(&src, &path).unwrap();
+        let original = fs::read(&path).unwrap();
+
+        let mut c = Container::from_bytes(original.clone()).unwrap();
+        assert_eq!(c.to_bytes(), original, "untouched re-encode");
+        for i in 0..c.len() {
+            c.entry_mut(i).unwrap();
+        }
+        assert_eq!(c.to_bytes(), original, "re-sealed entries re-encode");
+
+        let before = profile_of(&original);
+        let Some(hero) = before.heroes.first() else {
+            return;
+        };
+        if before.free_preset_slots().next().is_none() {
+            return;
+        }
+        let req = BuildRequest {
+            hero_type: hero.hero_type,
+            vessel_id: hero.vessels().next().unwrap().vessel_id,
+            relics: before.relics.iter().take(2).map(|r| r.ga_handle).fold(
+                [0; RELIC_SLOTS],
+                |mut a, h| {
+                    let at = a.iter().position(|&x| x == 0).unwrap();
+                    a[at] = h;
+                    a
+                },
+            ),
+            name: "NR sl2 test".into(),
+        };
+        let e = apply_to_file(&path, SaveKind::Sl2, 0, &req, &|| false).unwrap_err();
+        assert!(matches!(e, ApplyError::Sl2WriteRefused));
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        let backup = apply_sl2(&path, &req).unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), original);
+        let after_bytes = fs::read(&path).unwrap();
+        let after = profile_of(&after_bytes);
+        assert_eq!(after.relics, before.relics);
+        assert_eq!(after.heroes, before.heroes);
+        assert_eq!(after.layout, before.layout);
+        let added: Vec<_> = after
+            .presets
+            .iter()
+            .zip(&before.presets)
+            .filter(|(a, b)| a.valid && !b.valid)
+            .collect();
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].0.name, "NR sl2 test");
+        for (a, b) in after
+            .presets
+            .iter()
+            .zip(&before.presets)
+            .filter(|(_, b)| b.valid)
+        {
+            assert_eq!(
+                (&a.name, a.relics, a.vessel_id),
+                (&b.name, b.relics, b.vessel_id)
+            );
+        }
+        let c = Container::from_bytes(after_bytes).unwrap();
+        let bad_before = Container::from_bytes(original.clone())
+            .unwrap()
+            .verify_checksums();
+        assert!(c.verify_checksums().iter().all(|i| bad_before.contains(i)));
     }
 
     #[test]

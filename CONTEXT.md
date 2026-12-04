@@ -51,7 +51,7 @@ One populated entry (0-9) of a Nightreign save file; holds all heroes' relics an
 _Avoid_: slot (ambiguous with vessel slot)
 
 **Save file**:
-`NR0000.sl2` (vanilla) or `NR0000.co2` (Seamless Co-op). Same format, AES-128-CBC BND4. `.sl2` is read-only; `.co2` is the only writable target.
+`NR0000.sl2` (vanilla) or `NR0000.co2` (Seamless Co-op). Same format, AES-128-CBC BND4. `.co2` is the recommended write target; the `.sl2` is only edited after an explicit, per-action acceptance of the ban risk (ADR 0015).
 
 **Game data**:
 `regulation.bin` and the game's texts, read from the player's own installation at runtime. Never redistributed.

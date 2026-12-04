@@ -14,7 +14,7 @@ use nr_core::gamedata::speffect::EffectValues;
 use nr_core::gamedata::texts::Texts;
 use nr_core::locate::{GameInstall, LocateError, Located, SaveCandidate, SaveKind};
 use nr_core::optimise::{Build, OBJECTIVES, Optimiser};
-use nr_core::save::apply::{ApplyError, BuildRequest, GameProbe, apply_to_file};
+use nr_core::save::apply::{ApplyError, BuildRequest, GameProbe, WritePolicy, apply_to_file_with};
 use nr_core::save::container::Container;
 use nr_core::save::profile::{Ownership, Profile, ProfileError, RELIC_SLOTS, VesselUnlock};
 use nr_core::stacking::{StackMode, StackTable};
@@ -403,7 +403,8 @@ fn loaded_json(loaded: &LoadedSave) -> Value {
     json!({
         "path": loaded.path.to_string_lossy(),
         "kind": kind_key(loaded.kind),
-        "writable": loaded.kind == SaveKind::Co2,
+        "writable": true,
+        "needs_risk_acceptance": loaded.kind == SaveKind::Sl2,
         "modified": unix_secs(loaded.modified),
         "profiles": profiles,
         "errors": loaded.errors,
@@ -493,7 +494,8 @@ impl AppState {
                 json!({
                     "path": s.path.to_string_lossy(),
                     "kind": kind_key(s.kind),
-                    "writable": s.kind == SaveKind::Co2,
+                    "writable": true,
+                    "needs_risk_acceptance": s.kind == SaveKind::Sl2,
                     "steam_id": s.steam_id.map(|id| id.to_string()),
                     "modified": unix_secs(s.modified),
                 })
@@ -706,10 +708,13 @@ impl AppState {
         }))
     }
 
-    /// `POST /api/apply`: adds a preset to the loaded `.co2` through the
-    /// core's checked, backing-up writer, then re-reads the file.
+    /// `POST /api/apply`: adds a preset to the loaded save through the core's
+    /// checked, backing-up writer, then re-reads the file.
     ///
-    /// Body: `{path, profile, hero, vessel_id, relics: [6 handles, 0 = empty], name}`.
+    /// Body: `{path, profile, hero, vessel_id, relics: [6 handles, 0 = empty],
+    /// name, accept_ban_risk?}`. A `.sl2` is edited only when the request
+    /// itself carries `accept_ban_risk: true` (ADR 0015); the acceptance is
+    /// never stored. The `.co2` ignores the field.
     pub fn apply(&mut self, body: &Value) -> Result<Value, ApiError> {
         let path = string_field(body, "path")?;
         let profile = uint_field(body, "profile")? as usize;
@@ -728,15 +733,23 @@ impl AppState {
                 "`path` is not the save that is currently loaded; load it first",
             ));
         }
-        if loaded.kind == SaveKind::Sl2 {
-            return Err(ApiError::new(
-                403,
-                "sl2_read_only",
-                "NR0000.sl2 is the vanilla save and is read-only for this tool: writing it \
-                 could get an online account banned. Apply builds to the Seamless Co-op \
-                 NR0000.co2 file instead.",
-            ));
-        }
+        let accepted = match body.get("accept_ban_risk") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err(ApiError::bad("`accept_ban_risk` must be true or false")),
+        };
+        let policy = if loaded.kind == SaveKind::Sl2 {
+            if !accepted {
+                return Err(ApiError::new(
+                    409,
+                    "risk_acceptance_required",
+                    "Editing the .sl2 needs your explicit acceptance of the ban risk.",
+                ));
+            }
+            WritePolicy::ALLOW_SL2
+        } else {
+            WritePolicy::CO2_ONLY
+        };
         find_profile(loaded, profile)?;
         let request = BuildRequest {
             hero_type: hero.hero_type(),
@@ -744,8 +757,15 @@ impl AppState {
             relics: handles,
             name,
         };
-        let backup = apply_to_file(&loaded.path, loaded.kind, profile, &request, &*self.probe)
-            .map_err(apply_error)?;
+        let backup = apply_to_file_with(
+            &loaded.path,
+            loaded.kind,
+            profile,
+            &request,
+            &*self.probe,
+            policy,
+        )
+        .map_err(apply_error)?;
         let reloaded = self.load(path)?;
         Ok(json!({
             "backup": backup.to_string_lossy(),
@@ -777,7 +797,11 @@ pub(crate) fn find_profile(loaded: &LoadedSave, index: usize) -> Result<&LoadedP
 fn apply_error(e: ApplyError) -> ApiError {
     match e {
         ApplyError::GameRunning => ApiError::new(409, "game_running", e.to_string()),
-        ApplyError::Sl2WriteRefused => ApiError::new(403, "sl2_read_only", e.to_string()),
+        ApplyError::Sl2WriteRefused => ApiError::new(
+            409,
+            "risk_acceptance_required",
+            "Editing the .sl2 needs your explicit acceptance of the ban risk.",
+        ),
         ApplyError::PresetsFull(_) => ApiError::new(409, "presets_full", e.to_string()),
         ApplyError::NameTooLong { .. } | ApplyError::NameHasNul => {
             ApiError::new(400, "bad_name", e.to_string())
@@ -1014,7 +1038,9 @@ mod tests {
         assert_eq!(v["install"], Value::Null);
         assert_eq!(v["game_running"], true);
         assert_eq!(v["game_data"]["ready"], false);
-        assert_eq!(v["saves"][0]["writable"], false);
+        assert_eq!(v["saves"][0]["needs_risk_acceptance"], true);
+        assert_eq!(v["saves"][1]["needs_risk_acceptance"], false);
+        assert_eq!(v["saves"][0]["writable"], true);
         assert_eq!(v["saves"][1]["writable"], true);
         assert_eq!(v["saves"][1]["steam_id"], "7656");
         assert_eq!(v["saves"][1]["modified"], 0);
@@ -1464,12 +1490,40 @@ mod tests {
     }
 
     #[test]
-    fn apply_refuses_sl2_with_an_explanation() {
+    fn apply_needs_the_ban_risk_acceptance_for_sl2() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("NR0000.sl2");
+        fs::write(&path, b"unused: nothing may be read or written").unwrap();
         let mut st = state_with(empty_data(), false);
-        st.loaded = Some(loaded(SaveKind::Sl2));
-        let e = st.apply(&body("/x/NR0000.sl2")).unwrap_err();
-        assert_eq!((e.status, e.code), (403, "sl2_read_only"));
-        assert!(e.message.contains("read-only") && e.message.contains(".co2"));
+        let mut l = loaded(SaveKind::Sl2);
+        l.path = path.clone();
+        st.loaded = Some(l);
+        for extra in [json!(null), json!(false)] {
+            let mut b = body(path.to_str().unwrap());
+            b["accept_ban_risk"] = extra;
+            let e = st.apply(&b).unwrap_err();
+            assert_eq!((e.status, e.code), (409, "risk_acceptance_required"));
+            assert_eq!(
+                e.message,
+                "Editing the .sl2 needs your explicit acceptance of the ban risk."
+            );
+        }
+        let e = st.apply(&body(path.to_str().unwrap())).unwrap_err();
+        assert_eq!(e.code, "risk_acceptance_required");
+        let mut b = body(path.to_str().unwrap());
+        b["accept_ban_risk"] = json!("yes");
+        assert_eq!(st.apply(&b).unwrap_err().code, "bad_request");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        // Accepted, the game check still comes first.
+        let mut st = state_with(empty_data(), true);
+        let mut l = loaded(SaveKind::Sl2);
+        l.path = path.clone();
+        st.loaded = Some(l);
+        let mut b = body(path.to_str().unwrap());
+        b["accept_ban_risk"] = json!(true);
+        let e = st.apply(&b).unwrap_err();
+        assert_eq!((e.status, e.code), (409, "game_running"));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
