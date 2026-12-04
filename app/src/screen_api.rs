@@ -239,6 +239,55 @@ fn opt_num<T: std::str::FromStr>(query: &str, key: &str) -> Result<Option<T>, Ap
     }
 }
 
+/// Why [`capture_once`] gave no capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureError {
+    /// No mod is connected.
+    NotConnected,
+    /// The mod did not answer in time (or disconnected while waiting).
+    Timeout,
+}
+
+/// One capture of `kind` (`heap` or `stack`) under `label`: asks the mod,
+/// waits, stores it in `link` and, when `dir` is given, saves
+/// `capture-<label>-<n>.bin` there. Shared by the HTTP endpoints and the
+/// guided session.
+pub fn capture_once(
+    link: &crate::modlink::ModLink,
+    dir: Option<&Path>,
+    label: &str,
+    kind: &str,
+) -> Result<(CaptureRecord, Result<PathBuf, String>), CaptureError> {
+    let requested = if kind == "stack" {
+        link.request_stack()
+    } else {
+        link.request_objects()
+    };
+    let id = requested.ok_or(CaptureError::NotConnected)?;
+    let wait = if kind == "stack" {
+        STACK_WAIT
+    } else {
+        CAPTURE_WAIT
+    };
+    let snapshot = link.wait_objects(id, wait).ok_or(CaptureError::Timeout)?;
+    let label = if label.is_empty() {
+        "unlabelled"
+    } else {
+        label
+    };
+    let rec = link.record_capture(label, kind, snapshot);
+    let saved = match dir {
+        Some(dir) => save_capture(dir, &rec),
+        None => Err("no directory to save to".to_owned()),
+    };
+    Ok((rec, saved))
+}
+
+/// The keys of the stack-resident hits of a capture (see `/api/mod/screen/stack`).
+pub fn capture_stack_keys(c: &CaptureRecord) -> Vec<String> {
+    stack_keys(c)
+}
+
 impl AppState {
     /// `GET /api/mod/screen/capture?label=<x>[&raw=1&n=<k>&clear=1]`: reads the
     /// dialog objects found by the mod's last scan (it scans first when it has
@@ -301,38 +350,23 @@ impl AppState {
         let Some(link) = self.modlink.link.as_ref() else {
             return Ok(json!({"status": "no_link"}));
         };
-        let requested = if kind == "stack" {
-            link.request_stack()
-        } else {
-            link.request_objects()
+        let dir = self.modlink.link_file.as_deref().and_then(Path::parent);
+        let (rec, saved) = match capture_once(link, dir, label, kind) {
+            Ok(done) => done,
+            Err(CaptureError::NotConnected) => {
+                return Ok(json!({
+                    "status": "mod_not_connected",
+                    "message": "the in-game mod is not connected",
+                }));
+            }
+            Err(CaptureError::Timeout) => {
+                return Ok(json!({
+                    "status": "timeout",
+                    "message": "the mod did not answer the capture in time (still connected? see nr-mod.log)",
+                }));
+            }
         };
-        let Some(id) = requested else {
-            return Ok(json!({
-                "status": "mod_not_connected",
-                "message": "the in-game mod is not connected",
-            }));
-        };
-        let wait = if kind == "stack" {
-            STACK_WAIT
-        } else {
-            CAPTURE_WAIT
-        };
-        let Some(snapshot) = link.wait_objects(id, wait) else {
-            return Ok(json!({
-                "status": "timeout",
-                "message": "the mod did not answer the capture in time (still connected? see nr-mod.log)",
-            }));
-        };
-        let label = if label.is_empty() {
-            "unlabelled"
-        } else {
-            label
-        };
-        let rec = link.record_capture(label, kind, snapshot);
-        let saved = match self.modlink.link_file.as_deref().and_then(Path::parent) {
-            Some(dir) => save_capture(dir, &rec).map(|p| p.display().to_string()),
-            None => Err("no link file directory known".to_owned()),
-        };
+        let saved = saved.map(|p| p.display().to_string());
         let all = link.captures();
         let refs: Vec<&CaptureRecord> = all.iter().collect();
         let presence = diff::presence(&refs);

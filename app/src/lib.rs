@@ -14,4 +14,5 @@ pub mod modlink;
 pub mod probe_api;
 pub mod screen_api;
 pub mod server;
+pub mod session;
 pub mod weights_api;

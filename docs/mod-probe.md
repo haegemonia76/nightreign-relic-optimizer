@@ -2,6 +2,33 @@
 
 The mod reads, never writes: no hook, no game function call, no memory write. Every read goes through `VirtualQuery` plus `ReadProcessMemory` on the own process, every pointer is checked (non-null, 8-byte aligned, user-mode range) before it is followed, and every failure becomes a line in the snapshot's `notes`. Offline / me3 only, never with Easy Anti-Cheat running (ADR 0007).
 
+## Quick start: the guided relic-screen session (one command)
+
+This replaces the long manual instructions. You press Enter at each screen; the program does the captures and writes one folder.
+
+1. Build the DLL and the app, and copy the DLL (once, and again after every code update):
+   ```sh
+   cargo xwin build --release --target x86_64-pc-windows-msvc --offline -p nr-mod
+   cp target/x86_64-pc-windows-msvc/release/nr_mod.dll ~/nr-mod-test/
+   cargo build --release -p nr-app
+   ```
+2. Run the session (it needs no browser and does not start the web server):
+   ```sh
+   target/release/nr-app session screen --link-dir ~/nr-mod-test --out ~ --save <path to your NR0000.co2 or .sl2>
+   ```
+   `--save` is optional (it only adds the Duchess and Ironeye vessel ids to the hero comparison); `--out` is where the session folder is created (default: the current folder).
+3. It prints `Waiting for the game: start it with: me3 launch --game nightreign -p nr-mod-test`. Start the game that way (never through Steam's Play button). When the mod connects it prints `Connected: game <version>`.
+4. At each screen it names (9 in all: title, hold, Relic Rites with the Duchess tab, the Ironeye tab, another hero tab, Change vessels, All Presets, Save as Preset, back to the hold) do what it says in the game, then press **Enter** in the terminal. `s` skips a screen, `q` stops and still writes the report. At the "other hero" screen you may type that hero's name before Enter. The first capture says "Scanning memory (about 5 s), the game may stutter briefly"; the others take a moment each. If something goes wrong it asks whether to retry, skip or quit; if the game or mod disconnects it offers to wait for it.
+5. At the end it asks one question (did the game stutter or freeze?) and prints a summary: a table of where the stack objects were seen, the five best candidate fields and a verdict sentence, plus the folder path and the packing command:
+   ```sh
+   tar czf session.tar.gz -C ~ session-screen-<date>-<time>
+   ```
+6. **Send back `session.tar.gz`** (or the whole folder). It holds `report.json` (steps, timings, answers, diffs, presence table, summary), the `capture-*.bin` files, a copy of `nr-mod.log` and a `README.txt`. The report is rewritten after every screen, so closing the terminal or pressing Ctrl+C still leaves a usable partial report. Nothing in the folder changes the game or your save.
+
+How to read the verdict: **GOOD** means a stack object is present on every equip screen and absent at the title and the hold (a usable "relic screen open" signal); **PARTIAL** means objects appear only while a screen is open but not on every equip screen; **No signal** means they are present on closed screens too; "No stack-resident Antique object" means the live object is not on the thread stacks either. The exit code is 0 unless the game never connected (the session waits up to 15 minutes).
+
+The rest of this document is reference. The manual endpoints the session uses are under "Advanced" in the relic screen section.
+
 ## What is read (build 1.03.3.0)
 
 | Step | Source | Status |
@@ -123,7 +150,9 @@ The persistent objects hold the state, so the mod can read them whole and the ap
 * the objects stay at the same addresses between captures (the capture re-validates and reports stale ones);
 * the per-class sizes for the classes with unknown allocation size (`0x4000`).
 
-### Maintainer session
+### Advanced: manual session with the endpoints (first round)
+
+The guided session at the top does this for you.
 
 Leave the selected hero unchanged unless a label says otherwise, and write down the hero shown at each label. For each label call the capture URL **twice** (same label twice; it takes a few seconds, the first call of a session also scans): `http://127.0.0.1:7878/api/mod/screen/capture?label=<x>`.
 
@@ -182,9 +211,9 @@ Stack captures are stored under the label like the heap captures (kind `stack`),
 * that a thread-stack hit stays at the same offset from the stack base from one open screen to the next (the keys depend on it; a moving frame shows up as different keys in the matrix);
 * the sizes `0x4000` for classes whose allocation size is unknown.
 
-#### Maintainer session
+#### Advanced: manual session with the endpoints (stack round)
 
-Same labels as before, with the fast endpoint: for each label call `http://127.0.0.1:7878/api/mod/screen/stack?label=<x>` **three times** (it is instant), then once `http://127.0.0.1:7878/api/mod/screen/capture?label=<x>`. Leave the selected hero unchanged unless a label says otherwise.
+The guided session above does this for you. Same labels as before, with the fast endpoint: for each label call `http://127.0.0.1:7878/api/mod/screen/stack?label=<x>` **three times** (it is instant), then once `http://127.0.0.1:7878/api/mod/screen/capture?label=<x>`. Leave the selected hero unchanged unless a label says otherwise.
 
 1. `titre`  2. `hold`  3. `equip_duchess` (Relic Rites, 6 slots of one vessel, Duchess)  4. `equip_ironeye` (switch hero inside the screen)  5. `equip_hero3` (a third hero, say which)  6. `vessels_duchess` (Change vessels)  7. `all_presets`  8. `save_preset_name`  9. `hold_again`
 
