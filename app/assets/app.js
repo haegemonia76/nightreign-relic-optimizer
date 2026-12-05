@@ -19,7 +19,6 @@ const S = {
   wasConnected: false,    // mod connection seen by the last state poll
   tab: "optimize",  // "optimize" | "loadouts"
   data: null,       // last /api/builds response
-  buildIdx: 0,      // selected build tab
   current: null,    // {build, hero} behind the Apply in game / Add preset buttons
 };
 
@@ -269,7 +268,7 @@ async function showBuilds() {
   const req = Loader.start(Boolean(S.data) || box.childElementCount > 0);
   let data;
   try {
-    data = await api(`/api/builds?profile=${S.profile}&hero=${S.hero}&mix=${encodeURIComponent(Mix.toQuery(S.mix))}&vessel=${S.vessel}${targetQuery()}${pins}`, undefined, req.signal);
+    data = await api(`/api/builds?profile=${S.profile}&hero=${S.hero}&mix=${encodeURIComponent(Mix.toQuery(S.mix))}&vessel=${S.vessel}&count=1${targetQuery()}${pins}`, undefined, req.signal);
   } catch (e) {
     if (!Loader.isLatest(req.id)) return;
     if (S.vessel !== "best") {
@@ -289,7 +288,6 @@ async function showBuilds() {
   }
   if (!Loader.done(req.id)) return;
   S.data = data;
-  S.buildIdx = 0;
   pinsApplied(data);
   renderVessels(data.vessels);
   renderBuilds();
@@ -298,21 +296,18 @@ async function showBuilds() {
 // While builds are being recomputed the shown ones are dimmed and cannot be
 // used (inert: no focus, no clicks, so no apply of a stale build).
 function setBuildsPending(on) {
-  for (const id of ["results", "build-tabs"]) {
-    const node = $(id);
-    node.classList.toggle("is-loading", on);
-    node.toggleAttribute("inert", on);
-    node.setAttribute("aria-busy", String(on));
-  }
+  const node = $("results");
+  node.classList.toggle("is-loading", on);
+  node.toggleAttribute("inert", on);
+  node.setAttribute("aria-busy", String(on));
   if (!on) $("results").style.minHeight = "";
 }
 
-// Skeleton placeholders with the layout of the real tabs and card; the
+// Skeleton placeholder with the layout of the real card; the
 // results box keeps its height so that the page does not jump.
 function setBuildsSkeleton(on) {
   const box = $("results");
-  const tabs = $("build-tabs");
-  for (const node of [box, tabs]) node.classList.toggle("is-skeleton", on);
+  box.classList.toggle("is-skeleton", on);
   if (!on) return;
   box.style.minHeight = `${box.offsetHeight}px`;
   S.current = null;
@@ -320,7 +315,6 @@ function setBuildsSkeleton(on) {
   parkActions();
   clearBuildChrome();
   updateGameButtons();
-  tabs.replaceChildren(...[0, 1, 2, 3, 4].map(() => el("button", { type: "button", class: "skel skel-tab", tabindex: "-1", "aria-hidden": "true" })));
   box.replaceChildren(skeletonCard());
 }
 
@@ -336,12 +330,11 @@ function skeletonCard() {
 }
 
 function clearBuildChrome() {
-  $("build-tabs").replaceChildren();
   $("legend").replaceChildren();
   $("apply-result").replaceChildren();
 }
 
-// The notices, build tabs, selected build and legend of S.data.
+// The notices, the build and the legend of S.data.
 function renderBuilds() {
   const data = S.data;
   const box = $("results");
@@ -360,6 +353,11 @@ function renderBuilds() {
     updateGameButtons();
     return;
   }
+  if (data.builds.length === 0 && data.pool_message) {
+    box.append(banner("warn", data.pool_message));
+    updateGameButtons();
+    return;
+  }
   if (data.builds.length === 0) {
     box.append(el("p", {
       text: data.vessel
@@ -372,16 +370,8 @@ function renderBuilds() {
   if (data.vessel && data.builds.some((b) => b.slots.some((s) => s.empty))) {
     box.append(banner("warn", "This vessel has fewer matching relics than slots, so the builds below leave some slots empty."));
   }
-  const tabs = $("build-tabs");
-  data.builds.forEach((b, i) => {
-    const t = el("button", { type: "button", role: "tab", "aria-selected": String(i === S.buildIdx) }, [
-      el("span", { text: `Build #${b.rank}` }),
-      el("b", { text: fmt(b.score) }),
-    ]);
-    t.onclick = () => { S.buildIdx = i; renderBuilds(); };
-    tabs.append(t);
-  });
-  const build = data.builds[S.buildIdx];
+  if (data.pool_message) box.append(banner("warn", data.pool_message));
+  const build = data.builds[0];
   S.current = { build, hero: data.hero };
   box.append(card(build));
   syncPinButtons();
@@ -487,7 +477,7 @@ function slotView(s) {
   const also = (s.also_on || []).length
     ? el("div", { class: "also-on", text: `Also equipped on: ${s.also_on.map((h) => h.name).join(", ")}` })
     : null;
-  return el("div", { class: s.deep ? "slot deep" : "slot" }, [head, list, also]);
+  return el("div", { class: s.deep ? "slot deep" : "slot" }, [head, targetFitBadge(s), list, also]);
 }
 
 async function openApply(build, hero) {
@@ -709,7 +699,7 @@ async function requestApply() {
   applyInGame(S.current.build, S.current.hero, $("apply-btn"), $("apply-result"));
 }
 
-// Apply in game works on the build shown in the selected build tab.
+// Apply in game works on the build shown.
 function updateGameButtons() {
   const btn = $("apply-btn");
   const why = $("game-why");

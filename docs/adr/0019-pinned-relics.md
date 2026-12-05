@@ -29,3 +29,17 @@ A shown build often has relics the player likes and others they do not. The only
 ## Not verified
 
 * Pins together with the Nightlord target on real data (covered by the generic scoring path, not exercised separately).
+
+## Update 2026-12-05: replace the unlocked relics, one build
+
+Maintainer feedback: after locking relics and re-running, the build did not change at all.
+
+**Diagnosis (confirmed).** The relics a player locks are the ones he likes in build 1, the optimum. With those as pins, the best completion of the free slots is the same set of relics that build 1 already had, so build 1 came back unchanged; only builds 2 to 5 differed. The relics he did not lock are the ones he dislikes, and the run was never told to avoid them.
+
+**Exclusions.** `Optimiser::with_excluded(HashSet<u32>)` removes relics (by handle) from the candidate pool, and `GET /api/builds` takes `exclude=<handle>,<handle>,...` (decimal handles). Validation (HTTP 400), in the style of `pin`: a value that is not a number, a handle listed twice, a handle that is not a relic of the profile, a handle that is also pinned, more than 300 entries. The sorted list is part of the response-cache key and the response echoes it as `excluded`, like `pins`. Excluded relics only leave the pool: stacking, mix, target, vessel ownership, pins and the diversity rule behave as before, and an empty list gives bit-identical output (tested). When the pool cannot fill every slot of the best build the response still carries that partial build (empty slots, as before) and a `pool_message`: "No more alternatives for N slot(s): clear the locks to start over". A pin that conflicts with the vessel keeps the `pin_conflict` behaviour and its message.
+
+**One build.** Builds 2 to 5 only offered near-copies of build 1 around the locked relics, so the UI now shows one build and requests `count=1`; the build tab strip is gone. The API keeps `count` (1 to 10) and its limits.
+
+**UI semantics of Re-run.** Pins are the locked relics of the shown build. Exclusions are the relics of the shown build that are not locked, plus those accumulated by earlier re-runs in the session. So each re-run replaces every unlocked relic by the best compatible alternative that was not already rejected. The compatible pool is the whole compatible inventory, which already contains the relics that used to appear in builds 2 to 5; no special pool is needed. The bar reads "N locked, M replaced so far" with **Re-run** (enabled with at least one lock) and **Clear locks**, which resets the pins and the accumulated exclusions and runs a plain search. Changing the hero, the profile, the save or the vessel clears both; changing the mix or the target keeps both and sends them again. A replaced relic's card is a normal card. A re-run is refused in the bar once the exclusions would pass the server's 300. The pure logic is in `relicpins.js` (`rerun`, `clear`, `query`, `bar`), tested with node.
+
+**Verified.** Core: pins and exclusions against the exhaustive reference on 400 random small inventories (no excluded relic in any build, partial builds exercised, empty builds never proposed), and a real-data run (needs `NR_SAVE` and `NR_GAME_DIR`) of two re-run rounds per hero. App: `exclude` validation, cache-key separation, echo and `pool_message` in unit tests.

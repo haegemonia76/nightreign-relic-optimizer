@@ -13,14 +13,21 @@
 # weakness         chip text of the design (a UI label, not derived).
 # group, phase     entries sharing a `group` are phases of one boss card.
 #
-# How a target scales the Damage weight profile (`core/src/target.rs`):
+# How a target scales the weight profile (`core/src/target.rs`):
 #   damage group factor  = clamp((1 + mean(modifier of the group's types) / 100)
 #                                ^ exponent, floor, cap)          ([scaling])
+#                          or `avoid_factor` (<= 0) when the mean is at or
+#                          below `avoid_from`
 #   status factor        = [status_factors] by resistance level
-# A factor multiplies the final weight of the effect ids it names, only for the
-# Damage objective. Effects outside every group below keep their weight. A
-# neutral group (mean modifier 0) has factor exactly 1, so a target changes
-# nothing it does not have a number for. All numbers are FIRST GUESSES.
+#   mix compensation     = a positive factor f becomes
+#                          f ^ (1 + mix_gain * (1 - Damage share))
+# A factor multiplies the final weight of the effect ids it names, for EVERY
+# objective (what a boss takes or resists is true whatever the build is for).
+# Effects outside every group below keep their weight. A neutral group (mean
+# modifier 0) has factor exactly 1, so a target changes nothing it does not
+# have a number for. All numbers are FIRST GUESSES.
+# `label` names a group or status in the UI (relic badges); `fit_threshold`
+# below decides which damage groups are shown as weak / resisted.
 
 version = 1
 source = "Nightreign expedition boss damage-negation and status-resistance chart (community Google Sheet 134JlFlHDE-dBV-le58d8Z-b-nbpx7Gem3qi_KdGfbgs, gid 799681995), read 2026-12-04"
@@ -33,7 +40,8 @@ high = 541
 
 # Multiplier of a status-buildup weight per resistance level. First guess.
 # A low resistance is rewarded (the chart's weak status), a high one or
-# immunity makes the buildup effects nearly or entirely worthless.
+# immunity makes the buildup effects nearly or entirely worthless. `immune` may
+# be negative (a relic worth less than nothing); the others stay >= 0.
 [status_factors]
 immune = 0.0
 high = 0.15
@@ -44,13 +52,27 @@ low = 2.5
 # applies to that damage type; `exponent` amplifies it because the base weights
 # are far apart (a physical attack effect weighs 0.75-1.0, an elemental one
 # 0.23-0.45): with exponent 1 a +35 % weakness moved a 0.23 weight to 0.31 and
-# no relic ever changed (ADR 0012, update of 2026-12-04). exponent 2 gives
-# +35 % -> 1.82, +40 % -> 1.96, +20 % -> 1.44, -20 % -> 0.64, -50 % -> 0.25.
+# no relic ever changed (ADR 0012, update of 2026-12-04). exponent 4 gives
+# +35 % -> 3.3, +40 % -> 3.5 (cap), +20 % -> 2.07, -15 % -> 0.52, -20 % -> 0.41.
 # `floor` keeps a resisted type from vanishing, `cap` bounds a weakness.
+# `mix_gain`: with a Damage share below 100 % the other objectives dilute the
+# target (a 40 % Damage share halves a typed weight against the stats the other
+# shares weigh), so a positive factor is raised to 1 + mix_gain * (1 - share):
+# 0 is off, 0.5 gives f ^ 1.3 at a 40 % share (ADR 0012, update 2026-12-05).
+# `avoid_from` / `avoid_factor`: a damage group whose mean modifier is at or
+# below `avoid_from` (percent) gets the factor `avoid_factor` (negative, so a
+# relic carrying only that type is worth less than a relic with nothing and is
+# proposed only when no other relic fits the slot).
 [scaling]
 exponent = 4.0
 floor = 0.2
 cap = 3.5
+# Mean modifier (percent) from which a damage group is shown as weak / resisted
+# on a relic card (`Fit`); the weights do not use it.
+fit_threshold = 5.0
+mix_gain = 0.5
+avoid_from = -20.0
+avoid_factor = -0.25
 
 # Damage type groups. `types` are averaged because a weapon's physical damage
 # type is not known to the optimiser; `categories` are weight categories whose
@@ -63,25 +85,30 @@ cap = 3.5
 # magma, lightning, golden shockwave). Statuses and elements of the
 # Frost / Rot / Poison kind are handled by [status.*], not here.
 [damage.physical]
+label = "Physical"
 types = ["standard", "slash", "strike", "pierce"]
 categories = ["physical_attack"]
 
 [damage.magic]
+label = "Magic"
 types = ["magic"]
 categories = ["magic_attack"]
 effects = [8110800, 8110801, 8110802, 8110803, 7120000, 8610300]
 
 [damage.fire]
+label = "Fire"
 types = ["fire"]
 categories = ["fire_attack"]
 effects = [8110700, 8110701, 8110702, 8110703, 7120100, 8610400, 8630500, 8881500]
 
 [damage.lightning]
+label = "Lightning"
 types = ["lightning"]
 categories = ["lightning_attack"]
 effects = [8110900, 8110901, 8110902, 8110903, 7120200, 8610500, 8630700, 8882100]
 
 [damage.holy]
+label = "Holy"
 types = ["holy"]
 categories = ["holy_attack"]
 effects = [8111000, 8111001, 8111002, 8111003, 7120300, 8610600, 8630800, 8881000]
@@ -92,21 +119,27 @@ effects = [8111000, 8111001, 8111002, 8111003, 7120300, 8610600, 8630800, 888100
 # "<status> in vicinity"), which are dead weight against a boss that resists it.
 # (Poison & Rot in Vicinity, 7260800, names two statuses and is left out.)
 [status.poison]
+label = "Poison"
 effects = [8110000, 8110001, 8110002, 8110010, 8110011, 8110012, 8690000, 6260000, 6260001, 7260000, 7120500]
 
 [status.rot]
+label = "Scarlet Rot"
 effects = [8110400, 8110401, 8110402, 8110410, 8110411, 8110412, 8690200, 6260300, 6260301, 7260300]
 
 [status.bleed]
+label = "Blood Loss"
 effects = [8110100, 8110101, 8110102, 8110110, 8110111, 8110112, 7120600]
 
 [status.frostbite]
+label = "Frostbite"
 effects = [8110500, 8110501, 8110502, 8110510, 8110511, 8110512, 8690300, 6260400, 6260401, 7260400, 7120400]
 
 [status.sleep]
+label = "Sleep"
 effects = [8110200, 8110201, 8110202, 8110210, 8110211, 8110212, 8690400, 6600000, 6600001, 8882500]
 
 [status.madness]
+label = "Madness"
 effects = [8690100, 6600100, 6600101]
 
 [[targets]]

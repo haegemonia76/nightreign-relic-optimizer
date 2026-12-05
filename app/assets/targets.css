@@ -32,3 +32,7 @@
   .target-row select { background-color: var(--raised); }
   .target-chip { font-size: 10px; }
 }
+/* Target fit badge on a relic card (ADR 0012, update 2026-12-05). */
+.fit-badge { display: inline-block; margin: 2px 0 4px; padding: 1px 8px; border-radius: 999px; font-size: 11px; border: 1px solid var(--line); background: var(--bg); color: var(--muted); }
+.fit-badge.fit-weak { border-color: #24452f; background: var(--ok-bg); color: var(--ok); }
+.fit-badge.fit-resisted { border-color: #6b2a2d; background: #2a1517; color: #e5806f; }

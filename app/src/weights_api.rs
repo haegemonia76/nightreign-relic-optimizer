@@ -227,6 +227,7 @@ impl AppState {
             None,
             DEFAULT_COUNT,
             Vec::new(),
+            Vec::new(),
         )]
             .builds;
         let rows = contribution_rows(
@@ -434,6 +435,7 @@ mod tests {
                 None,
                 None,
                 5,
+                Vec::new(),
                 Vec::new(),
             ),
             crate::api::CachedBuilds {

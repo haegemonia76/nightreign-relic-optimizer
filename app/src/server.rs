@@ -199,18 +199,20 @@ fn profile_param(query: &str) -> Result<usize, ApiError> {
         .ok_or_else(|| ApiError::new(400, "bad_request", "`profile` must be a number"))
 }
 
-/// `pin=<handle>,<handle>,...`: decimal relic handles (the `ga_handle` of the
-/// builds). Absent or empty means no pins. Count, duplicates and relic
-/// validity are checked by `AppState::builds_pinned`.
-fn pins_param(query: &str) -> Result<Vec<u32>, ApiError> {
-    let Some(list) = query_param(query, "pin") else {
+/// `pin=<handle>,...` or `exclude=<handle>,...`: decimal relic handles (the
+/// `ga_handle` of the builds). Absent or empty means none. Count, duplicates
+/// and relic validity are checked by `AppState::builds_pinned`.
+fn handles_param(query: &str, name: &str) -> Result<Vec<u32>, ApiError> {
+    let Some(list) = query_param(query, name) else {
         return Ok(Vec::new());
     };
     list.split(',')
         .filter(|h| !h.is_empty())
         .map(|h| {
             h.parse::<u32>().map_err(|_| {
-                ApiError::bad("`pin` must be a comma-separated list of relic handles (numbers)")
+                ApiError::bad(format!(
+                    "`{name}` must be a comma-separated list of relic handles (numbers)"
+                ))
             })
         })
         .collect()
@@ -259,8 +261,18 @@ fn api(state: &mut AppState, req: &HttpRequest) -> Result<Value, ApiError> {
                     ApiError::bad(format!("`count` must be a number from 1 to {MAX_COUNT}"))
                 })?,
             };
-            let pins = pins_param(&req.query)?;
-            state.builds_pinned(profile, hero, &mix, vessel, target.as_deref(), count, &pins)
+            let pins = handles_param(&req.query, "pin")?;
+            let excluded = handles_param(&req.query, "exclude")?;
+            state.builds_pinned(
+                profile,
+                hero,
+                &mix,
+                vessel,
+                target.as_deref(),
+                count,
+                &pins,
+                &excluded,
+            )
         }
         ("GET", "/api/targets") => Ok(crate::targets_api::targets_json()),
         ("GET", "/api/loadouts") => {

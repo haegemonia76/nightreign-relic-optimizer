@@ -259,7 +259,7 @@ effects = { 3 = -2.0 }
     }
 
     #[test]
-    fn the_target_scales_only_the_damage_component() {
+    fn the_target_scales_every_component_of_the_mix() {
         let base = WeightProfile::builtin(None).unwrap().0;
         let set = TargetSet::builtin();
         let mix = Mix::parse("damage:50,survivability:50").unwrap();
@@ -267,7 +267,7 @@ effects = { 3 = -2.0 }
         let m_plain = base.mixed(hero, &mix);
         let mut changed = 0;
         for target in &set.targets {
-            let scaled = set.scale(&base, target);
+            let scaled = set.scale(&base, target, mix.share(Objective::Damage));
             let m_scaled = scaled.mixed(hero, &mix);
             for group in &set.damage_groups {
                 for id in group
@@ -277,10 +277,15 @@ effects = { 3 = -2.0 }
                 {
                     let d0 = base.weight(hero, Objective::Damage, id);
                     let d1 = scaled.weight(hero, Objective::Damage, id);
-                    let s = base.weight(hero, Objective::Survivability, id);
-                    assert_eq!(scaled.weight(hero, Objective::Survivability, id), s);
-                    assert_eq!(m_plain.weight(hero, CARRIER, id), 0.5 * d0 + 0.5 * s);
-                    assert_eq!(m_scaled.weight(hero, CARRIER, id), 0.5 * d1 + 0.5 * s);
+                    let s0 = base.weight(hero, Objective::Survivability, id);
+                    let s1 = scaled.weight(hero, Objective::Survivability, id);
+                    assert_eq!(m_plain.weight(hero, CARRIER, id), 0.5 * d0 + 0.5 * s0);
+                    assert_eq!(m_scaled.weight(hero, CARRIER, id), 0.5 * d1 + 0.5 * s1);
+                    // One factor for both objectives: a boss resists whatever
+                    // the build is for.
+                    if d0 != 0.0 && s0 != 0.0 {
+                        assert!((d1 / d0 - s1 / s0).abs() < 1e-12);
+                    }
                     changed += usize::from(d0 != d1);
                 }
             }

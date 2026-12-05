@@ -1,40 +1,48 @@
 "use strict";
 
-// Relic locks (ADR 0019): the player locks single relics of the shown build
-// and re-runs the optimiser; every new build keeps them. Page state only.
+// Relic locks and replacements (ADR 0019): the player locks the relics of the
+// shown build he likes and re-runs the optimiser. Every re-run keeps the
+// locked relics, and replaces every other relic of the shown build by the best
+// compatible alternative that was not already rejected. Page state only.
 //
 // RelicPins (pure, no DOM, tested with `node app/tests/js/relicpins.test.js`)
-// holds the locked handles; the glue below draws the padlock on the relic
-// cards and the bar above the build tabs. It is loaded before app.js and uses
-// the page globals (S, el, $, showBuilds, lockIcon) only when called. Text is
-// inserted with textContent only.
+// holds the locked handles and the rejected ones (sent as `exclude`); the glue
+// below draws the padlock on the relic cards and the bar above the build. It
+// is loaded before app.js and uses the page globals (S, el, $, showBuilds,
+// lockIcon) only when called. Text is inserted with textContent only.
 (function (root, factory) {
   if (typeof module === "object" && module.exports) module.exports = factory();
   else root.RelicPins = factory();
 })(typeof self !== "undefined" ? self : this, function () {
   // At least one slot of the build stays free for the optimiser.
   const MAX = 5;
+  // The server refuses more exclusions than this (MAX_EXCLUDED in api.rs).
+  const MAX_EXCLUDED = 300;
   const FULL_MESSAGE = `At most ${MAX} relics can be locked. Unlock one first.`;
+  const EXHAUSTED_MESSAGE = "Too many relics were replaced already. Clear the locks to start over.";
 
-  // State: pins (locked handles, in the order they were locked), scope (what
-  // the pins belong to) and applied (the pins the shown results were computed
-  // with, as the server echoed them) and conflict (those results are a
-  // pin_conflict: no build keeps the locks).
+  // State: pins (locked handles, in the order they were locked), excluded
+  // (relics rejected by earlier re-runs of this session), scope (what both
+  // belong to), applied ({pins, excluded}: what the shown results were
+  // computed with, as the server echoed them) and conflict (those results are
+  // a pin_conflict: no build keeps the locks).
+  const none = () => ({ pins: [], excluded: [] });
   function empty() {
-    return { pins: [], scope: null, applied: [], conflict: false };
+    return { pins: [], excluded: [], scope: null, applied: none(), conflict: false };
   }
 
-  // What the pins belong to: the loaded save, its profile, the hero and the
+  // What the locks belong to: the loaded save, its profile, the hero and the
   // vessel selection. The mix and the target are not part of it: changing
-  // them keeps the locks, and they are sent again with the next request.
+  // them keeps the locks and the rejected relics, and they are sent again with
+  // the next request.
   function scopeOf({ save, profile, hero, vessel }) {
     return [save, profile, hero, vessel].join("|");
   }
 
-  // Locks follow their scope: another one clears them.
+  // Locks and rejections follow their scope: another one clears them.
   function sync(st, scope) {
     if (st.scope === null) return { ...st, scope };
-    return st.scope === scope ? st : { pins: [], scope, applied: [], conflict: false };
+    return st.scope === scope ? st : { ...empty(), scope };
   }
 
   const has = (st, handle) => st.pins.includes(handle);
@@ -48,37 +56,48 @@
   }
 
   // Records what the last response was computed with.
-  function setApplied(st, handles, conflict = false) {
-    return { ...st, applied: [...(handles || [])], conflict };
+  function setApplied(st, pins, excluded, conflict = false) {
+    return { ...st, applied: { pins: [...(pins || [])], excluded: [...(excluded || [])] }, conflict };
   }
 
-  // Removes every lock. `rerun` tells whether the shown results were computed
-  // with locks, so that a plain run must replace them.
+  // Re-run: the relics of the shown build that are not locked join the
+  // rejected ones, so that none of them comes back. `shown` is the handles of
+  // the shown build. { state, refused, message }: refused (nothing changes)
+  // when the server could not take that many exclusions.
+  function rerun(st, shown) {
+    const next = [...st.excluded];
+    for (const h of shown || []) if (!st.pins.includes(h) && !next.includes(h)) next.push(h);
+    if (next.length > MAX_EXCLUDED) return { state: st, refused: true, message: EXHAUSTED_MESSAGE };
+    return { state: { ...st, excluded: next }, refused: false, message: "" };
+  }
+
+  // Removes every lock and every rejection. `rerun` tells whether the shown
+  // results were computed with any, so that a plain run must replace them.
   function clear(st) {
-    return { state: { ...st, pins: [] }, rerun: st.applied.length > 0 };
+    const used = st.applied.pins.length > 0 || st.applied.excluded.length > 0;
+    return { state: { ...st, pins: [], excluded: [] }, rerun: used };
   }
 
-  // The `pin` parameter of /api/builds ("" without locks).
+  // The `pin` and `exclude` parameters of /api/builds ("" without any).
   function query(st) {
-    return st.pins.length ? `&pin=${st.pins.join(",")}` : "";
+    return (st.pins.length ? `&pin=${st.pins.join(",")}` : "") + (st.excluded.length ? `&exclude=${st.excluded.join(",")}` : "");
   }
-
-  const relics = (n) => `${n} relic${n === 1 ? "" : "s"}`;
 
   // What the bar shows. Hidden without locks unless the shown results still
-  // are a locked run (their note and Clear locks stay reachable).
+  // used locks or rejections (their note and Clear locks stay reachable).
   function bar(st) {
     const n = st.pins.length;
-    const a = st.applied.length;
+    const m = st.excluded.length;
+    const used = st.applied.pins.length > 0 || st.applied.excluded.length > 0;
     return {
-      visible: n > 0 || a > 0,
-      count: n > 0 ? `${relics(n)} locked` : "No relics locked",
-      note: a > 0 && st.conflict ? "No build can keep these locked relics" : a > 0 ? `Showing builds that keep ${a} locked relic${a === 1 ? "" : "s"}` : "",
+      visible: n > 0 || m > 0 || used,
+      count: `${n} locked, ${m} replaced so far`,
+      note: used && st.conflict ? "No build can keep these locked relics" : "",
       canRerun: n > 0,
     };
   }
 
-  return { MAX, FULL_MESSAGE, empty, scopeOf, sync, has, toggle, setApplied, clear, query, bar };
+  return { MAX, MAX_EXCLUDED, FULL_MESSAGE, EXHAUSTED_MESSAGE, empty, scopeOf, sync, has, toggle, setApplied, rerun, clear, query, bar };
 });
 
 // ---------------------------------------------------------------------------
@@ -96,20 +115,21 @@ function pinScope() {
   });
 }
 
-// Called by showBuilds before it requests builds: locks of another hero,
-// profile, save or vessel selection are dropped. Returns the query part.
+// Called by showBuilds before it requests builds: locks and rejected relics
+// of another hero, profile, save or vessel selection are dropped. Returns the query part.
 function pinsForRequest() {
-  const before = RP.st.pins.length;
+  const before = RP.st;
   RP.st = RelicPins.sync(RP.st, pinScope());
-  if (RP.st.pins.length !== before) RP.msg = "";
+  if (RP.st !== before) RP.msg = "";
   syncPinButtons();
   renderPinBar();
   return RelicPins.query(RP.st);
 }
 
-// Called with every /api/builds answer: the locks it was computed with.
+// Called with every /api/builds answer: the locks and exclusions it was
+// computed with.
 function pinsApplied(data) {
-  RP.st = RelicPins.setApplied(RP.st, data.pins, data.builds.length === 0 && Boolean(data.pin_message));
+  RP.st = RelicPins.setApplied(RP.st, data.pins, data.excluded, data.builds.length === 0 && Boolean(data.pin_message));
   renderPinBar();
 }
 
@@ -155,10 +175,14 @@ function renderPinBar() {
         el("button", { type: "button", id: "pin-clear" }),
       ]),
     );
-    $("pin-rerun").textContent = "Re-run with locked relics";
+    $("pin-rerun").textContent = "Re-run";
     $("pin-clear").textContent = "Clear locks";
     $("pin-rerun").addEventListener("click", () => {
-      RP.msg = "";
+      const shown = S.current ? S.current.build.slots.filter((s) => !s.empty).map((s) => s.ga_handle) : [];
+      const r = RelicPins.rerun(RP.st, shown);
+      RP.st = r.state;
+      RP.msg = r.message;
+      if (r.refused) return renderPinBar();
       showBuilds();
     });
     $("pin-clear").addEventListener("click", () => {

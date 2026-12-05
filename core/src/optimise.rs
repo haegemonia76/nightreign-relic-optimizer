@@ -1491,6 +1491,7 @@ pub struct Optimiser<'a> {
     allow_inert: bool,
     limit: usize,
     pinned: HashSet<u32>,
+    excluded: HashSet<u32>,
 }
 
 impl<'a> Optimiser<'a> {
@@ -1513,6 +1514,7 @@ impl<'a> Optimiser<'a> {
             allow_inert: true,
             limit: TOP_N,
             pinned: HashSet::new(),
+            excluded: HashSet::new(),
         }
     }
 
@@ -1566,6 +1568,15 @@ impl<'a> Optimiser<'a> {
         self
     }
 
+    /// Removes relics by handle from the candidate pool (ADR 0019, update):
+    /// they appear in no returned build. Nothing else changes (stacking, mix,
+    /// target, vessels, pins). Default: none. Callers keep pins and exclusions
+    /// disjoint; an excluded pin is simply not a candidate.
+    pub fn with_excluded(mut self, excluded: HashSet<u32>) -> Self {
+        self.excluded = excluded;
+        self
+    }
+
     /// Whether the relic with this handle is a candidate of `hero`.
     pub fn is_candidate(&self, hero: Hero, objective: Objective, handle: u32) -> bool {
         let only = HashSet::from([handle]);
@@ -1595,6 +1606,9 @@ impl<'a> Optimiser<'a> {
         let mut out = Vec::new();
         'relics: for relic in &self.profile.relics {
             if only.is_some_and(|o| !o.contains(&relic.ga_handle)) {
+                continue;
+            }
+            if self.excluded.contains(&relic.ga_handle) {
                 continue;
             }
             let Some(param) = self.regulation.relic(relic.real_item_id as i32) else {
@@ -2925,6 +2939,63 @@ mod tests {
         assert!(plain.iter().all(|b| !pins.is_subset(&handles_of(b))) || plain.len() < TOP_N);
     }
 
+    /// The candidate pool the optimiser sees once `excluded` handles are
+    /// removed (what `Optimiser::with_excluded` does in `candidates_of`).
+    fn pool_without(cands: &[Candidate], excluded: &HashSet<u32>) -> Vec<Candidate> {
+        cands
+            .iter()
+            .filter(|c| !excluded.contains(&c.ga_handle))
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn exclusions_and_pins_match_brute_force_and_no_excluded_relic_appears() {
+        let mut rng = Rng(0x00E5_C1ED_0042);
+        let (mut checked, mut partial) = (0, 0);
+        for case in 0..400 {
+            let (all, vessels) = random_inventory(&mut rng);
+            let mut excluded = HashSet::new();
+            for _ in 0..rng.below(6) {
+                excluded.insert(all[rng.below(all.len() as u64) as usize].ga_handle);
+            }
+            let cands = pool_without(&all, &excluded);
+            if cands.is_empty() {
+                continue;
+            }
+            let mut pins = HashSet::new();
+            for _ in 0..rng.below(3) {
+                pins.insert(cands[rng.below(cands.len() as u64) as usize].ga_handle);
+            }
+            // The empty build is never proposed.
+            let mut want = brute_pinned(&cands, &vessels, &pins, TOP_N + 1);
+            want.retain(|w| w.1 > 0);
+            want.truncate(TOP_N);
+            match best_builds_pinned(&cands, &vessels, TOP_N, RELIC_SLOTS, &pins) {
+                Err(_) => assert!(want.is_empty(), "case {case}: conflict but builds exist"),
+                Ok(got) => {
+                    assert_eq!(got.len(), want.len(), "case {case}");
+                    for (g, w) in got.iter().zip(&want) {
+                        assert!(
+                            (g.score - w.0).abs() < 1e-9 && g.filled() == w.1,
+                            "case {case}: {} {w:?}",
+                            g.score
+                        );
+                    }
+                    for b in &got {
+                        check_build(b, &cands, &vessels);
+                        assert!(handles_of(b).is_disjoint(&excluded), "case {case}");
+                        assert!(pins.is_subset(&handles_of(b)));
+                        partial += usize::from(b.filled() < RELIC_SLOTS);
+                    }
+                    checked += usize::from(!got.is_empty());
+                }
+            }
+        }
+        assert!(checked > 100, "only {checked} cases had builds");
+        assert!(partial > 0, "no case exercised an exhausted pool");
+    }
+
     #[test]
     fn without_pins_the_output_is_unchanged() {
         let mut rng = Rng(0xB17_1DE);
@@ -3059,6 +3130,46 @@ mod tests {
                     "{hero:?}: {n} pins {took:?} ({} builds), plain {plain_time:?}",
                     got.len()
                 );
+            }
+        }
+    }
+
+    /// Excluding the unlocked relics of the best build and re-running replaces
+    /// them, round after round, and keeps the pins; no exclusion is identical.
+    #[test]
+    fn real_data_exclusions_replace_the_unlocked_relics() {
+        let Some((reg, profile, _)) = real_inputs() else {
+            eprintln!("NR_SAVE / NR_GAME_DIR not set, skipping");
+            return;
+        };
+        let (weights, _) = WeightProfile::builtin(None).unwrap();
+        let plain = Optimiser::new(&profile, &reg, &weights);
+        let empty = Optimiser::new(&profile, &reg, &weights).with_excluded(HashSet::new());
+        for hero in Hero::ALL {
+            let a = plain.optimise(hero, Objective::Damage);
+            let b = empty.optimise(hero, Objective::Damage);
+            assert_eq!(a.len(), b.len());
+            for (x, y) in a.iter().zip(&b) {
+                assert_eq!(x.score.to_bits(), y.score.to_bits());
+                assert_eq!(x.handles(), y.handles());
+            }
+            let Some(first) = a.first() else { continue };
+            let shown: Vec<u32> = first.handles().iter().flatten().copied().collect();
+            let pins: HashSet<u32> = shown.iter().copied().take(2).collect();
+            let mut excluded: HashSet<u32> = HashSet::new();
+            let mut current = shown;
+            for _ in 0..2 {
+                excluded.extend(current.iter().filter(|h| !pins.contains(h)));
+                let opt = Optimiser::new(&profile, &reg, &weights)
+                    .with_pinned(pins.clone())
+                    .with_excluded(excluded.clone())
+                    .with_limit(1);
+                let got = opt.optimise(hero, Objective::Damage);
+                let Some(build) = got.first() else { break };
+                current = build.handles().iter().flatten().copied().collect();
+                let set: HashSet<u32> = current.iter().copied().collect();
+                assert!(pins.is_subset(&set), "{hero:?}: pin lost");
+                assert!(set.is_disjoint(&excluded), "{hero:?}: excluded relic back");
             }
         }
     }

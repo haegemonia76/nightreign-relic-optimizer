@@ -20,7 +20,7 @@ use nr_core::save::apply::{ApplyError, BuildRequest, GameProbe, WritePolicy, app
 use nr_core::save::container::Container;
 use nr_core::save::profile::{Ownership, Profile, ProfileError, RELIC_SLOTS, VesselUnlock};
 use nr_core::stacking::{StackMode, StackTable};
-use nr_core::target::TargetSet;
+use nr_core::target::{Fit, TargetSet, relic_fit};
 use nr_core::weights::{Hero, Objective, WeightProfile};
 use serde_json::{Value, json};
 
@@ -113,7 +113,7 @@ pub struct LoadedProfile {
 }
 
 /// (profile, hero, normalised mix, vessel, target, count, pinned handles
-/// ascending); a `None` vessel is the best of all usable vessels, a `None`
+/// ascending, excluded handles ascending); a `None` vessel is the best of all usable vessels, a `None`
 /// target the general-purpose weights. Only a mix with a Damage share carries
 /// a target.
 pub(crate) type CacheKey = (
@@ -124,10 +124,14 @@ pub(crate) type CacheKey = (
     Option<String>,
     usize,
     Vec<u32>,
+    Vec<u32>,
 );
 
 /// Most relics a request can pin: at least one slot stays free.
 pub const MAX_PINS: usize = 5;
+
+/// Most relics a request can exclude from the candidate pool (ADR 0019).
+pub const MAX_EXCLUDED: usize = 300;
 
 /// Builds of one cache entry with their score under each active objective.
 #[derive(Debug)]
@@ -237,6 +241,18 @@ fn make_optimiser<'a>(
         .with_values(data.values.as_fn())
         .with_rates(data.values.rate_fn())
         .with_stacking(stacking)
+}
+
+/// With exclusions in force, the sentence telling that the pool is too small
+/// to fill the best build (`N` empty slots); `None` otherwise. Not given for a
+/// pin conflict (its own message applies).
+fn pool_message(excluding: bool, no_conflict: bool, builds: &[Build]) -> Option<String> {
+    if !excluding || !no_conflict {
+        return None;
+    }
+    let empty = RELIC_SLOTS - builds.first().map_or(0, Build::filled);
+    (empty > 0)
+        .then(|| format!("No more alternatives for {empty} slot(s): clear the locks to start over"))
 }
 
 /// One sentence for the pin conflicts of a request, `None` without any.
@@ -684,7 +700,7 @@ impl AppState {
         target: Option<&str>,
         count: usize,
     ) -> Result<Value, ApiError> {
-        self.builds_pinned(profile, hero, mix, vessel, target, count, &[])
+        self.builds_pinned(profile, hero, mix, vessel, target, count, &[], &[])
     }
 
     /// [`AppState::builds_for`] where every returned build must contain all
@@ -694,6 +710,12 @@ impl AppState {
     /// and `pin_conflicts` lists the reasons (`code`, `message`, `vessel_ids`)
     /// with a summary in `pin_message`. Pins are part of the cache key; a
     /// conflict is not cached (nothing is searched).
+    ///
+    /// `excluded` (save handles, ADR 0019 update) removes relics from the
+    /// candidate pool: at most [`MAX_EXCLUDED`], no duplicates, each a relic
+    /// of the profile and not also pinned, else a 400. Echoed as `excluded`
+    /// and part of the cache key. When the remaining pool cannot fill every
+    /// slot of the best build, `pool_message` says how many slots stay empty.
     #[allow(clippy::too_many_arguments)]
     pub fn builds_pinned(
         &mut self,
@@ -704,6 +726,7 @@ impl AppState {
         target: Option<&str>,
         count: usize,
         pins: &[u32],
+        excluded: &[u32],
     ) -> Result<Value, ApiError> {
         if !(1..=MAX_COUNT).contains(&count) {
             return Err(ApiError::bad(format!(
@@ -721,7 +744,8 @@ impl AppState {
             })
             .transpose()?
             .filter(|_| mix.share(Objective::Damage) > 0.0);
-        let scaled = target.map(|t| targets.scale(&self.weights, t));
+        let scaled = target.map(|t| targets.scale(&self.weights, t, mix.share(Objective::Damage)));
+        let fits = target.map(|t| targets.fits(&self.weights, t));
         let data = self.data.as_ref().map_err(|why| {
             ApiError::new(
                 409,
@@ -790,6 +814,32 @@ impl AppState {
                 }
             }
         }
+        let mut excluded = excluded.to_vec();
+        excluded.sort_unstable();
+        if excluded.len() > MAX_EXCLUDED {
+            return Err(ApiError::bad(format!(
+                "at most {MAX_EXCLUDED} relics can be excluded (`exclude` has {})",
+                excluded.len()
+            )));
+        }
+        if let Some(w) = excluded.windows(2).find(|w| w[0] == w[1]) {
+            return Err(ApiError::bad(format!(
+                "`exclude` lists relic {} more than once",
+                w[0]
+            )));
+        }
+        for &h in &excluded {
+            if lp.profile.relic(h).is_none() {
+                return Err(ApiError::bad(format!(
+                    "`exclude` {h} is not a relic of this profile"
+                )));
+            }
+            if pins.binary_search(&h).is_ok() {
+                return Err(ApiError::bad(format!(
+                    "`exclude` {h} is also locked (`pin`)"
+                )));
+            }
+        }
         let key = (
             profile,
             hero,
@@ -798,6 +848,7 @@ impl AppState {
             target.map(|t| t.id.clone()),
             count,
             pins.clone(),
+            excluded.clone(),
         );
         let cached = cache.contains_key(&key);
         let started = Instant::now();
@@ -809,7 +860,8 @@ impl AppState {
             let mixed = weights.mixed(hero, mix);
             let optimiser = make_optimiser(&lp.profile, data, &mixed, &self.stacking)
                 .with_limit(count)
-                .with_pinned(pins.iter().copied().collect());
+                .with_pinned(pins.iter().copied().collect())
+                .with_excluded(excluded.iter().copied().collect());
             let builds = match optimiser.optimise_checked(hero, CARRIER, vessel) {
                 Ok(builds) => builds,
                 Err(why) => {
@@ -844,6 +896,7 @@ impl AppState {
             objective_scores: Vec::new(),
         };
         let entry = cache.get(&key).unwrap_or(&empty);
+        let pool_message = pool_message(!excluded.is_empty(), conflicts.is_empty(), &entry.builds);
         let builds: Vec<Value> = entry
             .builds
             .iter()
@@ -852,6 +905,9 @@ impl AppState {
             .map(|(i, (b, scores))| {
                 let mut json = build_json(i + 1, b, data, &lp.profile, &states, &elsewhere);
                 json["target"] = json!(target.map(|t| t.id.as_str()));
+                if let Some(fits) = &fits {
+                    attach_target_fit(&mut json, fits);
+                }
                 json["objective_scores"] = scores
                     .iter()
                     .map(|&(o, s)| (objective_key(o), json!(s)))
@@ -874,12 +930,14 @@ impl AppState {
             "cached": cached,
             "elapsed_ms": elapsed_ms,
             "pins": pins,
+            "excluded": excluded,
             "pin_conflicts": conflicts.iter().map(|c| json!({
                 "code": c.code,
                 "message": c.message,
                 "vessel_ids": c.vessel_ids,
             })).collect::<Vec<_>>(),
             "pin_message": pin_message(&conflicts, vessel.is_some()),
+            "pool_message": pool_message,
             "builds": builds,
         }))
     }
@@ -1168,6 +1226,35 @@ fn build_json(
         "slots": slots,
         "handles": build.handles().map(|h| h.unwrap_or(0)),
     })
+}
+
+/// Adds `target_fit` to every placed relic of a build JSON: `{kind, labels,
+/// others}` from the relic's non-curse effects against the target's `fits`
+/// (see [`nr_core::target::relic_fit`]); `kind` is `neutral` when the target
+/// has nothing to say about the relic.
+fn attach_target_fit(build: &mut Value, fits: &HashMap<u32, Fit>) {
+    let Some(slots) = build["slots"].as_array_mut() else {
+        return;
+    };
+    for slot in slots.iter_mut().filter(|s| s["empty"] == false) {
+        let ids: Vec<u32> = slot["effects"]
+            .as_array()
+            .map(|es| {
+                es.iter()
+                    .filter(|e| e["curse"] == false)
+                    .filter_map(|e| e["effect_id"].as_u64().map(|id| id as u32))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let fit = relic_fit(fits, &ids);
+        slot["target_fit"] = json!({
+            "kind": fit.kind.key(),
+            "labels": fit.labels,
+            "others": fit.others.iter()
+                .map(|(k, l)| json!({"kind": k.key(), "label": l}))
+                .collect::<Vec<_>>(),
+        });
+    }
 }
 
 #[cfg(test)]
@@ -1490,7 +1577,7 @@ mod tests {
     fn pins_are_validated() {
         let mut st = pin_state();
         let mut pinned =
-            |pins: &[u32]| st.builds_pinned(2, Hero::Ironeye, &dmg(), None, None, 5, pins);
+            |pins: &[u32]| st.builds_pinned(2, Hero::Ironeye, &dmg(), None, None, 5, pins, &[]);
         let many = [1, 2, 3, 4, 5, 6].map(|n| 0xC000_0000 + n);
         let e = pinned(&many).unwrap_err();
         assert_eq!(e.status, 400);
@@ -1520,7 +1607,7 @@ mod tests {
         assert_eq!(plain["pin_conflicts"], json!([]));
         assert_eq!(plain["pin_message"], Value::Null);
         let both = |st: &mut AppState, pins: &[u32]| {
-            st.builds_pinned(2, Hero::Ironeye, &dmg(), None, None, 5, pins)
+            st.builds_pinned(2, Hero::Ironeye, &dmg(), None, None, 5, pins, &[])
                 .unwrap()
         };
         let one = both(&mut st, &[h3]);
@@ -1545,12 +1632,75 @@ mod tests {
     }
 
     #[test]
+    fn exclusions_are_validated_keyed_echoed_and_never_returned() {
+        let mut st = pin_state();
+        let (h1, h2, h3, h4) = (
+            0xC000_0001_u32,
+            0xC000_0002_u32,
+            0xC000_0003_u32,
+            0xC000_0004_u32,
+        );
+        let run = |st: &mut AppState, pins: &[u32], ex: &[u32]| {
+            st.builds_pinned(2, Hero::Ironeye, &dmg(), None, None, 5, pins, ex)
+        };
+        let e = run(&mut st, &[], &[h1, h1]).unwrap_err();
+        assert_eq!(e.status, 400);
+        assert!(e.message.contains("more than once"));
+        let e = run(&mut st, &[], &[0xDEAD_BEEF]).unwrap_err();
+        assert_eq!(e.status, 400);
+        assert!(e.message.contains("not a relic of this profile"));
+        let e = run(&mut st, &[h3], &[h3]).unwrap_err();
+        assert_eq!(e.status, 400);
+        assert!(e.message.contains("also locked"));
+        let many: Vec<u32> = (0..=MAX_EXCLUDED as u32).collect();
+        let e = run(&mut st, &[], &many).unwrap_err();
+        assert_eq!(e.status, 400);
+        assert!(e.message.contains("at most 300"));
+        assert_eq!(st.loaded.as_ref().unwrap().cache.len(), 0);
+        // No exclusion is the plain answer; an exclusion has its own entry.
+        let plain = run(&mut st, &[], &[]).unwrap();
+        assert_eq!(plain["excluded"], json!([]));
+        assert_eq!(plain["pool_message"], Value::Null);
+        assert_eq!(
+            handles_in(&plain),
+            handles_in(&st.builds(2, Hero::Ironeye, &dmg()).unwrap())
+        );
+        let first: Vec<u64> = handles_in(&plain)[0].clone();
+        let gone = first.iter().copied().find(|&h| h != 0).unwrap() as u32;
+        let ex = run(&mut st, &[], &[gone]).unwrap();
+        assert_eq!(
+            (ex["cached"].clone(), ex["excluded"].clone()),
+            (json!(false), json!([gone]))
+        );
+        assert!(
+            handles_in(&ex)
+                .iter()
+                .all(|b| !b.contains(&u64::from(gone)))
+        );
+        assert_eq!(run(&mut st, &[], &[gone]).unwrap()["cached"], true);
+        assert_eq!(st.loaded.as_ref().unwrap().cache.len(), 2);
+        // Order does not matter; a different set is a different entry.
+        let two = run(&mut st, &[], &[h2, h1]).unwrap();
+        assert_eq!(two["excluded"], json!([h1, h2]));
+        assert_eq!(run(&mut st, &[], &[h1, h2]).unwrap()["cached"], true);
+        // Pool exhaustion: every deep relic excluded leaves three deep slots empty.
+        let all_deep = run(&mut st, &[], &[h3, h4, 0xC000_0005]).unwrap();
+        assert!(handles_in(&all_deep)[0].iter().filter(|&&h| h != 0).count() < RELIC_SLOTS);
+        let msg = all_deep["pool_message"].as_str().unwrap();
+        assert!(
+            msg.starts_with("No more alternatives for 3 slot(s)"),
+            "{msg}"
+        );
+        assert!(msg.ends_with("clear the locks to start over"));
+    }
+
+    #[test]
     fn pin_conflict_gives_no_builds_and_a_machine_readable_reason() {
         let mut st = pin_state();
         let h3 = 0xC000_0003_u32;
         // Vessel 1001 has no deep slot that takes this Red deep relic.
         let v = st
-            .builds_pinned(2, Hero::Ironeye, &dmg(), Some(1001), None, 5, &[h3])
+            .builds_pinned(2, Hero::Ironeye, &dmg(), Some(1001), None, 5, &[h3], &[])
             .unwrap();
         assert_eq!(v["builds"], json!([]));
         assert_eq!(v["pins"], json!([h3]));
@@ -1572,7 +1722,7 @@ mod tests {
         );
         // Without a vessel, the vessels that can host the pin compete.
         let v = st
-            .builds_pinned(2, Hero::Ironeye, &dmg(), None, None, 5, &[h3])
+            .builds_pinned(2, Hero::Ironeye, &dmg(), None, None, 5, &[h3], &[])
             .unwrap();
         assert_eq!(v["pin_conflicts"], json!([]));
         let builds = v["builds"].as_array().unwrap();
@@ -1589,7 +1739,7 @@ mod tests {
                 relics: [0; 6],
             });
         let v = st
-            .builds_pinned(2, Hero::Ironeye, &dmg(), None, None, 5, &[h3])
+            .builds_pinned(2, Hero::Ironeye, &dmg(), None, None, 5, &[h3], &[])
             .unwrap();
         assert_eq!(v["builds"], json!([]));
         assert!(
@@ -1830,7 +1980,7 @@ mod tests {
     }
 
     #[test]
-    fn target_only_scales_the_damage_component_of_the_mix() {
+    fn target_scales_every_objective_of_a_mix_with_a_damage_share() {
         let mut st = holy_state();
         // Effect 1 weighs 5 for both Damage and Survivability.
         let surv = Mix::single(Objective::Survivability);
@@ -1843,7 +1993,8 @@ mod tests {
         assert_eq!(top_score(&with).to_bits(), top_score(&plain).to_bits());
         assert_eq!(with["target"], Value::Null);
         assert_eq!(with["cached"], true, "shares the untargeted entry");
-        // A 50/50 mix: only half of the score follows the holy factor of the target.
+        // A 50/50 mix: the target applies to every objective's weight of the
+        // effect, strengthened by `mix_gain` for the missing Damage share.
         let half = Mix::parse("damage:50,survivability:50").unwrap();
         let none = st
             .builds_for(2, Hero::Ironeye, &half, None, None, 5)
@@ -1851,18 +2002,20 @@ mod tests {
         let tri = st
             .builds_for(2, Hero::Ironeye, &half, None, Some("tricephalos"), 5)
             .unwrap();
-        assert!((top_score(&tri) / top_score(&none) - (1.0 + holy_factor()) / 2.0).abs() < 1e-9);
+        let shaped = TargetSet::builtin().shaped(holy_factor(), 0.5);
+        assert!(
+            shaped > holy_factor(),
+            "half a Damage share boosts the factor"
+        );
+        assert!((top_score(&tri) / top_score(&none) - shaped).abs() < 1e-9);
         assert_eq!(tri["target"], "tricephalos");
-        // Separate scores: Damage is tuned, Survivability is not.
+        // Separate scores: both objectives are tuned (effect 1 weighs 5 in each).
         let scores = &tri["builds"][0]["objective_scores"];
         let plain_scores = &none["builds"][0]["objective_scores"];
-        assert!(
-            (scores["damage"].as_f64().unwrap() / plain_scores["damage"].as_f64().unwrap()
-                - holy_factor())
-            .abs()
-                < 1e-9
-        );
-        assert_eq!(scores["survivability"], plain_scores["survivability"]);
+        for o in ["damage", "survivability"] {
+            let ratio = scores[o].as_f64().unwrap() / plain_scores[o].as_f64().unwrap();
+            assert!((ratio - shaped).abs() < 1e-9, "{o}");
+        }
         assert_eq!(scores.as_object().unwrap().len(), 2);
     }
 
@@ -1930,6 +2083,39 @@ mod tests {
         assert_eq!(b["also_on"], json!([]));
         // The hero being optimised is never listed against itself.
         assert!(equipped_elsewhere(&p, Hero::Wylder).is_empty());
+    }
+
+    #[test]
+    fn target_fit_marks_each_placed_relic_by_its_strongest_effect() {
+        use nr_core::target::FitKind;
+        let fit = |kind, label: &str, factor| Fit {
+            kind,
+            label: label.into(),
+            factor,
+        };
+        let fits = HashMap::from([
+            (1, fit(FitKind::Weak, "Holy", 3.3)),
+            (2, fit(FitKind::Resisted, "Fire", 0.2)),
+            (3, fit(FitKind::StatusLow, "Sleep", 2.5)),
+        ]);
+        let effect = |id: u32, curse: bool| json!({"effect_id": id, "curse": curse});
+        let mut build = json!({"slots": [
+            {"slot": 0, "empty": false, "effects": [effect(2, false), effect(1, false), effect(3, false)]},
+            {"slot": 1, "empty": false, "effects": [effect(9, false), effect(2, true)]},
+            {"slot": 2, "empty": true},
+        ]});
+        attach_target_fit(&mut build, &fits);
+        let s = &build["slots"];
+        assert_eq!(s[0]["target_fit"]["kind"], "weak");
+        assert_eq!(s[0]["target_fit"]["labels"], json!(["Holy"]));
+        assert_eq!(
+            s[0]["target_fit"]["others"],
+            json!([{"kind": "status_low", "label": "Sleep"}, {"kind": "resisted", "label": "Fire"}])
+        );
+        // A curse is not a benefit: a relic whose only touched effect is a curse is neutral.
+        assert_eq!(s[1]["target_fit"]["kind"], "neutral");
+        assert_eq!(s[1]["target_fit"]["labels"], json!([]));
+        assert!(s[2].get("target_fit").is_none(), "empty slots carry none");
     }
 
     #[test]

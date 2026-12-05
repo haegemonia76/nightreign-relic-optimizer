@@ -1,17 +1,16 @@
 /* Placeholders shown while builds are recomputed (only if it takes a moment):
-   the same boxes as the real tabs and cards, so nothing jumps. */
-#results.is-loading, #build-tabs.is-loading { opacity: .55; transition: opacity .15s; }
-#results.is-skeleton, #build-tabs.is-skeleton { opacity: 1; }
+   the same boxes as the real card, so nothing jumps. */
+#results.is-loading { opacity: .55; transition: opacity .15s; }
+#results.is-skeleton { opacity: 1; }
 
 .skel { display: block; border-radius: 6px; background: var(--raised); position: relative; overflow: hidden; }
 .skel::after { content: ""; position: absolute; inset: 0; transform: translateX(-100%); background: linear-gradient(90deg, transparent, rgba(255, 255, 255, .06), transparent); animation: skel-shimmer 1.4s ease-in-out infinite; }
 @keyframes skel-shimmer { to { transform: translateX(100%); } }
 @media (prefers-reduced-motion: reduce) {
   .skel::after { animation: none; display: none; }
-  #results.is-loading, #build-tabs.is-loading { transition: none; }
+  #results.is-loading { transition: none; }
 }
 
-.build-tabs button.skel-tab { width: 112px; height: 33px; padding: 0; border: 1px solid var(--line); cursor: default; }
 .skeleton .skel-rank { width: 28px; height: 14px; }
 .skeleton .skel-vessel { width: 140px; height: 20px; }
 .skeleton .skel-chips { width: 120px; height: 14px; }

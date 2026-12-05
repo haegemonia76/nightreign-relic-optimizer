@@ -94,12 +94,6 @@ select:disabled { opacity: .7; cursor: not-allowed; }
 .panel { background: var(--raised); border-radius: 8px; padding: 14px 16px; margin: 0 0 16px; }
 .dry-row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
 .notes { font-size: 12px; margin: 8px 0 0; }
-.build-tabs { display: flex; gap: 8px; flex-wrap: wrap; margin: 0 0 12px; }
-.build-tabs:empty { display: none; }
-.build-tabs button { background: var(--raised); color: var(--muted); font-weight: 600; padding: 7px 16px; border-radius: 8px; }
-.build-tabs button b { color: var(--muted); font-weight: 500; margin-left: 8px; }
-.build-tabs button[aria-selected=true] { background: var(--bg); color: var(--text); border-color: var(--accent); }
-.build-tabs button[aria-selected=true] b { color: var(--accent); }
 
 /* build */
 .build { border: 1px solid var(--line); border-radius: 12px; padding: 16px; background: var(--bg); }
@@ -221,8 +215,6 @@ code { background: var(--bg); padding: 1px 4px; border-radius: 3px; font-size: .
   .target-row label { display: none; }
   .dry-panel .dry-row { display: none; }
   .dry-panel { background: transparent; padding: 0; }
-  .build-tabs button { flex: 1 1 28%; padding: 7px 4px; font-size: 13px; white-space: nowrap; }
-  .build-tabs button b { margin-left: 4px; }
   .build { padding: 14px; }
   .build-head { align-items: flex-start; }
   .slots { grid-template-columns: minmax(0, 1fr); }

@@ -1,4 +1,4 @@
-/* Relic locks: padlock on each relic card and the bar above the build tabs. */
+/* Relic locks: padlock on each relic card and the bar above the build. */
 .pin-lock { width: 28px; height: 28px; padding: 0; flex: none; display: inline-flex; align-items: center; justify-content: center; background: transparent; color: var(--muted); border: 1px solid transparent; border-radius: 6px; cursor: pointer; }
 .pin-lock:hover:not([aria-pressed="true"]) { color: var(--text); border-color: var(--line); }
 .pin-lock[aria-pressed="true"] { color: var(--accent); border-color: var(--accent); background: var(--bg); }

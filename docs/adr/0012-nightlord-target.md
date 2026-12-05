@@ -83,3 +83,39 @@ Builds stay sensible: Tricephalos (holy +35 %, fire -50 %) moves most heroes fro
 Tests: unit tests on the shipped profile assert that, for every hero, the aggregate weight of the weak type's effects rises and the resisted type's falls, that the curve is monotonic, bounded and 1 at 0, and that the typed effects outside the attack categories follow their element. The measuring tool is `core/examples/target_effect.rs` (kept: `NR_GAME_DIR=... cargo run --release -p nr-core --example target_effect -- COPY.co2 [damage:50,survivability:30,support:20] [names]`; `TE_EXP`, `TE_CAP`, `TE_FLOOR`, `TE_LOW` try other parameters).
 
 Unverified: the measurement uses one inventory with no relic carrying a status-buildup, infusion or elemental-follow-up effect, so those added effects are covered by unit tests only; the numbers are still first guesses.
+
+## Update 2026-12-05: the target has to dominate at the app's mix, and be visible
+
+The maintainer's report: when a Nightlord is ticked the proposed relics must follow its weak damage types and low status resistances more, and avoid what it resists, also with the app's default mix and with other objectives. Measured and changed; no game text here.
+
+**Measurement** (same `.co2` copy, 565 relics, ten heroes, nine targets, best owned vessel, top 1; 540 relic slots per run; `TE_FIT=1 target_effect`). The app's default mix is Damage 40 / Survivability 20 / Support 20 / Exploration 20 (`mix.js` `defaultMix`). A relic counts once per class; "bad" is a resisted damage type or a high / immune status.
+
+| default mix, summed over 9 targets | weak-type relics | resisted-type relics | low-status relics | builds (of 90) with >= 1 bad relic | mean score under untargeted weights |
+| --- | --- | --- | --- | --- | --- |
+| no target | 19 | 21 | 3 | 23 | 0 |
+| before this update | 139 | 9 | 13 | 9 | -7.3 % |
+| after | 233 | 0 | 68 | 0 | -22.1 % |
+
+Per target (weak-type relics, no target -> before -> after, of 60): Tricephalos 0 -> 16 -> 29, Gaping Jaw 0 -> 0 -> 0 (no weak type; low-status relics 1 -> 6 -> 23), Sentient Pest 10 -> 32 -> 44, Augur 3 -> 31 -> 46, Equilibrious Beast 0 -> 16 -> 31, Darkdrift Knight 3 -> 7 -> 16, Fissure in the Fog 0 -> 5 -> 16, Night Aspect phase 1 0 -> 17 -> 29, phase 2 3 -> 15 -> 22. Resisted-type relics before -> after: Sentient Pest 2 -> 0, Augur 1 -> 0, Equilibrious Beast 2 -> 0, Fissure in the Fog 4 -> 0, none elsewhere.
+
+**Why the default mix did not follow the boss enough**
+
+1. *Dilution.* The target scaled only the Damage objective's weights, which enter the mixed profile at 0.4. A typed attack effect weighing 0.3 times 3.3 counted 0.4, against survivability and support effects weighing 0.2 times their own weights; with a Damage share of 25 % or 20 % the typed effects were outweighed by stats. At 25 / 25 / 25 / 25 the same targets gave 74 weak-type relics out of 540 (14 %), at 20 / 40 / 40 only 72.
+2. *The other objectives kept the old weights.* Survivability, Support and Exploration also weigh the typed categories (0.03 to 0.1 per effect), unscaled: a resisted type kept a positive weight there, so a relic with a useful support effect and a resisted type survived (9 builds still held one at the default mix, 3 at 20 / 40 / 40).
+3. *A resisted type never cost anything.* The floor of 0.2 made the effect worth less, never worth less than nothing, so such a relic stayed as soon as its other effects were as good as the alternatives (the same deep relic with a magic attack effect and a support effect was proposed for four heroes against the Augur).
+4. *Status effects are rare in this save.* No relic carries a status-buildup effect (the ids of `[status.*]` that weigh 0.2 to 0.33); only the "facing a <status>-afflicted enemy" attack bonuses and a few conditional effects exist, so low-status relics were few (13 in 540 slots) even where the factor was 2.5.
+
+**Change** (`core/data/targets.toml`, `core/src/target.rs`; no boss logic in Rust):
+
+* Every objective is scaled (`TargetSet::scale(weights, target, damage_share)`), not only Damage: a boss's resistance is true whatever the build is for. With a mix without Damage share the target is still ignored.
+* `[scaling] mix_gain = 0.5`: every positive factor is raised to `1 + mix_gain * (1 - Damage share)`, i.e. `f ^ 1.3` at the default 40 %, `f ^ 1.0` at 100 % (unchanged). Neutral stays exactly 1; the floor and the cap become `floor ^ m` and `cap ^ m`. Measured at the default mix (weak-type relics, mean price): gain 0 159 / -9.1 %, 0.25 196 / -15.2 %, 0.5 233 / -22.1 %, 0.75 265 / -27.1 %; 0.5 was chosen as the middle, the price grows about linearly with the gain, so it is a knob for the maintainer.
+* `[scaling] avoid_from = -20`, `avoid_factor = -0.25`: a damage group whose mean modifier is at or below -20 % gets a negative factor, so a relic that carries only that type scores below a relic with nothing and is chosen only when nothing else fits the slot. `immune` in `[status_factors]` may now be negative too (kept at 0: with the gain the immune statuses already left no relic in the builds). Low resistance keeps 2.5, which `mix_gain` raises to 3.2 at 40 %.
+* `[scaling] fit_threshold = 5` and a `label` per damage group and per status are for the badge only.
+
+**Price**: the targeted builds score lower under the untargeted weights by 22 % on average at the default mix (Gaping Jaw 11 %, Night Aspect phase 2 8 %, Augur 41 %, the most one-sided boss), 13 % at Damage 100 %, 21 % at 50 / 30 / 20, 10 % at 25 / 25 / 25 / 25, 12 % at 20 / 40 / 40. The non-target relics are not wiped: 250 of 540 slots (46 %) stay neutral at the default mix, they are the stats, survivability and utility relics. Sampled builds read sensibly (Sentient Pest: physical and fire attack effects with an Art charge, flask and HP relics kept in the other slots; Tricephalos: holy attack effects and "starting armament deals holy damage").
+
+**Visible**: `/api/builds` carries, with a target, `target_fit` on every placed relic: `{kind: weak | resisted | status_low | status_resisted | neutral, labels: [...], others: [{kind, label}]}`. The kind is that of the relic's non-curse effect farthest from a factor of 1 (`|factor - 1|` of the curve, so a +35 % weakness outranks a -20 % resistance on the same relic); `labels` are the UI labels of the effects of that kind, `others` the remaining touched kinds. A damage group counts as weak or resisted from a mean modifier of 5 % (`fit_threshold`; Tricephalos' pierce +10 moves the physical mean by 2.5, so physical stays neutral against it); a status counts as low at the chart's 154 level and as resisted at high or immune; medium is neutral. The relic card shows a badge ("Weak: Holy", "Resisted: Fire", "Low resistance: Poison", "Resists: Scarlet Rot"; none for neutral; the other kinds in its title), `fitBadge` in `targets.js`.
+
+Tests: the shipped profile (every objective follows a weakness, `mix_gain` strengthens as the share falls and leaves 1, 0 and an avoided factor alone, the fits and the relic's strongest kind), the api `target_fit` on a synthetic build, a node test on the badge labels. `core/examples/target_effect.rs` has the default-mix measurement (`TE_FIT=1`, see its header).
+
+Unverified: one inventory; the avoid and gain numbers are guesses to tune; a build that follows a weakness assumes the player can use that element; the status side is covered by unit tests more than by measured builds (few relics carry status effects).

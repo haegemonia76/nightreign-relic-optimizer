@@ -159,6 +159,27 @@ function syncTarget() {
   renderDetail(t);
 }
 
+// Badge of a relic card from `target_fit` of /api/builds ({kind, labels, others}),
+// or null for a neutral relic or no target. Pure: {text, title, cls}.
+const FIT_PREFIX = {
+  weak: "Weak", resisted: "Resisted", status_low: "Low resistance", status_resisted: "Resists",
+};
+const FIT_CLASS = { weak: "fit-weak", resisted: "fit-resisted", status_low: "fit-weak", status_resisted: "fit-resisted" };
+
+function fitBadge(fit) {
+  if (!fit || !FIT_PREFIX[fit.kind] || !(fit.labels || []).length) return null;
+  const text = `${FIT_PREFIX[fit.kind]}: ${fit.labels.join(", ")}`;
+  const others = (fit.others || []).filter((o) => FIT_PREFIX[o.kind]).map((o) => `${FIT_PREFIX[o.kind]}: ${o.label}`);
+  const title = others.length ? `${text}. Also: ${others.join("; ")}` : text;
+  return { text, title, cls: FIT_CLASS[fit.kind] };
+}
+
+// The badge element of a relic card (`s` is a slot of /api/builds), or null.
+function targetFitBadge(s) {
+  const b = fitBadge(s.target_fit);
+  return b ? el("div", { class: `fit-badge ${b.cls}`, text: b.text, title: b.title }) : null;
+}
+
 function chooseTarget(id) {
   if (id === T.selected) return;
   T.selected = id;
@@ -185,7 +206,7 @@ function wireTargets() {
 }
 
 if (typeof module === "object" && module.exports) {
-  module.exports = { groupEntries, groupOptions, optionValueFor };
+  module.exports = { groupEntries, groupOptions, optionValueFor, fitBadge };
 } else {
   wireTargets();
   loadTargets();

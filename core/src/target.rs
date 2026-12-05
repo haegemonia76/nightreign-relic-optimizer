@@ -13,14 +13,22 @@
 //!   its listed effect ids by `clamp((1 + mean(modifier of its types) / 100) ^
 //!   exponent, floor, cap)`. The base is the damage multiplier the boss applies
 //!   (`+35 %` -> `1.35`, `-50 %` -> `0.5`, neutral -> `1` exactly); the
-//!   `[scaling]` exponent (2) amplifies it, because a typed effect has to
-//!   outweigh the generic and physical effects that dominate the weights
-//!   (`+35 %` -> `1.82`, `-50 %` -> `0.25`), and floor / cap bound it;
-//! * a status multiplies the weight of its buildup effects by the factor of the
+//!   `[scaling]` exponent (4) amplifies it, because a typed effect has to
+//!   outweigh the generic and physical effects that dominate the weights, and
+//!   floor / cap bound it. A group whose mean is at or below `avoid_from` gets
+//!   the negative `avoid_factor` instead: a relic that only carries a resisted
+//!   type is worth less than an empty one;
+//! * a status multiplies the weight of its effects by the factor of the
 //!   boss' resistance level (immune, high, medium, low);
-//! * only [`Objective::Damage`] is scaled: the chart has nothing on what the
-//!   boss deals, so Survivability and Support (and Exploration) stay general
-//!   purpose.
+//! * `mix_gain` raises every positive factor to `1 + mix_gain * (1 - damage
+//!   share)`: the other objectives of a mix do not know the target, so without
+//!   it a typed effect is diluted by the Damage share;
+//! * every objective is scaled: what a boss takes or resists is true whatever
+//!   the build is for (the chart has nothing on what the boss deals, so no
+//!   objective is tuned beyond typed attack and status effects);
+//! * [`TargetSet::fits`] and [`relic_fit`] report what the target means for an
+//!   effect or a relic (weak, resisted, low status resistance, resisted
+//!   status), for the badge on a relic card; they do not influence the score.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::LazyLock;
@@ -210,11 +218,16 @@ struct RawScaling {
     exponent: f64,
     floor: f64,
     cap: f64,
+    fit_threshold: f64,
+    mix_gain: f64,
+    avoid_from: f64,
+    avoid_factor: f64,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawDamageGroup {
+    label: String,
     types: Vec<DamageType>,
     categories: Vec<String>,
     #[serde(default)]
@@ -224,6 +237,7 @@ struct RawDamageGroup {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawStatusGroup {
+    label: String,
     effects: Vec<u32>,
 }
 
@@ -265,11 +279,66 @@ pub enum TargetError {
     Range(String),
 }
 
+/// How a target's numbers relate to one effect (the badge of a relic card).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FitKind {
+    /// A damage type the boss takes extra damage from.
+    Weak,
+    /// A damage type the boss resists.
+    Resisted,
+    /// A status the boss resists poorly (low resistance).
+    StatusLow,
+    /// A status the boss resists strongly or is immune to.
+    StatusResisted,
+    /// Nothing the target has a number for.
+    Neutral,
+}
+
+impl FitKind {
+    /// Lower-case key, as in the API.
+    pub fn key(self) -> &'static str {
+        match self {
+            FitKind::Weak => "weak",
+            FitKind::Resisted => "resisted",
+            FitKind::StatusLow => "status_low",
+            FitKind::StatusResisted => "status_resisted",
+            FitKind::Neutral => "neutral",
+        }
+    }
+}
+
+/// What a target means for one effect id: its kind, the UI label of the
+/// damage group or status and the weight factor behind it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fit {
+    /// Kind (never [`FitKind::Neutral`]: neutral effects are absent).
+    pub kind: FitKind,
+    /// UI label (`Holy`, `Scarlet Rot`, ...).
+    pub label: String,
+    /// Weight factor of the curve (`1` is neutral), without the mix share or
+    /// the avoid rule: how far the relic is from neutral.
+    pub factor: f64,
+}
+
+/// What a target means for a relic: the strongest effect's kind with the
+/// labels of every effect of that kind, and the other kinds it also touches.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RelicFit {
+    /// Strongest kind ([`FitKind::Neutral`] when no effect is touched).
+    pub kind: FitKind,
+    /// Distinct labels of the effects of `kind`, strongest first.
+    pub labels: Vec<String>,
+    /// Other touched `(kind, label)` pairs, strongest first.
+    pub others: Vec<(FitKind, String)>,
+}
+
 /// A damage type group of the data file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DamageGroup {
     /// Group name (`physical`, `magic`, ...).
     pub name: String,
+    /// UI label (`Physical`, `Holy`, ...).
+    pub label: String,
     /// Chart types averaged for the group.
     pub types: Vec<DamageType>,
     /// Weight categories whose effects are scaled.
@@ -296,10 +365,24 @@ pub struct TargetSet {
     pub floor: f64,
     /// Highest damage factor.
     pub cap: f64,
+    /// Mean modifier (percent, absolute value) from which a damage group counts
+    /// as weak or resisted in [`Fit`]; below it the group is neutral.
+    pub fit_threshold: f64,
+    /// Strength of the share compensation: with a Damage share `s` every
+    /// factor is raised to `1 + mix_gain * (1 - s)`.
+    pub mix_gain: f64,
+    /// Mean modifier (percent) at or below which a damage group is avoided:
+    /// its effects get the factor `avoid_factor` whatever the curve says.
+    pub avoid_from: f64,
+    /// Factor of an avoided damage group (zero or negative: such a relic is
+    /// worth no more than a relic with nothing).
+    pub avoid_factor: f64,
     /// Damage type groups, in file order of their names.
     pub damage_groups: Vec<DamageGroup>,
     /// Effect ids per status.
     pub status_effects: BTreeMap<Status, Vec<u32>>,
+    /// UI label per status.
+    pub status_labels: BTreeMap<Status, String>,
     /// Every target, in file order.
     pub targets: Vec<Target>,
 }
@@ -326,9 +409,19 @@ impl TargetSet {
         }
         let f = &raw.status_factors;
         let factors = [f.immune, f.high, f.medium, f.low];
-        if factors.iter().any(|v| !v.is_finite() || *v < 0.0) {
+        if factors.iter().any(|v| !v.is_finite()) || factors[1..].iter().any(|v| *v < 0.0) {
             return Err(TargetError::Range(
-                "status_factors must be finite and >= 0".into(),
+                "status_factors must be finite, and >= 0 except `immune`".into(),
+            ));
+        }
+        if !(raw.scaling.mix_gain.is_finite()
+            && raw.scaling.mix_gain >= 0.0
+            && raw.scaling.avoid_factor.is_finite()
+            && raw.scaling.avoid_factor <= 0.0
+            && raw.scaling.avoid_from.is_finite())
+        {
+            return Err(TargetError::Range(
+                "scaling: need mix_gain >= 0 and avoid_factor <= 0".into(),
             ));
         }
         let sc = &raw.scaling;
@@ -365,15 +458,25 @@ impl TargetSet {
             exponent: raw.scaling.exponent,
             floor: raw.scaling.floor,
             cap: raw.scaling.cap,
+            fit_threshold: raw.scaling.fit_threshold,
+            mix_gain: raw.scaling.mix_gain,
+            avoid_from: raw.scaling.avoid_from,
+            avoid_factor: raw.scaling.avoid_factor,
             damage_groups: raw
                 .damage
                 .into_iter()
                 .map(|(name, g)| DamageGroup {
                     name,
+                    label: g.label,
                     types: g.types,
                     categories: g.categories,
                     effects: g.effects,
                 })
+                .collect(),
+            status_labels: raw
+                .status
+                .iter()
+                .map(|(s, g)| (*s, g.label.clone()))
                 .collect(),
             status_effects: raw
                 .status
@@ -425,13 +528,36 @@ impl TargetSet {
             .clamp(self.floor, self.cap)
     }
 
+    /// `factor` shaped for a mix with Damage share `damage_share` (0 to 1):
+    /// a positive factor is raised to `1 + mix_gain * (1 - share)`, so a target
+    /// is not diluted by the objectives that ignore it; 1 and the non-positive
+    /// factors (zero, an avoided effect) stay as they are.
+    pub fn shaped(&self, factor: f64, damage_share: f64) -> f64 {
+        if factor <= 0.0 || self.mix_gain == 0.0 {
+            return factor;
+        }
+        factor.powf(1.0 + self.mix_gain * (1.0 - damage_share.clamp(0.0, 1.0)))
+    }
+
     /// Multiplier of every effect id the target changes, against `weights`
-    /// (which supplies the effect ids of the damage categories). Effects with
-    /// a factor of exactly 1 are included; others are absent.
-    pub fn factors(&self, weights: &WeightProfile, target: &Target) -> HashMap<u32, f64> {
+    /// (which supplies the effect ids of the damage categories), for a mix with
+    /// Damage share `damage_share`. Effects with a factor of exactly 1 are
+    /// included; others are absent.
+    pub fn factors(
+        &self,
+        weights: &WeightProfile,
+        target: &Target,
+        damage_share: f64,
+    ) -> HashMap<u32, f64> {
         let mut out = HashMap::new();
         for group in &self.damage_groups {
-            let factor = self.damage_factor(group, target);
+            let n = group.types.len().max(1) as f64;
+            let mean = group.types.iter().map(|t| target.modifier(*t)).sum::<f64>() / n;
+            let factor = if mean <= self.avoid_from {
+                self.avoid_factor
+            } else {
+                self.shaped(self.damage_factor(group, target), damage_share)
+            };
             for category in &group.categories {
                 for id in weights.effects_of_category(category) {
                     out.insert(id, factor);
@@ -443,7 +569,7 @@ impl TargetSet {
         }
         for (status, ids) in &self.status_effects {
             let resistance = target.status.get(status).copied().unwrap_or(0);
-            let factor = self.status_factor(self.level(resistance));
+            let factor = self.shaped(self.status_factor(self.level(resistance)), damage_share);
             for id in ids {
                 out.insert(*id, factor);
             }
@@ -451,10 +577,114 @@ impl TargetSet {
         out
     }
 
-    /// `weights` re-scored against `target`: a modified copy, the input is
-    /// untouched. Only the Damage objective changes.
-    pub fn scale(&self, weights: &WeightProfile, target: &Target) -> WeightProfile {
-        weights.with_factors(Objective::Damage, self.factors(weights, target))
+    /// The effects a target touches in a way a player should see: every
+    /// damage-group effect whose group mean modifier is at least
+    /// `fit_threshold` away from 0, every status effect of a low resistance
+    /// (weak) or a high / immune one (resisted). `weights` supplies the ids of
+    /// the damage categories.
+    pub fn fits(&self, weights: &WeightProfile, target: &Target) -> HashMap<u32, Fit> {
+        let mut out = HashMap::new();
+        for group in &self.damage_groups {
+            let n = group.types.len().max(1) as f64;
+            let mean = group.types.iter().map(|t| target.modifier(*t)).sum::<f64>() / n;
+            let kind = if mean >= self.fit_threshold {
+                FitKind::Weak
+            } else if mean <= -self.fit_threshold {
+                FitKind::Resisted
+            } else {
+                continue;
+            };
+            let fit = Fit {
+                kind,
+                label: group.label.clone(),
+                factor: self.damage_factor(group, target),
+            };
+            let ids = group
+                .categories
+                .iter()
+                .flat_map(|c| weights.effects_of_category(c))
+                .chain(group.effects.iter().copied());
+            for id in ids {
+                out.insert(id, fit.clone());
+            }
+        }
+        for (status, ids) in &self.status_effects {
+            let level = self.level(target.status.get(status).copied().unwrap_or(0));
+            let kind = match level {
+                StatusLevel::Low => FitKind::StatusLow,
+                StatusLevel::High | StatusLevel::Immune => FitKind::StatusResisted,
+                StatusLevel::Medium => continue,
+            };
+            let fit = Fit {
+                kind,
+                label: self.status_labels.get(status).cloned().unwrap_or_default(),
+                factor: self.status_factor(level),
+            };
+            for id in ids {
+                out.insert(*id, fit.clone());
+            }
+        }
+        out
+    }
+
+    /// `weights` re-scored against `target` for a mix with Damage share
+    /// `damage_share`: a modified copy, the input is untouched. Every
+    /// objective changes: what a boss takes or resists is true whatever the
+    /// build is for, and the other objectives weigh typed effects too.
+    pub fn scale(
+        &self,
+        weights: &WeightProfile,
+        target: &Target,
+        damage_share: f64,
+    ) -> WeightProfile {
+        let factors = self.factors(weights, target, damage_share);
+        [
+            Objective::Damage,
+            Objective::Survivability,
+            Objective::Support,
+            Objective::Exploration,
+        ]
+        .into_iter()
+        .fold(weights.clone(), |w, o| w.with_factors(o, factors.clone()))
+    }
+}
+
+/// The fit of a relic from the [`Fit`]s of its (non-curse) effects: the
+/// effect farthest from a factor of 1 sets the kind, so a +35 %
+/// weakness outranks a -20 % resistance on the same relic.
+pub fn relic_fit<'a>(
+    fits: &HashMap<u32, Fit>,
+    effect_ids: impl IntoIterator<Item = &'a u32>,
+) -> RelicFit {
+    let mut touched: Vec<&Fit> = effect_ids
+        .into_iter()
+        .filter_map(|id| fits.get(id))
+        .collect();
+    let strength = |f: &Fit| (f.factor.max(0.0) - 1.0).abs();
+    touched.sort_by(|a, b| strength(b).total_cmp(&strength(a)));
+    let Some(first) = touched.first() else {
+        return RelicFit {
+            kind: FitKind::Neutral,
+            labels: Vec::new(),
+            others: Vec::new(),
+        };
+    };
+    let kind = first.kind;
+    let mut labels: Vec<String> = Vec::new();
+    let mut others: Vec<(FitKind, String)> = Vec::new();
+    for f in &touched {
+        if f.kind == kind {
+            if !labels.contains(&f.label) {
+                labels.push(f.label.clone());
+            }
+        } else if !others.iter().any(|(k, l)| *k == f.kind && *l == f.label) {
+            others.push((f.kind, f.label.clone()));
+        }
+    }
+    RelicFit {
+        kind,
+        labels,
+        others,
     }
 }
 
@@ -500,7 +730,7 @@ mod tests {
         let s = set();
         let w = weights();
         let tri = s.get("tricephalos").unwrap();
-        let scaled = s.scale(&w, tri);
+        let scaled = s.scale(&w, tri, 1.0);
         let holy = id_of(&w, "holy_attack");
         let fire = id_of(&w, "fire_attack");
         let magic = id_of(&w, "magic_attack");
@@ -510,7 +740,11 @@ mod tests {
         // Curve: clamp((1 + m / 100) ^ exponent, floor, cap).
         let curve = |m: f64| (1.0 + m / 100.0).powf(s.exponent).clamp(s.floor, s.cap);
         assert_eq!(now(holy), base(holy) * curve(35.0));
-        assert_eq!(now(fire), base(fire) * s.floor, "-50 % hits the floor");
+        assert_eq!(
+            now(fire),
+            base(fire) * s.avoid_factor,
+            "-50 % is an avoided type: a negative weight, not the floor"
+        );
         assert_eq!(now(magic), base(magic), "neutral stays bit for bit");
         // Pierce +10 only: physical is the mean of four types.
         let phys = id_of(&w, "physical_attack");
@@ -567,7 +801,7 @@ mod tests {
             ("fissure-in-the-fog", "fire", "magic"),
             ("gaping-jaw", "", "lightning"),
         ] {
-            let scaled = s.scale(&w, s.get(id).unwrap());
+            let scaled = s.scale(&w, s.get(id).unwrap(), 1.0);
             for h in Hero::ALL {
                 if !weak.is_empty() {
                     let ids = ids_of(weak);
@@ -589,7 +823,7 @@ mod tests {
     fn typed_effects_outside_the_attack_categories_follow_their_element() {
         let s = set();
         let w = weights();
-        let scaled = s.scale(&w, s.get("tricephalos").unwrap());
+        let scaled = s.scale(&w, s.get("tricephalos").unwrap(), 1.0);
         let h = Hero::Raider;
         let f = |id| scaled.weight(h, Objective::Damage, id) / w.weight(h, Objective::Damage, id);
         // Add Holy / Fire to the weapon, starting armament, charge-attack follow-ups.
@@ -599,26 +833,113 @@ mod tests {
     }
 
     #[test]
-    fn other_objectives_and_the_input_profile_are_untouched() {
+    fn every_objective_follows_the_boss_and_the_input_profile_is_untouched() {
         let s = set();
         let w = weights();
-        let scaled = s.scale(&w, s.get("sentient-pest").unwrap());
-        let holy = id_of(&w, "holy_attack");
+        let pest = s.get("sentient-pest").unwrap();
+        let scaled = s.scale(&w, pest, 1.0);
+        let fire = id_of(&w, "fire_attack");
         for h in Hero::ALL {
-            for o in [Objective::Survivability, Objective::Support] {
-                for id in [holy, id_of(&w, "fire_attack"), 8110000] {
-                    assert_eq!(
-                        scaled.weight(h, o, id).to_bits(),
-                        w.weight(h, o, id).to_bits()
+            for o in [
+                Objective::Damage,
+                Objective::Survivability,
+                Objective::Support,
+                Objective::Exploration,
+            ] {
+                let base = w.weight(h, o, fire);
+                if base != 0.0 {
+                    assert!(
+                        scaled.weight(h, o, fire) > base,
+                        "{h:?} {o:?}: fire is +40 % against the pest"
                     );
                 }
             }
         }
+        let holy = id_of(&w, "holy_attack");
         assert_eq!(
             w.weight(Hero::Wylder, Objective::Damage, holy).to_bits(),
             weights()
                 .weight(Hero::Wylder, Objective::Damage, holy)
                 .to_bits()
+        );
+    }
+
+    /// A smaller Damage share raises every positive factor to
+    /// `1 + mix_gain * (1 - share)`; 1, 0 and an avoided type's negative factor
+    /// are left alone; share 1 is the plain curve.
+    #[test]
+    fn a_smaller_damage_share_strengthens_the_target() {
+        let s = set();
+        assert!(s.mix_gain > 0.0);
+        let w = weights();
+        let tri = s.get("tricephalos").unwrap();
+        let holy = id_of(&w, "holy_attack");
+        let at = |share: f64| {
+            s.scale(&w, tri, share)
+                .weight(Hero::Raider, Objective::Damage, holy)
+        };
+        let base = w.weight(Hero::Raider, Objective::Damage, holy);
+        let g = s.damage_factor(
+            s.damage_groups.iter().find(|g| g.name == "holy").unwrap(),
+            tri,
+        );
+        assert_eq!(at(1.0), base * g);
+        assert!((at(0.4) - base * g.powf(1.0 + s.mix_gain * 0.6)).abs() < 1e-12);
+        assert!(at(0.4) > at(0.7) && at(0.7) > at(1.0));
+        assert_eq!(s.shaped(1.0, 0.1), 1.0);
+        assert_eq!(s.shaped(0.0, 0.1), 0.0);
+        assert_eq!(s.shaped(-0.25, 0.1), -0.25);
+        // The fire group of Tricephalos (-50 %) is avoided at any share.
+        let fire = id_of(&w, "fire_attack");
+        for share in [1.0, 0.4] {
+            let f = s
+                .scale(&w, tri, share)
+                .weight(Hero::Raider, Objective::Damage, fire)
+                / w.weight(Hero::Raider, Objective::Damage, fire);
+            assert!((f - s.avoid_factor).abs() < 1e-12);
+        }
+    }
+
+    /// `fits` marks the weak / resisted damage groups and the low / high
+    /// status levels, `relic_fit` picks the strongest effect of a relic.
+    #[test]
+    fn fits_name_what_the_boss_takes_and_resists() {
+        let s = set();
+        let w = weights();
+        let tri = s.get("tricephalos").unwrap();
+        let fits = s.fits(&w, tri);
+        let holy = id_of(&w, "holy_attack");
+        let fire = id_of(&w, "fire_attack");
+        let magic = id_of(&w, "magic_attack");
+        assert_eq!(fits[&holy].kind, FitKind::Weak);
+        assert_eq!(fits[&holy].label, "Holy");
+        assert_eq!(fits[&fire].kind, FitKind::Resisted);
+        assert!(!fits.contains_key(&magic), "neutral is absent");
+        // Pierce +10 alone moves the physical mean by 2.5: below the threshold.
+        assert!(!fits.contains_key(&id_of(&w, "physical_attack")));
+        // Poison 541 high, bleed 252 medium (absent), sleep 154 low, madness immune.
+        assert_eq!(fits[&8110000].kind, FitKind::StatusResisted);
+        assert!(!fits.contains_key(&8110100));
+        assert_eq!(fits[&8110200].kind, FitKind::StatusLow);
+        assert_eq!(fits[&8110200].label, "Sleep");
+        assert_eq!(fits[&8690100].kind, FitKind::StatusResisted);
+        // The extra element effects follow their group.
+        assert_eq!(fits[&8111000].kind, FitKind::Weak);
+
+        let none = relic_fit(&fits, &[magic, 1]);
+        assert_eq!(none.kind, FitKind::Neutral);
+        assert!(none.labels.is_empty() && none.others.is_empty());
+        // Holy +35 % (factor 3.3) outranks fire -50 % and sleep low on one relic.
+        let mixed = relic_fit(&fits, &[fire, holy, 8110200, 8111000]);
+        assert_eq!(mixed.kind, FitKind::Weak);
+        assert_eq!(mixed.labels, ["Holy"]);
+        assert!(mixed.others.contains(&(FitKind::Resisted, "Fire".into())));
+        assert!(mixed.others.contains(&(FitKind::StatusLow, "Sleep".into())));
+        // Alone, the resisted effect names the relic.
+        let r = relic_fit(&fits, &[fire]);
+        assert_eq!(
+            (r.kind, r.labels.as_slice()),
+            (FitKind::Resisted, ["Fire".to_string()].as_slice())
         );
     }
 
@@ -629,7 +950,7 @@ mod tests {
         let h = Hero::Wylder;
         let (poison, madness, bleed, frost) = (8110000, 8690100, 8110100, 8110500);
         assert!(w.weight(h, Objective::Damage, poison) > 0.0);
-        let tri = s.scale(&w, s.get("tricephalos").unwrap());
+        let tri = s.scale(&w, s.get("tricephalos").unwrap(), 1.0);
         // Poison 541 (high), Bleed 252 (medium), Frostbite 541, Madness immune.
         let f = |sc: &WeightProfile, id| {
             sc.weight(h, Objective::Damage, id) / w.weight(h, Objective::Damage, id)
@@ -644,7 +965,7 @@ mod tests {
         // poison-resistant boss and at full value against a weak one.
         let facing_poison = 7260000;
         assert!((f(&tri, facing_poison) - high).abs() < 1e-12);
-        let jaw = s.scale(&w, s.get("gaping-jaw").unwrap());
+        let jaw = s.scale(&w, s.get("gaping-jaw").unwrap(), 1.0);
         assert!((f(&jaw, facing_poison) - low).abs() < 1e-12);
         assert!((f(&jaw, poison) - low).abs() < 1e-12, "154 is low");
         assert!((f(&jaw, bleed) - high).abs() < 1e-12, "541 is high");
@@ -665,7 +986,7 @@ mod tests {
         );
         let s = TargetSet::load(&data).unwrap();
         let w = weights();
-        let scaled = s.scale(&w, s.get("flat").unwrap());
+        let scaled = s.scale(&w, s.get("flat").unwrap(), 1.0);
         for h in Hero::ALL {
             for o in [
                 Objective::Damage,
@@ -725,8 +1046,8 @@ mod tests {
         let mut differing = 0;
         for hero in Hero::ALL {
             let none = top(&base, hero);
-            let tri = top(&s.scale(&base, s.get("tricephalos").unwrap()), hero);
-            let jaw = top(&s.scale(&base, s.get("gaping-jaw").unwrap()), hero);
+            let tri = top(&s.scale(&base, s.get("tricephalos").unwrap(), 1.0), hero);
+            let jaw = top(&s.scale(&base, s.get("gaping-jaw").unwrap(), 1.0), hero);
             eprintln!(
                 "{hero:?}\n  none        {}\n  tricephalos {}\n  gaping-jaw  {}",
                 describe(&none),
@@ -754,12 +1075,14 @@ mod tests {
             &BASE_TOML[BASE_TOML.find("[[targets]]").unwrap()..]
         );
         assert!(bad(&dup).contains("duplicate"));
-        assert!(
-            bad(&BASE_TOML.replace("immune = 0.0", "immune = -1.0")).contains("status_factors")
-        );
+        assert!(bad(&BASE_TOML.replace("high = 0.15", "high = -1.0")).contains("status_factors"));
         assert!(bad(&BASE_TOML.replace("exponent = 4.0", "exponent = 0.0")).contains("exponent"));
         assert!(bad(&BASE_TOML.replace("floor = 0.2", "floor = 1.5")).contains("floor"));
         assert!(bad(&BASE_TOML.replace("cap = 3.5", "cap = 0.5")).contains("cap"));
+        assert!(
+            bad(&BASE_TOML.replace("avoid_factor = -0.25", "avoid_factor = 0.5"))
+                .contains("avoid_factor")
+        );
         assert!(bad(&BASE_TOML.replace("rot = 252, bleed = 252", "bleed = 252")).contains("Rot"));
     }
 }
