@@ -19,7 +19,7 @@ Status: accepted (issue #41). With ADR 0017 the target scales the Damage compone
    Status buildup effect ids: poison 8110000-8110002, 8110010-8110012, 8690000; rot 8110400-8110402, 8110410-8110412, 8690200; bleed 8110100-8110102, 8110110-8110112; frostbite 8110500-8110502, 8110510-8110512, 8690300; sleep 8110200-8110202, 8110210-8110212, 8690400; madness 8690100. Categories are resolved to effect ids through the weight profile's own `[effects]` table, so an override that recategorises an effect carries over.
 4. **Scaling** (first version, replaced by the update below; `core/src/target.rs`, `TargetSet::scale`, a pure function returning a modified copy of the `WeightProfile`): a damage group multiplies the final weight of its effects by `1 + mean(modifier of its types) / 100` (+35 % gives 1.35, -50 % gives 0.5, neutral 1). The physical group averages its four types because the optimiser does not know a weapon's damage type. A status multiplies the weight of its buildup effects by the factor of the resistance level: immune 0, high 0.25, medium 0.6, low 1 (first guess; "low resistance" is not rewarded above neutral). The factor applies to the effect's final weight, whether it came from a category or a per-effect entry (`WeightProfile::with_factors`). Only the Damage objective is scaled; Survivability and Support are unchanged, and so is every effect outside the groups above (generic, conditional and all-element attack effects, curses). A build without a target uses the unscaled profile, so its scores are unchanged bit for bit. `core/src/optimise.rs` is untouched.
 5. **API.** `GET /api/targets` lists targets (id, name, subtitle, group, phase, weakness, damage modifiers, status resistance and level). `GET /api/builds` accepts `target=<id>`; it applies to the Damage objective only (for `objective=all` the other two stay general purpose, for a single other objective it is ignored). The optimiser cache key includes the target, and each result and build carries `target` (the id, or null).
-6. **UI.** The Target row (select, weakness chip, damage-taken and status-resistance chips, an "Optimized for" chip on the build) is enabled on the Damage tab only. The choice lives in the page state, not in a file.
+6. **UI.** The Target row (select, weakness chip, damage-taken and status-resistance chips) is enabled on the Damage tab only. The choice lives in the page state, not in a file.
 
 ## Consequences
 
@@ -119,3 +119,29 @@ Per target (weak-type relics, no target -> before -> after, of 60): Tricephalos 
 Tests: the shipped profile (every objective follows a weakness, `mix_gain` strengthens as the share falls and leaves 1, 0 and an avoided factor alone, the fits and the relic's strongest kind), the api `target_fit` on a synthetic build, a node test on the badge labels. `core/examples/target_effect.rs` has the default-mix measurement (`TE_FIT=1`, see its header).
 
 Unverified: one inventory; the avoid and gain numbers are guesses to tune; a build that follows a weakness assumes the player can use that element; the status side is covered by unit tests more than by measured builds (few relics carry status effects).
+
+## Update 2026-12-05 (deep relics)
+
+The maintainer's request: Depth of Night bosses are random, so the target must not steer the deep relics; they have no known boss to be tuned to. Only the normal relics (3 normal slots, used where the boss is known) follow the target.
+
+**Change.** With a target selected the scaling (damage-type factors, status factors, `mix_gain`, the avoid rule) applies to normal relic candidates only. Deep candidates are scored with the untargeted weights, exactly as with no target.
+
+* *Seam:* `Optimiser::with_deep_weights(&WeightProfile)` in `core/src/optimise.rs`. `candidates_of` already scores every relic once, when the candidates are built (`weights.weight(hero, objective, id)` per effect); it now reads the weights of the relic's own class (`Candidate::deep`). The search, `score_builds`, `score_relics` and the exact optimiser all consume those per-candidate scores, so nothing else changed and no profile is merged or duplicated.
+* *Stacking:* the rule is "a relic's contribution uses its own class's weight". An effect id can sit on a normal and on a deep relic with two different scores, and the groups read them as they read any scores: a `once` or exclusive group counts the best positive copy, a multiplicative family orders its copies by score per unit of rate (the module's different-`u` rule), additive effects sum. The search stays exact (bounds are per candidate), which a brute-force cross-check on inventories with class-rescaled scores confirms. One consequence: a deep relic that shares a stacking group with a now-stronger normal relic can lose its marginal value, so the deep slots are not always the untargeted ones (below), but each deep relic's own score is exactly its untargeted score.
+* *App:* `/api/builds` builds the deep profile (`self.weights.mixed(hero, mix)`) only when a target is selected and passes it to the optimiser and to the per-objective scores; the cache key is unchanged. `target_fit` and the badge are for normal relics only (deep slots carry none). `/api/weights/contributions` already reads the untargeted build, so it needs no change and uses the same rule. A muted line under the target select says: "The target only steers normal relics. Deep of Night bosses are random, so deep relics ignore it."
+
+**Measurement** (real `.co2` copy, ten heroes, nine targets, default mix 40 / 20 / 20 / 20, best owned vessel, top 1; 30 normal and 30 deep slots per target; `TE_FIT=1 target_effect`, `TE_DEEPDIFF=1` lists the changed deep slots):
+
+| default mix, summed over 9 targets | normal weak-type relics | normal resisted-type relics | normal low-status relics | mean score under untargeted weights |
+| --- | --- | --- | --- | --- |
+| no target | 8 | 6 | 0 | 0 |
+| all relics steered (previous update) | n/a | n/a | n/a | -22.1 % |
+| normal relics only | 134 of 270 | 0 | 24 | -12.0 % |
+
+Per target, normal weak-type relics (of 30), no target -> target: Tricephalos 0 -> 18, Gaping Jaw 0 -> 0 (low-status 0 -> 8), Sentient Pest 2 -> 27, Augur 2 -> 21, Equilibrious Beast 0 -> 20 (low-status 0 -> 8), Darkdrift Knight 2 -> 4 (low-status 0 -> 6), Fissure in the Fog 0 -> 15, Night Aspect phase 1 0 -> 18, phase 2 2 -> 11. Mean price per target: -15.0, -2.2, -20.1, -18.8, -19.3, -1.9, -12.6, -15.1, -2.9 %. The deep slots no longer pay for the target: the mean price falls from 22.1 % to 12.0 %.
+
+Deep relics: weak-type 11 -> 11, resisted-type 15 -> 16 (summed over targets, the same relics up to stacking), builds (of 90) with a resisted or immune deep relic 17 -> 16: they are what the untargeted optimiser picks, by design. The deep slots are bit for bit the untargeted ones in 48 of 90 builds; in the others a deep relic changed only where it competes with a normal relic in a stacking group (in the Sentient Pest builds mostly the physical attack-rate family, whose normal copies now outweigh the deep ones).
+
+Tests: per-class scores against brute force (`per_class_scores_keep_the_search_exact`), the deep part of a build independent of the normal class' scores without shared groups (`deep_part_ignores_the_normal_class_without_shared_groups`), the api (deep relic scores bit-identical to the untargeted run, normal ones scaled, no `target_fit` on deep slots), no target is unchanged (existing tests untouched).
+
+Unverified: whether a player runs a known-boss expedition with deep relics in mind (they get the untargeted ones regardless); one inventory.

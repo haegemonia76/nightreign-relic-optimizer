@@ -855,13 +855,19 @@ impl AppState {
         let mut conflicts: Vec<PinConflict> = Vec::new();
         if !cached {
             // The target is already in `weights` (damage factors), so the
-            // mix and the per-objective scores both see it.
+            // mix and the per-objective scores both see it, for the normal
+            // relics. The boss of a Depth of Night run is random: the deep
+            // relics keep the untargeted weights (`self.weights`).
             let weights = scaled.as_ref().unwrap_or(&self.weights);
             let mixed = weights.mixed(hero, mix);
-            let optimiser = make_optimiser(&lp.profile, data, &mixed, &self.stacking)
+            let deep_mixed = target.map(|_| self.weights.mixed(hero, mix));
+            let mut optimiser = make_optimiser(&lp.profile, data, &mixed, &self.stacking)
                 .with_limit(count)
                 .with_pinned(pins.iter().copied().collect())
                 .with_excluded(excluded.iter().copied().collect());
+            if let Some(deep) = &deep_mixed {
+                optimiser = optimiser.with_deep_weights(deep);
+            }
             let builds = match optimiser.optimise_checked(hero, CARRIER, vessel) {
                 Ok(builds) => builds,
                 Err(why) => {
@@ -869,7 +875,10 @@ impl AppState {
                     Vec::new()
                 }
             };
-            let separate = make_optimiser(&lp.profile, data, weights, &self.stacking);
+            let mut separate = make_optimiser(&lp.profile, data, weights, &self.stacking);
+            if target.is_some() {
+                separate = separate.with_deep_weights(&self.weights);
+            }
             let active = mix.active();
             let mut objective_scores = vec![Vec::new(); builds.len()];
             for &(o, _) in &active {
@@ -1228,7 +1237,7 @@ fn build_json(
     })
 }
 
-/// Adds `target_fit` to every placed relic of a build JSON: `{kind, labels,
+/// Adds `target_fit` to every placed normal relic of a build JSON: `{kind, labels,
 /// others}` from the relic's non-curse effects against the target's `fits`
 /// (see [`nr_core::target::relic_fit`]); `kind` is `neutral` when the target
 /// has nothing to say about the relic.
@@ -1236,7 +1245,11 @@ fn attach_target_fit(build: &mut Value, fits: &HashMap<u32, Fit>) {
     let Some(slots) = build["slots"].as_array_mut() else {
         return;
     };
-    for slot in slots.iter_mut().filter(|s| s["empty"] == false) {
+    // Deep relics ignore the target (random Depth of Night boss): no badge.
+    for slot in slots
+        .iter_mut()
+        .filter(|s| s["empty"] == false && s["deep"] == false)
+    {
         let ids: Vec<u32> = slot["effects"]
             .as_array()
             .map(|es| {
@@ -1945,6 +1958,45 @@ mod tests {
         v["builds"][0]["score"].as_f64().unwrap()
     }
 
+    /// (deep slot, relic score) of every relic of every build, by handle.
+    fn relic_scores(v: &Value) -> HashMap<u64, (bool, f64)> {
+        let mut out = HashMap::new();
+        for b in v["builds"].as_array().unwrap() {
+            for s in b["slots"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|s| s["empty"] == false)
+            {
+                out.insert(
+                    s["ga_handle"].as_u64().unwrap(),
+                    (s["deep"] == true, s["score"].as_f64().unwrap()),
+                );
+            }
+        }
+        out
+    }
+
+    /// Relics in both runs: normal ones scale by `factor`, deep ones are
+    /// bit for bit the untargeted ones. Returns (normal, deep) counts compared.
+    fn assert_target_steers_normal_only(none: &Value, tri: &Value, factor: f64) -> (usize, usize) {
+        let (a, b) = (relic_scores(none), relic_scores(tri));
+        let (mut normal, mut deep) = (0, 0);
+        for (h, (is_deep, score)) in &b {
+            let Some((_, before)) = a.get(h) else {
+                continue;
+            };
+            if *is_deep {
+                assert_eq!(score.to_bits(), before.to_bits(), "deep relic {h}");
+                deep += 1;
+            } else if *before != 0.0 {
+                assert!((score / before - factor).abs() < 1e-9, "normal relic {h}");
+                normal += 1;
+            }
+        }
+        (normal, deep)
+    }
+
     /// Factor Tricephalos applies to holy weights (the build here is holy).
     fn holy_factor() -> f64 {
         let set = TargetSet::builtin();
@@ -1965,7 +2017,21 @@ mod tests {
             .unwrap();
         // Holy +35 % against Tricephalos, neutral against Gaping Jaw.
         assert!(holy_factor() > 1.5);
-        assert!((top_score(&tri) / top_score(&none) - holy_factor()).abs() < 1e-9);
+        let (normal, deep) = assert_target_steers_normal_only(&none, &tri, holy_factor());
+        assert!(
+            normal > 0 && deep > 0,
+            "compared {normal} normal, {deep} deep"
+        );
+        for slot in tri["builds"][0]["slots"].as_array().unwrap() {
+            if slot["empty"] == true {
+                continue;
+            }
+            assert_eq!(
+                slot.get("target_fit").is_some(),
+                slot["deep"] == false,
+                "badge on normal relics only"
+            );
+        }
         assert_eq!(top_score(&jaw).to_bits(), top_score(&none).to_bits());
         assert_eq!(none["target"], Value::Null);
         assert_eq!(tri["target"], "tricephalos");
@@ -2007,15 +2073,19 @@ mod tests {
             shaped > holy_factor(),
             "half a Damage share boosts the factor"
         );
-        assert!((top_score(&tri) / top_score(&none) - shaped).abs() < 1e-9);
+        let (normal, deep) = assert_target_steers_normal_only(&none, &tri, shaped);
+        assert!(
+            normal > 0 && deep > 0,
+            "compared {normal} normal, {deep} deep"
+        );
         assert_eq!(tri["target"], "tricephalos");
-        // Separate scores: both objectives are tuned (effect 1 weighs 5 in each).
+        // Separate scores: both objectives are tuned for the normal relics
+        // (effect 1 weighs 5 in each), so they move together.
         let scores = &tri["builds"][0]["objective_scores"];
         let plain_scores = &none["builds"][0]["objective_scores"];
-        for o in ["damage", "survivability"] {
-            let ratio = scores[o].as_f64().unwrap() / plain_scores[o].as_f64().unwrap();
-            assert!((ratio - shaped).abs() < 1e-9, "{o}");
-        }
+        let moved = |o: &str| scores[o].as_f64().unwrap() / plain_scores[o].as_f64().unwrap();
+        assert!((moved("damage") - moved("survivability")).abs() < 1e-9);
+        assert!(moved("damage") > 1.0);
         assert_eq!(scores.as_object().unwrap().len(), 2);
     }
 
@@ -2100,9 +2170,10 @@ mod tests {
         ]);
         let effect = |id: u32, curse: bool| json!({"effect_id": id, "curse": curse});
         let mut build = json!({"slots": [
-            {"slot": 0, "empty": false, "effects": [effect(2, false), effect(1, false), effect(3, false)]},
-            {"slot": 1, "empty": false, "effects": [effect(9, false), effect(2, true)]},
-            {"slot": 2, "empty": true},
+            {"slot": 0, "deep": false, "empty": false, "effects": [effect(2, false), effect(1, false), effect(3, false)]},
+            {"slot": 1, "deep": false, "empty": false, "effects": [effect(9, false), effect(2, true)]},
+            {"slot": 2, "deep": false, "empty": true},
+            {"slot": 3, "deep": true, "empty": false, "effects": [effect(1, false)]},
         ]});
         attach_target_fit(&mut build, &fits);
         let s = &build["slots"];
@@ -2116,6 +2187,10 @@ mod tests {
         assert_eq!(s[1]["target_fit"]["kind"], "neutral");
         assert_eq!(s[1]["target_fit"]["labels"], json!([]));
         assert!(s[2].get("target_fit").is_none(), "empty slots carry none");
+        assert!(
+            s[3].get("target_fit").is_none(),
+            "deep relics ignore the target: no badge"
+        );
     }
 
     #[test]

@@ -94,7 +94,10 @@ fn main() {
     let set = &loaded;
     let top = |w: &WeightProfile, hero: Hero| -> Build {
         let mixed = w.mixed(hero, &mix);
+        // The target steers the normal relics only; the deep ones keep the base weights.
+        let deep = base.mixed(hero, &mix);
         Optimiser::new(&profile, &reg, &mixed)
+            .with_deep_weights(&deep)
             .with_owned_vessels(owned.clone())
             .with_values(values.as_fn())
             .with_rates(values.rate_fn())
@@ -182,7 +185,9 @@ fn main() {
             moved.extend(a.symmetric_difference(&b));
             // Untargeted build scored under the target weights.
             let mixed = w.mixed(*h, &mix);
+            let deep = base.mixed(*h, &mix);
             let s_none_under_t = Optimiser::new(&profile, &reg, &mixed)
+                .with_deep_weights(&deep)
                 .with_owned_vessels(owned.clone())
                 .with_values(values.as_fn())
                 .with_rates(values.rate_fn())
@@ -289,11 +294,17 @@ fn fit_report(
     for t in &set.targets {
         let fits = set.fits(base, t);
         let w = set.scale(base, t, mix.share(nr_core::weights::Objective::Damage));
-        let classify = |hero_builds: &[(Hero, &Build)]| -> Count {
+        let classify = |hero_builds: &[(Hero, &Build)], deep: bool| -> Count {
             let mut c = Count::default();
             for (_, b) in hero_builds {
                 let mut bad = false;
-                for r in b.slots.iter().flatten() {
+                for r in b
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| (*i >= 3) == deep)
+                    .filter_map(|(_, r)| r.as_ref())
+                {
                     let mut flags = [false; 5];
                     for e in r.effects.iter().filter(|e| !e.curse) {
                         if let Some(f) = fits.get(&e.effect_id) {
@@ -335,7 +346,21 @@ fn fit_report(
             .sum::<f64>()
             / none.len() as f64;
         sum_price += price;
-        for (label, c) in [("none", classify(&nb)), ("target", classify(&tb))] {
+        let deep_same = none
+            .iter()
+            .zip(&tbs)
+            .filter(|((_, n), (_, t))| n.slots[3..] == t.slots[3..])
+            .count();
+        println!(
+            "{:<20} deep slots identical to the untargeted build: {deep_same}/10",
+            t.id
+        );
+        for (label, c) in [
+            ("none", classify(&nb, false)),
+            ("target", classify(&tb, false)),
+            ("none-D", classify(&nb, true)),
+            ("targ-D", classify(&tb, true)),
+        ] {
             println!(
                 "{:<20} {:<7} {:>5} {:>8} {:>5} {:>5} {:>6} {:>7} {:>9} {:>8}",
                 t.id,
@@ -353,6 +378,27 @@ fn fit_report(
                     String::new()
                 }
             );
+        }
+        if let (Some(name), Some(_)) = (name, std::env::var_os("TE_DEEPDIFF")) {
+            for ((h, n), (_, t)) in none.iter().zip(&tbs) {
+                for (label, b) in [("none", n), ("targ", t)] {
+                    let deep: Vec<String> = b.slots[3..]
+                        .iter()
+                        .flatten()
+                        .map(|r| {
+                            let es: Vec<String> = r
+                                .effects
+                                .iter()
+                                .map(|e| format!("{}:{:.2}", name(e.effect_id), e.counted))
+                                .collect();
+                            format!("[{}]", es.join(" | "))
+                        })
+                        .collect();
+                    if n.slots[3..] != t.slots[3..] {
+                        println!("  {h:?} deep {label}: {}", deep.join(" "));
+                    }
+                }
+            }
         }
         if let Some(name) = name {
             for (h, b) in &tb {

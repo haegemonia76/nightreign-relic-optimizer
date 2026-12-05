@@ -2,7 +2,8 @@
 
 // Nightlord target select (issue #41). Loaded after app.js and reuses its
 // helpers. The choice lives in this page only (T.selected); it re-scores the
-// Damage part of the build mix and is enabled only while Damage is on.
+// normal relics of the build (deep relics ignore it: the Depth of Night boss is
+// random) and is enabled only while Damage is on.
 
 // The select lists one option per boss (a group); the phases of a boss are
 // switched only by the Phase toggle of the detail panel. The API value is
@@ -37,7 +38,7 @@ function optionValueFor(list, id) {
   return t ? groupEntries(list, t)[0].id : "";
 }
 
-const TARGET_OFF_TITLE = "A target re-scores the Damage part of the build mix. Switch Damage on, above 0%, to pick one.";
+const TARGET_OFF_TITLE = "A target re-scores the normal relics of a build mix with a Damage share. Switch Damage on, above 0%, to pick one.";
 const MINUS = "\u2212";
 const DAMAGE_LABELS = {
   standard: "Standard", slash: "Slash", strike: "Strike", pierce: "Pierce",
@@ -61,10 +62,6 @@ function targetById(id) {
   return T.list.find((t) => t.id === id) || null;
 }
 
-function targetName(t) {
-  return t.phase ? `${t.name} \u00b7 Phase ${t.phase}` : t.name;
-}
-
 function weakText(t) {
   return t.weakness.join(" / ");
 }
@@ -82,11 +79,6 @@ function targetOptionText(t) {
     return `Target: ${t.name}${t.weakness.length ? ` \u00b7 Weak to ${weakText(t)}` : ""}`;
   }
   return `${t.name} \u00b7 ${t.subtitle}`;
-}
-
-function targetChip(build) {
-  const t = build && build.target ? targetById(build.target) : null;
-  return t ? el("span", { class: "target-chip", text: `Optimized for ${targetName(t)}` }) : null;
 }
 
 function damageChip(key, v) {

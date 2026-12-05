@@ -1483,6 +1483,7 @@ pub struct Optimiser<'a> {
     profile: &'a Profile,
     regulation: &'a Regulation,
     weights: &'a WeightProfile,
+    deep_weights: Option<&'a WeightProfile>,
     value: Box<dyn Fn(u32) -> f64 + 'a>,
     rates: Box<dyn Fn(u32) -> Option<Rate> + 'a>,
     stacking: &'a StackTable,
@@ -1506,6 +1507,7 @@ impl<'a> Optimiser<'a> {
             profile,
             regulation,
             weights,
+            deep_weights: None,
             value: Box::new(|_| 1.0),
             rates: Box::new(|_| None),
             stacking: StackTable::builtin(),
@@ -1524,6 +1526,24 @@ impl<'a> Optimiser<'a> {
     /// `false` is the strict rule: the relic is not a candidate (ADR 0009).
     pub fn with_allow_inert_effects(mut self, allow: bool) -> Self {
         self.allow_inert = allow;
+        self
+    }
+
+    /// Scores the **deep** relics (those whose [`Candidate::deep`] is set) with
+    /// `weights` instead of the profile given to [`Optimiser::new`], which keeps
+    /// scoring the normal relics. Used by a Nightlord target: the boss of a
+    /// Depth of Night run is random, so the target steers the normal relics only.
+    ///
+    /// A relic's effects are scored with the weights of its own class, once, when
+    /// the candidates are built; the stacking rules then read those scores like
+    /// any others. Two copies of one effect (a normal and a deep relic) may thus
+    /// carry different scores: a `once` / exclusive group counts the best
+    /// positive one, a multiplicative family orders its copies by score per unit
+    /// of rate, additive effects sum. The search, [`Optimiser::score_builds`]
+    /// and everything else built on the candidates use the same scores, so the
+    /// result stays exact. Without this call both classes use the same weights.
+    pub fn with_deep_weights(mut self, weights: &'a WeightProfile) -> Self {
+        self.deep_weights = Some(weights);
         self
     }
 
@@ -1629,7 +1649,11 @@ impl<'a> Optimiser<'a> {
                 if inert && !self.allow_inert {
                     continue 'relics;
                 }
-                let weight = self.weights.weight(hero, objective, id);
+                let weights = match self.deep_weights {
+                    Some(deep) if relic.is_deep => deep,
+                    _ => self.weights,
+                };
+                let weight = weights.weight(hero, objective, id);
                 let rate = if inert { None } else { (self.rates)(id) };
                 let group = if inert {
                     None
@@ -2041,6 +2065,107 @@ mod tests {
             }
         }
         assert!(nonempty > 400, "generator produced too many empty cases");
+    }
+
+    /// The inventory with the scores of every deep relic rescaled, as a target
+    /// does to the normal class (`Optimiser::with_deep_weights`): an effect id
+    /// then scores differently on a normal and on a deep relic, also inside a
+    /// stacking group.
+    fn rescale_class(cands: &[Candidate], deep: bool, factor: f64) -> Vec<Candidate> {
+        cands
+            .iter()
+            .cloned()
+            .map(|mut c| {
+                if c.deep == deep {
+                    for e in &mut c.effects {
+                        e.score *= factor;
+                    }
+                }
+                c
+            })
+            .collect()
+    }
+
+    #[test]
+    fn per_class_scores_keep_the_search_exact() {
+        let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+        let mut nonempty = 0;
+        for case in 0..300 {
+            let (cands, vessels) = random_inventory(&mut rng);
+            // Exact in floating point: powers of two, a sign flip, zero.
+            let factor = [2.0, 0.5, -1.0, 0.0][rng.below(4) as usize];
+            let cands = rescale_class(&cands, rng.below(2) == 0, factor);
+            for limit in [1, TOP_N] {
+                let got = best_builds(&cands, &vessels, limit);
+                let want = brute(&cands, &vessels, limit);
+                assert_eq!(got.len(), want.len(), "case {case} limit {limit}");
+                for (g, w) in got.iter().zip(&want) {
+                    assert!(
+                        (g.score - w.0).abs() < 1e-9 && g.filled() == w.1,
+                        "case {case} factor {factor}"
+                    );
+                }
+                for b in &got {
+                    check_build(b, &cands, &vessels);
+                }
+                nonempty += usize::from(!got.is_empty());
+            }
+        }
+        assert!(nonempty > 400);
+    }
+
+    /// Without a stacking group shared by the classes, the deep slots do not
+    /// depend on the normal class' scores: rescaling it (a target) leaves the
+    /// best deep part as good as before, and the build's score is the best
+    /// normal part under the new scores plus that deep part.
+    #[test]
+    fn deep_part_ignores_the_normal_class_without_shared_groups() {
+        let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+        let mut checked = 0;
+        for case in 0..300 {
+            let (cands, vessels) = random_inventory(&mut rng);
+            // Ungrouped effects only (ids 1 to 4 and 10 of the pool).
+            let cands: Vec<Candidate> = cands
+                .into_iter()
+                .map(|mut c| {
+                    c.effects.retain(|e| e.group.is_none());
+                    c
+                })
+                .collect();
+            let targeted = rescale_class(&cands, false, 2.0);
+            for v in &vessels {
+                let slots = std::slice::from_ref(v);
+                let (Some(a), Some(b)) = (
+                    best_builds(&cands, slots, 1).into_iter().next(),
+                    best_builds(&targeted, slots, 1).into_iter().next(),
+                ) else {
+                    continue;
+                };
+                let part = |build: &Build, pool: &[Candidate], deep: bool| -> f64 {
+                    let relics: Vec<&Candidate> = build
+                        .slots
+                        .iter()
+                        .flatten()
+                        .filter_map(|p| pool.iter().find(|c| c.ga_handle == p.ga_handle))
+                        .filter(|c| c.deep == deep)
+                        .collect();
+                    score_relics(&relics)
+                };
+                // The best deep part is the same under both inventories.
+                assert!(
+                    (part(&a, &cands, true) - part(&b, &targeted, true)).abs() < 1e-9,
+                    "case {case}"
+                );
+                // The normal part is the best under the rescaled class: twice
+                // the untargeted optimum, normal scores being doubled.
+                assert!(
+                    (2.0 * part(&a, &cands, false) - part(&b, &targeted, false)).abs() < 1e-9,
+                    "case {case}"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 100, "checked {checked}");
     }
 
     /// Signature multiset of a build, sorted.

@@ -432,7 +432,6 @@ function card(b) {
     el("span", { class: "rank", text: `#${b.rank}` }),
     el("span", { class: "vessel", text: b.vessel_label }),
     chips,
-    targetChip(b),
     objectiveScores(b),
     el("span", { class: "score" }, [el("span", { text: "Score" }), el("b", { text: fmt(b.score) })]),
   ]);

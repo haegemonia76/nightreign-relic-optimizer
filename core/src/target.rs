@@ -23,6 +23,10 @@
 //! * `mix_gain` raises every positive factor to `1 + mix_gain * (1 - damage
 //!   share)`: the other objectives of a mix do not know the target, so without
 //!   it a typed effect is diluted by the Damage share;
+//! * only the NORMAL relics follow the target: the boss of a Depth of Night run
+//!   is random, so the deep relics are scored with the untargeted profile
+//!   (`Optimiser::with_deep_weights`; a relic's contribution uses the weights
+//!   of its own class, ADR 0012, update 2026-12-05 (deep relics));
 //! * every objective is scaled: what a boss takes or resists is true whatever
 //!   the build is for (the chart has nothing on what the boss deals, so no
 //!   objective is tuned beyond typed attack and status effects);

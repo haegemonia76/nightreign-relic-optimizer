@@ -26,6 +26,9 @@
 # Effects outside every group below keep their weight. A neutral group (mean
 # modifier 0) has factor exactly 1, so a target changes nothing it does not
 # have a number for. All numbers are FIRST GUESSES.
+# The result applies to NORMAL relics only; deep relics keep their untargeted
+# weights because the boss of a Depth of Night run is random (the optimiser
+# scores each relic with the weights of its own class).
 # `label` names a group or status in the UI (relic badges); `fit_threshold`
 # below decides which damage groups are shown as weak / resisted.
 
