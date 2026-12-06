@@ -456,11 +456,11 @@ mod tests {
     fn link_dir_on_windows_is_appdata_nr_optimizer_mod() {
         // The mod's second candidate is %APPDATA%\nr-optimizer\mod\nr-link.json.
         let env =
-            |k: &str| (k == "APPDATA").then(|| PathBuf::from("C:/Users/raven/AppData/Roaming"));
+            |k: &str| (k == "APPDATA").then(|| PathBuf::from("C:/Users/player/AppData/Roaming"));
         let dir = config_dir_for(true, env).unwrap().join("mod");
         assert_eq!(
             dir,
-            Path::new("C:/Users/raven/AppData/Roaming/nr-optimizer/mod")
+            Path::new("C:/Users/player/AppData/Roaming/nr-optimizer/mod")
         );
         // Unset APPDATA: no default (the app asks for --link-dir).
         assert_eq!(config_dir_for(true, |_| None), None);
