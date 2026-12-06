@@ -29,7 +29,7 @@ The mod is a Windows DLL (`nr_mod.dll`) that me3 loads into the running game. To
    ```sh
    cargo xwin build --release --target x86_64-pc-windows-msvc -p nr-mod
    ```
-   The result is `target/x86_64-pc-windows-msvc/release/nr_mod.dll` (details: docs/mod-build.md). On Windows the same DLL can be used; building there natively with `cargo build --release -p nr-mod` is UNVERIFIED. The GitHub release page publishes a prebuilt `nr_mod.dll` and `nr-app` for Linux and Windows (SHA-256 sums in `SHA256SUMS.txt`).
+   The result is `target/x86_64-pc-windows-msvc/release/nr_mod.dll` (details: docs/mod-build.md). On Windows the same DLL can be used; building there natively with `cargo build --release -p nr-mod` is UNVERIFIED. The GitHub release page publishes `nr-app` and `nr_mod.dll` inside the Linux and Windows archives (SHA-256 sums of the archives in `SHA256SUMS.txt`).
 2. **Put it in its own folder**, for example `~/nr-mod/` (Linux) or `C:\nr-mod\` (Windows). The mod writes `nr-mod.log` there (so the folder must be writable) and looks for `nr-link.json` there first (see "How the mod finds the app").
 3. **Add it to an me3 profile.** Use a copy of the profile you normally play with. The shape that works on the maintainer's machine (replace the placeholders):
    ```toml
